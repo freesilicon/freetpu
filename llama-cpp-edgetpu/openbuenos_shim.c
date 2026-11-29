@@ -146,6 +146,18 @@ ob_status_t ob_context_reset_profile(ob_context_t * ctx) {
     return ctx ? OB_OK : OB_ERR_INVALID_ARG;
 }
 
+ob_status_t ob_context_set_weight_cache_cap(ob_context_t * ctx, uint64_t cap_bytes) {
+    (void)cap_bytes;
+    return ctx ? OB_OK : OB_ERR_INVALID_ARG;
+}
+
+ob_status_t ob_context_get_weight_cache_stats(const ob_context_t * ctx,
+                                              ob_weight_cache_stats_t * out_stats) {
+    if (!ctx || !out_stats) return OB_ERR_INVALID_ARG;
+    memset(out_stats, 0, sizeof(*out_stats));
+    return OB_OK;
+}
+
 int ob_context_get_freetile(const ob_context_t * ctx) {
     (void)ctx;
     return 0;

@@ -3001,16 +3001,16 @@ void test_phase7a_neon_horiz_fusion_profiler_and_lmkd() {
 
   // 17c. Android LMKD-Safe Single-Copy Memory Budgeting (simulated 7B-14B streaming sweep)
   {
-    // Verify MemAvailable / 3 dynamic cap arithmetic
+    // Verify large-device auto ceiling (min(1536 MiB, MemAvailable/2)).
     ob_config_t cfg = ob_config_default();
     cfg.mock_mode = 1;
     ob_context_t* bctx = nullptr;
     CHECK(ob_context_create(&cfg, &bctx) == OB_OK);
-    bctx->simulated_mem_available_bytes = 3ULL * 1024u * 1024u * 1024u; // 3 GiB -> LMKD cap 1 GiB
-    bctx->mock_mode = false; // test Android HW path (2048 MiB base cap)
-    CHECK(ob::compute_weight_cache_budget_bytes(bctx) == 1024ULL * 1024u * 1024u);
-    bctx->simulated_mem_available_bytes = 12ULL * 1024u * 1024u * 1024u; // 12 GiB -> capped at 2048 MiB
-    CHECK(ob::compute_weight_cache_budget_bytes(bctx) == 2048ULL * 1024u * 1024u);
+    bctx->simulated_mem_available_bytes = 3ULL * 1024u * 1024u * 1024u; // 3 GiB -> 1536 MiB ceiling
+    bctx->mock_mode = false;
+    CHECK(ob::compute_weight_cache_budget_bytes(bctx) == 1536ULL * 1024u * 1024u);
+    bctx->simulated_mem_available_bytes = 12ULL * 1024u * 1024u * 1024u; // 12 GiB -> 1536 MiB ceiling
+    CHECK(ob::compute_weight_cache_budget_bytes(bctx) == 1536ULL * 1024u * 1024u);
     bctx->mock_mode = true;
     ob_context_destroy(bctx);
 
@@ -6366,6 +6366,13 @@ void test_zero_repack_weight_cache_and_prepack() {
     CHECK(ob_context_set_profile(ctx, 1) == OB_OK);
     ob_profile_stats_t prof_before{};
     CHECK(ob_context_get_profile(ctx, &prof_before) == OB_OK);
+    ob_weight_cache_stats_t cache_before{};
+    CHECK(ob_context_get_weight_cache_stats(ctx, &cache_before) == OB_OK);
+    CHECK(cache_before.pack_count > 0u);
+    CHECK(cache_before.pack_count == prof_before.weight_pack_count);
+    CHECK(cache_before.hits == prof_before.weight_cache_hits);
+    CHECK(cache_before.misses == prof_before.weight_cache_misses);
+    CHECK(cache_before.evictions == prof_before.weight_cache_evictions);
 
     ob_invoke_stats_t ist1{};
     CHECK(ob_gemm_matmul_f32_quant_batch(ctx, a_f32.data(), M, K, jobs, 3u, &ist1) == OB_OK);
@@ -6374,10 +6381,19 @@ void test_zero_repack_weight_cache_and_prepack() {
 
     ob_profile_stats_t prof_after{};
     CHECK(ob_context_get_profile(ctx, &prof_after) == OB_OK);
+    ob_weight_cache_stats_t cache_after{};
+    CHECK(ob_context_get_weight_cache_stats(ctx, &cache_after) == OB_OK);
     CHECK(prof_after.weight_cache_misses == prof_before.weight_cache_misses);
     CHECK(prof_after.weight_cache_evictions == prof_before.weight_cache_evictions);
     CHECK(prof_after.weight_pack_us == prof_before.weight_pack_us);
+    CHECK(prof_after.weight_pack_count == prof_before.weight_pack_count);
     CHECK(prof_after.weight_cache_hits > prof_before.weight_cache_hits);
+    CHECK(cache_after.pack_count == cache_before.pack_count);
+    CHECK(cache_after.pack_us == cache_before.pack_us);
+    CHECK(cache_after.hits == prof_after.weight_cache_hits);
+    CHECK(cache_after.misses == prof_after.weight_cache_misses);
+    CHECK(cache_after.evictions == prof_after.weight_cache_evictions);
+    CHECK(cache_after.hits > cache_before.hits);
 
     // Numerical sanity vs CPU dequant reference for Q job.
     std::vector<float> ref_row(K);
@@ -6437,7 +6453,7 @@ void test_zero_repack_weight_cache_and_prepack() {
   }
 
   // 3. Budget guard & FD-entry cap:
-  //    - auto uses LMKD-safe MemAvailable/3 (2200 MiB -> ~733 MiB)
+  //    - auto above 2 GiB is min(1536 MiB, MemAvailable/2) (2200 MiB -> 1100 MiB)
   //    - explicit OPENBUENOS_WEIGHT_CACHE_MB=1200 is honored
   //    - oversized explicit OPENBUENOS_WEIGHT_CACHE_MB=2048 honors 512 MiB headroom reserve (2200 -> 1688 MiB)
   //    - default kDefaultWeightCacheMaxEntries = 16384 and OPENBUENOS_WEIGHT_CACHE_ENTRIES honors up to 32768
@@ -6452,8 +6468,9 @@ void test_zero_repack_weight_cache_and_prepack() {
     ctx->mock_mode = false;
 
     ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
+    ::unsetenv("OPENBUENOS_CACHE_CAP");
     ctx->simulated_mem_available_bytes = 2200ULL * 1024u * 1024u;
-    CHECK(ob::compute_weight_cache_budget_bytes(ctx) == (2200ULL * 1024u * 1024u) / 3u);
+    CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1100ULL * 1024u * 1024u);
 
     ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "1200", 1);
     CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1200ULL * 1024u * 1024u);
@@ -6528,6 +6545,183 @@ void test_external_dmabuf_map_unmap() {
   std::printf("[PASS] test_external_dmabuf_map_unmap\n");
 }
 
+void test_weight_cache_cap_autosize_and_telemetry() {
+  struct EnvGuard {
+    const char* name;
+    EnvGuard(const char* n) : name(n) { ::unsetenv(name); }
+    ~EnvGuard() { ::unsetenv(name); }
+  };
+  EnvGuard guard_mb("OPENBUENOS_WEIGHT_CACHE_MB");
+  EnvGuard guard_cap("OPENBUENOS_CACHE_CAP");
+
+  struct FixedProbe {
+    size_t bytes = 0;
+    bool fail = false;
+  };
+  auto probe = [](size_t* out, void* user) -> bool {
+    auto* p = static_cast<FixedProbe*>(user);
+    if (!out || !p || p->fail) return false;
+    *out = p->bytes;
+    return true;
+  };
+
+  constexpr uint64_t kMiB = 1024ull * 1024ull;
+  constexpr uint64_t kGiB = 1024ull * kMiB;
+
+  size_t live_bytes = 0u;
+  const bool live_ok = ob::probe_platform_mem_available(&live_bytes);
+  if (live_ok) {
+    CHECK(live_bytes > 0u);
+  }
+  CHECK(ob::probe_platform_mem_available(nullptr) == false);
+
+  ob_config_t cfg = ob_config_default();
+  cfg.mock_mode = 1;
+  ob_context_t* ctx = nullptr;
+  CHECK(ob_context_create(&cfg, &ctx) == OB_OK);
+  FixedProbe mem;
+  ctx->mem_probe.fn = probe;
+  ctx->mem_probe.user = &mem;
+
+  const uint64_t tiers[] = {4ull * kGiB, 8ull * kGiB, 12ull * kGiB, 16ull * kGiB, 24ull * kGiB};
+  for (uint64_t avail : tiers) {
+    mem.bytes = static_cast<size_t>(avail);
+    const size_t cap = ob::compute_weight_cache_budget_bytes(ctx);
+    CHECK(cap == 1536ull * kMiB);
+    CHECK(cap <= avail / 2u);
+    CHECK(avail - cap >= 512ull * kMiB);
+  }
+
+  // Pixel 10 pocket: MemAvailable/3 was 896 MiB and thrashed a 916 MiB working set.
+  mem.bytes = static_cast<size_t>(896ull * 3ull * kMiB);
+  const size_t pixel_cap = ob::compute_weight_cache_budget_bytes(ctx);
+  CHECK(pixel_cap == 1344ull * kMiB);
+  CHECK(pixel_cap >= 1280ull * kMiB && pixel_cap <= 1536ull * kMiB);
+  CHECK(pixel_cap > 916ull * kMiB);
+
+  mem.bytes = static_cast<size_t>(16ull * kGiB);
+  ::setenv("OPENBUENOS_CACHE_CAP", "1610612736", 1); // 1.5 GiB
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1536ull * kMiB);
+  ::setenv("OPENBUENOS_CACHE_CAP", "2147483648", 1); // 2 GiB
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 2ull * kGiB);
+  ::setenv("OPENBUENOS_CACHE_CAP", "0", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1536ull * kMiB);
+  ::setenv("OPENBUENOS_CACHE_CAP", "nope", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1536ull * kMiB);
+  ::setenv("OPENBUENOS_CACHE_CAP", "2048", 1); // historical graph-entry count
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1536ull * kMiB);
+  ::unsetenv("OPENBUENOS_CACHE_CAP");
+
+  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "0", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1536ull * kMiB);
+  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "abc", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1536ull * kMiB);
+  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "1600", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1600ull * kMiB);
+  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "99999", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 8192ull * kMiB);
+  ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
+
+  // Explicit byte cap is clamped to MemAvailable - 512 MiB.
+  mem.bytes = static_cast<size_t>(4ull * kGiB);
+  ::setenv("OPENBUENOS_CACHE_CAP", "4294967296", 1); // 4 GiB
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == (4ull * kGiB - 512ull * kMiB));
+  ::unsetenv("OPENBUENOS_CACHE_CAP");
+
+  mem.fail = true;
+  mem.bytes = 0u;
+  CHECK(ob_context_set_weight_cache_cap(ctx, 1792ull * kMiB) == OB_OK);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1792ull * kMiB);
+  ::setenv("OPENBUENOS_CACHE_CAP", "2147483648", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 2ull * kGiB);
+  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "1600", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1600ull * kMiB);
+  ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
+  ::unsetenv("OPENBUENOS_CACHE_CAP");
+  CHECK(ob_context_set_weight_cache_cap(ctx, 0u) == OB_OK);
+  CHECK(ob_context_get_weight_cache_stats(nullptr, nullptr) == OB_ERR_INVALID_ARG);
+  ob_context_destroy(ctx);
+
+  auto run_working_set = [&](size_t avail, const char* cap_env, uint64_t* cold_evict,
+                             uint64_t* steady_evict, size_t* budget_out) {
+    ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
+    if (cap_env) {
+      ::setenv("OPENBUENOS_CACHE_CAP", cap_env, 1);
+    } else {
+      ::unsetenv("OPENBUENOS_CACHE_CAP");
+    }
+    ob_config_t c = ob_config_default();
+    c.mock_mode = 1;
+    ob_context_t* sctx = nullptr;
+    CHECK(ob_context_create(&c, &sctx) == OB_OK);
+    FixedProbe sample;
+    sample.bytes = avail;
+    sctx->mem_probe.fn = probe;
+    sctx->mem_probe.user = &sample;
+    const size_t budget = ob::compute_weight_cache_budget_bytes(sctx);
+    constexpr size_t kTile = 2u * 1024u * 1024u;
+    constexpr size_t kWorking = 916ull * 1024ull * 1024ull;
+    constexpr uint32_t kTiles = static_cast<uint32_t>(kWorking / kTile);
+    CHECK(static_cast<size_t>(kTiles) * kTile == kWorking);
+    uint64_t hits = 0u;
+    uint64_t misses = 0u;
+    for (uint32_t i = 1u; i <= kTiles; ++i) {
+      bool hit = true;
+      CHECK(ob::weight_cache_sim_access(sctx, i, kTile, &hit));
+      if (hit) ++hits;
+      else ++misses;
+    }
+    ob_weight_cache_stats_t cold{};
+    CHECK(ob_context_get_weight_cache_stats(sctx, &cold) == OB_OK);
+    CHECK(cold.misses == misses);
+    CHECK(cold.hits == hits);
+    CHECK(cold.evictions == sctx->weight_cache_evictions);
+    CHECK(cold.bytes_resident == sctx->weight_cache_bytes);
+    CHECK(cold.bytes_resident <= budget);
+    CHECK(cold.budget_bytes == budget);
+    CHECK(cold.entries == sctx->weight_cache_map.size());
+    const uint64_t evict_cold = cold.evictions;
+    uint64_t steady_hits = 0u;
+    for (uint32_t i = 1u; i <= kTiles; ++i) {
+      bool hit = false;
+      CHECK(ob::weight_cache_sim_access(sctx, i, kTile, &hit));
+      if (hit) ++steady_hits;
+    }
+    ob_weight_cache_stats_t steady{};
+    CHECK(ob_context_get_weight_cache_stats(sctx, &steady) == OB_OK);
+    CHECK(steady.hits == cold.hits + steady_hits);
+    CHECK(steady.evictions >= evict_cold);
+    CHECK(steady.bytes_resident <= budget);
+    CHECK(steady.pack_count == 0u);
+    *cold_evict = evict_cold;
+    *steady_evict = steady.evictions - evict_cold;
+    *budget_out = budget;
+    ob_context_destroy(sctx);
+  };
+
+  uint64_t cold_evict = 1u;
+  uint64_t steady_evict = 1u;
+  size_t budget = 0u;
+  run_working_set(static_cast<size_t>(16ull * kGiB), nullptr, &cold_evict, &steady_evict, &budget);
+  CHECK(budget == 1536ull * kMiB);
+  CHECK(budget >= 916ull * kMiB);
+  CHECK(cold_evict == 0u);
+  CHECK(steady_evict == 0u);
+
+  const std::string cap_896 = std::to_string(896ull * kMiB);
+  cold_evict = 0u;
+  steady_evict = 0u;
+  budget = 0u;
+  run_working_set(static_cast<size_t>(16ull * kGiB), cap_896.c_str(), &cold_evict, &steady_evict, &budget);
+  CHECK(budget == 896ull * kMiB);
+  CHECK(cold_evict > 0u);
+  CHECK(steady_evict > 0u);
+
+  ::unsetenv("OPENBUENOS_CACHE_CAP");
+  ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
+  std::printf("[PASS] test_weight_cache_cap_autosize_and_telemetry (16 GiB -> 1536 MiB, 916 MiB working set steady evict=0, 896 MiB thrash)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -6544,6 +6738,7 @@ int main() {
       "OPENBUENOS_STRICT_WEIGHT_HASH",
       "OPENBUENOS_WEIGHT_CACHE_MB",
       "OPENBUENOS_WEIGHT_CACHE_ENTRIES",
+      "OPENBUENOS_CACHE_CAP",
       "OPENBUENOS_PARAM_SWAP_SLOTS",
       "OPENBUENOS_SPIN_US",
       "OPENBUENOS_THREADS",
@@ -6584,9 +6779,10 @@ int main() {
   test_roundtable_s1_state_machine_hardening();
   test_zero_repack_weight_cache_and_prepack();
   test_external_dmabuf_map_unmap();
+  test_weight_cache_cap_autosize_and_telemetry();
 
   if (g_failures == 0) {
-    std::printf("ALL LIBOPENBUENOS HOST TESTS PASSED (27/27 suites)\n");
+    std::printf("ALL LIBOPENBUENOS HOST TESTS PASSED (28/28 suites)\n");
     return 0;
   }
   std::fprintf(stderr, "LIBOPENBUENOS HOST TESTS FAILED (%d failures)\n", g_failures);

@@ -179,6 +179,8 @@ static edgetpu_env_config load_env_config() {
         }
     }
     if (const char * v = std::getenv("OPENBUENOS_CACHE_CAP")) {
+        // 1..1048576 is the graph-entry count. Larger values are a weight-cache
+        // byte cap consumed by libopenbuenos (supports >= 1.5 GiB) and are ignored here.
         const long long parsed = std::atoll(v);
         if (parsed > 0 && parsed <= 1048576LL) {
             cfg.cache_cap = static_cast<uint32_t>(parsed);

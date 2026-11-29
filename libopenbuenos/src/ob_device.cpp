@@ -1458,6 +1458,10 @@ ob_status_t ob_context_create(const ob_config_t* config, ob_context_t** out_ctx)
   ctx->mock_mode = (eff.mock_mode != 0);
   ctx->cache_capacity = eff.graph_cache_capacity;
   ctx->pool_max_bytes = static_cast<size_t>(eff.buffer_pool_max_bytes);
+  if (config &&
+      config->struct_size >= offsetof(ob_config_t, weight_cache_cap_bytes) + sizeof(uint64_t)) {
+    ctx->weight_cache_cap_bytes = config->weight_cache_cap_bytes;
+  }
 #if defined(__linux__)
   if (!ctx->mock_mode) {
     struct rlimit rl {};
@@ -1510,7 +1514,7 @@ void ob_context_destroy(ob_context_t* ctx) {
           "submit_us=%llu wait_us=%llu dequant_us=%llu sat_retries=%llu spin_hits=%llu "
           "poll_waits=%llu pool_hits=%llu pool_misses=%llu w_hits=%llu w_misses=%llu "
           "w_evict=%llu w_bytes=%llu w_peak_bytes=%llu w_budget_bytes=%llu "
-          "w_entries=%llu w_peak_entries=%llu\n",
+          "w_entries=%llu w_peak_entries=%llu w_pack=%llu\n",
           static_cast<unsigned long long>(ps.calls),
           static_cast<unsigned long long>(ps.tiles_dispatched),
           static_cast<unsigned long long>(ps.horiz_fusions),
@@ -1539,7 +1543,8 @@ void ob_context_destroy(ob_context_t* ctx) {
           static_cast<unsigned long long>(ps.weight_cache_peak_bytes),
           static_cast<unsigned long long>(ps.weight_cache_budget_bytes),
           static_cast<unsigned long long>(ctx->weight_cache_map.size()),
-          static_cast<unsigned long long>(ctx->weight_cache_peak_entries));
+          static_cast<unsigned long long>(ctx->weight_cache_peak_entries),
+          static_cast<unsigned long long>(ps.weight_pack_count));
     }
   }
   ctx->async_dequant.shutdown();
@@ -1629,6 +1634,7 @@ ob_status_t ob_context_get_profile(const ob_context_t* ctx, ob_profile_stats_t* 
     out_profile->weight_cache_peak_bytes = mctx->weight_cache_peak_bytes;
     out_profile->weight_cache_budget_bytes = ob::compute_weight_cache_budget_bytes(mctx);
     out_profile->weight_cache_evictions = mctx->weight_cache_evictions;
+    out_profile->weight_pack_count = mctx->weight_pack_count;
     out_profile->swiglu_calls = mctx->prof.swiglu_calls;
     out_profile->swiglu_chunks_chained = mctx->prof.swiglu_chunks_chained;
     out_profile->swiglu_fallbacks = mctx->prof.swiglu_fallbacks;
@@ -1643,6 +1649,34 @@ ob_status_t ob_context_get_profile(const ob_context_t* ctx, ob_profile_stats_t* 
       out_profile->pool_misses = mctx->pool_misses;
     }
   }
+  return OB_OK;
+}
+
+ob_status_t ob_context_set_weight_cache_cap(ob_context_t* ctx, uint64_t cap_bytes) {
+  if (!ctx) return OB_ERR_INVALID_ARG;
+  std::lock_guard<std::mutex> lk(ctx->gemm_mu);
+  ctx->weight_cache_cap_bytes = cap_bytes;
+  ctx->weight_cache_max_bytes = 0u;
+  return OB_OK;
+}
+
+ob_status_t ob_context_get_weight_cache_stats(const ob_context_t* ctx,
+                                              ob_weight_cache_stats_t* out_stats) {
+  if (!ctx || !out_stats) return OB_ERR_INVALID_ARG;
+  std::memset(out_stats, 0, sizeof(*out_stats));
+  ob_context* mctx = const_cast<ob_context*>(ctx);
+  std::lock_guard<std::mutex> lk(mctx->gemm_mu);
+  out_stats->hits = mctx->weight_cache_hits;
+  out_stats->misses = mctx->weight_cache_misses;
+  out_stats->evictions = mctx->weight_cache_evictions;
+  out_stats->bytes_resident = mctx->weight_cache_bytes;
+  out_stats->peak_bytes = mctx->weight_cache_peak_bytes;
+  out_stats->budget_bytes = ob::compute_weight_cache_budget_bytes(mctx);
+  out_stats->pack_count = mctx->weight_pack_count;
+  out_stats->pack_us = mctx->prof.weight_pack_ns / 1000ULL;
+  const size_t entries = mctx->weight_cache_map.size();
+  out_stats->entries = static_cast<uint32_t>(
+      std::min<size_t>(entries, static_cast<size_t>(std::numeric_limits<uint32_t>::max())));
   return OB_OK;
 }
 

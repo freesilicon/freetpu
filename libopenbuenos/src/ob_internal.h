@@ -346,8 +346,21 @@ ob_status_t graph_register_dgc0_internal(ob_context* ctx,
                                          CachedGraph** out_entry,
                                          bool* out_cache_hit);
 
+// Platform MemAvailable (Linux /proc/meminfo, macOS vm stats). False if unknown.
+bool probe_platform_mem_available(size_t* out_bytes);
+
 // Compute Android LMKD-safe ext[2] weight-cache byte budget (ob_gemm.cpp).
 size_t compute_weight_cache_budget_bytes(ob_context* ctx);
+
+// Admit or touch one synthetic resident tile (no DMA). Host tests only.
+// *out_hit is set when `tag` was already cached. False if the tile is not resident.
+bool weight_cache_sim_access(ob_context* ctx, uint64_t tag, size_t bytes, bool* out_hit);
+
+// Injectable MemAvailable probe. nullptr uses the platform probe (non-mock only).
+struct MemAvailableProbe {
+  bool (*fn)(size_t* out_bytes, void* user) = nullptr;
+  void* user = nullptr;
+};
 
 // Submit async Execute with an optional runtime param_slice DMA-BUF override
 // (Probe-A weight-agnostic graph reuse: single model_handle per (M,K,N,D)).
@@ -809,7 +822,7 @@ struct ob_context {
   size_t weight_cache_bytes = 0;
   size_t weight_cache_peak_bytes = 0;
   size_t weight_cache_peak_entries = 0;
-  size_t weight_cache_max_bytes = 0;   // lazily initialized (auto up to 1536 MiB with 512 MiB reserve)
+  size_t weight_cache_max_bytes = 0;   // lazily initialized (auto ceiling 1536 MiB, >= 512 MiB headroom)
   size_t weight_cache_default_max_entries = ob::kDefaultWeightCacheMaxEntries;
   size_t weight_cache_max_entries = 0; // FD-safe cap (default 16384, env OPENBUENOS_WEIGHT_CACHE_ENTRIES)
   size_t outlier_cache_bytes = 0;      // Separate tracked total of cached FP32 outlier columns
@@ -817,9 +830,12 @@ struct ob_context {
   uint64_t next_immutable_region_gen = 1u;
   size_t simulated_mem_available_bytes = 0; // Optional test override for LMKD budget verification
   bool simulated_mem_available_set = false; // Allows explicitly simulating MemAvailable == 0 kB
+  ob::MemAvailableProbe mem_probe{};        // Test/host injection; wins over the platform probe
+  uint64_t weight_cache_cap_bytes = 0;      // 0 = auto. Explicit byte cap from API/config
   uint64_t weight_cache_hits = 0;
   uint64_t weight_cache_misses = 0;
   uint64_t weight_cache_evictions = 0;
+  uint64_t weight_pack_count = 0;
 
   // Persistent pthread worker pool (opt-in via OPENBUENOS_THREADS>1) +
   // lock-free 1-helper SPSC async dequant worker (OPENBUENOS_ASYNC_DEQUANT=1).

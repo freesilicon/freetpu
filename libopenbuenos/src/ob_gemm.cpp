@@ -8,6 +8,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 
 #if defined(__ARM_NEON) && defined(__aarch64__)
 #include <arm_neon.h>
@@ -420,6 +424,83 @@ uint64_t hash_shape_key(uint32_t hw_m, uint32_t hw_k, uint32_t hw_n,
   return h == 0u ? 1u : h;
 }
 
+constexpr size_t kMiB = 1024u * 1024u;
+constexpr size_t kAutoCeilingBytes = 1536u * kMiB;          // 1.5 GiB on large devices
+constexpr size_t kTightMemBytes = 2u * 1024u * kMiB;        // below this, keep MemAvailable/3
+constexpr size_t kHeadroomBytes = 512u * kMiB;
+constexpr size_t kHeadroomThresholdBytes = 640u * kMiB;
+constexpr unsigned long kExplicitMinMb = 16ul;
+constexpr unsigned long kExplicitMaxMb = 8192ul;
+constexpr long long kGraphCacheCapMax = 1048576LL;          // ggml OPENBUENOS_CACHE_CAP entry limit
+
+bool env_span_ok(const char* end) {
+  if (!end) return false;
+  while (*end == ' ' || *end == '\t') ++end;
+  return *end == '\0';
+}
+
+// OPENBUENOS_WEIGHT_CACHE_MB. 0 and non-numeric values are not an override.
+bool parse_weight_cache_mb_env(size_t* out_bytes) {
+  const char* env = std::getenv("OPENBUENOS_WEIGHT_CACHE_MB");
+  if (!env || !env[0] || !out_bytes) return false;
+  char* end = nullptr;
+  const unsigned long mb = std::strtoul(env, &end, 10);
+  if (end == env || !env_span_ok(end) || mb == 0ul) return false;
+  unsigned long clamped = mb;
+  if (clamped < kExplicitMinMb) clamped = kExplicitMinMb;
+  if (clamped > kExplicitMaxMb) clamped = kExplicitMaxMb;
+  *out_bytes = static_cast<size_t>(clamped) * kMiB;
+  return true;
+}
+
+// OPENBUENOS_CACHE_CAP. Values <= 1048576 remain the graph-entry count.
+// Larger values are an explicit weight-cache byte cap (supports >= 1.5 GiB).
+bool parse_cache_cap_bytes_env(size_t* out_bytes) {
+  const char* env = std::getenv("OPENBUENOS_CACHE_CAP");
+  if (!env || !env[0] || !out_bytes) return false;
+  char* end = nullptr;
+  const long long parsed = std::strtoll(env, &end, 10);
+  if (end == env || !env_span_ok(end) || parsed <= kGraphCacheCapMax) return false;
+  const long long kMaxBytes = static_cast<long long>(kExplicitMaxMb) * static_cast<long long>(kMiB);
+  long long bytes = parsed;
+  if (bytes > kMaxBytes) bytes = kMaxBytes;
+  *out_bytes = static_cast<size_t>(bytes);
+  return true;
+}
+
+size_t clamp_explicit_request(uint64_t bytes) {
+  const uint64_t kMaxBytes = static_cast<uint64_t>(kExplicitMaxMb) * kMiB;
+  if (bytes > kMaxBytes) bytes = kMaxBytes;
+  return static_cast<size_t>(bytes);
+}
+
+// Auto cap from a MemAvailable sample.
+//   < 2 GiB: MemAvailable/3 (historical LMKD fraction; small-device tests).
+//   >= 2 GiB: min(1536 MiB, MemAvailable/2). A ~2.6 GiB sample (the Pixel 10
+//   pocket that produced an 896 MiB cap) lands at 1344 MiB, above the 916 MiB
+//   PocketCoder working set. 4/8/12/16 GiB samples hit the 1536 MiB ceiling
+//   and still keep at least half of MemAvailable free.
+size_t auto_cap_from_mem(size_t mem_avail) {
+  if (mem_avail < kTightMemBytes) {
+    return mem_avail / 3u;
+  }
+  const size_t half = mem_avail / 2u;
+  const size_t reserve_cap = (mem_avail > kHeadroomThresholdBytes)
+      ? (mem_avail - kHeadroomBytes)
+      : half;
+  size_t safe = std::min<size_t>(half, reserve_cap);
+  if (safe > kAutoCeilingBytes) safe = kAutoCeilingBytes;
+  return safe;
+}
+
+size_t explicit_headroom_cap(size_t mem_avail) {
+  const size_t lmkd_cap = mem_avail / 3u;
+  const size_t headroom_cap = (mem_avail > kHeadroomThresholdBytes)
+      ? (mem_avail - kHeadroomBytes)
+      : (mem_avail / 2u);
+  return std::max<size_t>(lmkd_cap, headroom_cap);
+}
+
 bool read_system_mem_available_bytes(size_t* out_bytes) {
   if (!out_bytes) return false;
   *out_bytes = 0u;
@@ -437,7 +518,24 @@ bool read_system_mem_available_bytes(size_t* out_bytes) {
     }
   }
   std::fclose(f);
-  return found;
+  return found && *out_bytes > 0u;
+#elif defined(__APPLE__)
+  vm_statistics64_data_t vm{};
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  const kern_return_t kr = host_statistics64(
+      mach_host_self(), HOST_VM_INFO64,
+      reinterpret_cast<host_info64_t>(&vm), &count);
+  if (kr != KERN_SUCCESS) return false;
+  const long page = ::sysconf(_SC_PAGESIZE);
+  if (page <= 0) return false;
+  const uint64_t pages = static_cast<uint64_t>(vm.free_count) +
+                         static_cast<uint64_t>(vm.inactive_count) +
+                         static_cast<uint64_t>(vm.speculative_count) +
+                         static_cast<uint64_t>(vm.purgeable_count);
+  const uint64_t bytes = pages * static_cast<uint64_t>(page);
+  if (bytes == 0u) return false;
+  *out_bytes = static_cast<size_t>(bytes);
+  return true;
 #else
   return false;
 #endif
@@ -445,56 +543,58 @@ bool read_system_mem_available_bytes(size_t* out_bytes) {
 
 size_t compute_weight_cache_budget_bytes_impl(ob_context* ctx) {
   if (!ctx) return 0u;
-  size_t base_cap = 0u;
+  size_t requested = 0u;
   bool explicit_cap = false;
-  const char* env = std::getenv("OPENBUENOS_WEIGHT_CACHE_MB");
-  if (env && env[0]) {
-    unsigned long mb = std::strtoul(env, nullptr, 10);
-    if (mb < 16ul) mb = 16ul;
-    if (mb > 8192ul) mb = 8192ul;
-    base_cap = static_cast<size_t>(mb) * 1024u * 1024u;
+  if (parse_weight_cache_mb_env(&requested)) {
     explicit_cap = true;
-  } else {
-    // 256 MiB on host mock; up to 2048 MiB on live Android device (bounded below MemAvailable/3).
-    base_cap = ctx->mock_mode
-        ? (256u * 1024u * 1024u)
-        : (2048u * 1024u * 1024u);
+  } else if (parse_cache_cap_bytes_env(&requested)) {
+    explicit_cap = true;
+  } else if (ctx->weight_cache_cap_bytes > 0u) {
+    requested = clamp_explicit_request(ctx->weight_cache_cap_bytes);
+    explicit_cap = true;
   }
+
+  size_t base_cap = 0u;
+  if (explicit_cap) {
+    base_cap = requested;
+  } else {
+    // No sample yet: 256 MiB host mock, 1536 MiB device ceiling.
+    base_cap = ctx->mock_mode ? (256u * kMiB) : kAutoCeilingBytes;
+  }
+
   bool have_mem_avail = false;
   size_t mem_avail = 0u;
   if (ctx->simulated_mem_available_bytes > 0u || ctx->simulated_mem_available_set) {
     have_mem_avail = true;
     mem_avail = ctx->simulated_mem_available_bytes;
-  } else if (!ctx->mock_mode) {
-    if (read_system_mem_available_bytes(&mem_avail)) {
-      have_mem_avail = true;
-      // /proc/meminfo MemAvailable excludes our own unswappable DMA-BUF cache;
-      // add weight_cache_bytes back so our own cache cannot self-ratchet downward.
-      mem_avail += ctx->weight_cache_bytes;
-    }
+  } else if (ctx->mem_probe.fn && ctx->mem_probe.fn(&mem_avail, ctx->mem_probe.user)) {
+    have_mem_avail = true;
+  } else if (!ctx->mock_mode && read_system_mem_available_bytes(&mem_avail)) {
+    have_mem_avail = true;
+    // /proc/meminfo MemAvailable excludes our own unswappable DMA-BUF cache;
+    // add weight_cache_bytes back so our own cache cannot self-ratchet downward.
+    mem_avail += ctx->weight_cache_bytes;
   }
   if (have_mem_avail) {
-    // Auto mode uses LMKD-safe MemAvailable / 3 ceiling; explicit OPENBUENOS_WEIGHT_CACHE_MB
-    // honors higher budgets on Linux hosts while reserving >= 512 MiB OS/KV headroom (>= 450 MiB).
-    const size_t lmkd_cap = mem_avail / 3u;
-    size_t safe_cap = lmkd_cap;
     if (explicit_cap) {
-      constexpr size_t kReserveBytes = 512u * 1024u * 1024u;
-      const size_t headroom_cap = (mem_avail > 640u * 1024u * 1024u)
-          ? (mem_avail - kReserveBytes)
-          : (mem_avail / 2u);
-      safe_cap = std::max<size_t>(lmkd_cap, headroom_cap);
-    }
-    if (safe_cap < base_cap) {
-      base_cap = safe_cap;
+      const size_t safe_cap = explicit_headroom_cap(mem_avail);
+      if (safe_cap < base_cap) base_cap = safe_cap;
+    } else {
+      base_cap = auto_cap_from_mem(mem_avail);
     }
   }
-  return std::max<size_t>(base_cap, 1u * 1024u * 1024u);
+  return std::max<size_t>(base_cap, 1u * kMiB);
+}
+
+bool weight_cache_budget_is_dynamic(const ob_context* ctx) {
+  return ctx->simulated_mem_available_set ||
+         ctx->simulated_mem_available_bytes > 0u ||
+         ctx->mem_probe.fn != nullptr;
 }
 
 void ensure_weight_cache_budget(ob_context* ctx, bool refresh_meminfo = false) {
   if (ctx->weight_cache_max_bytes == 0u || refresh_meminfo ||
-      ctx->simulated_mem_available_bytes > 0u || ctx->simulated_mem_available_set) {
+      weight_cache_budget_is_dynamic(ctx)) {
     ctx->weight_cache_max_bytes = compute_weight_cache_budget_bytes_impl(ctx);
   }
   if (ctx->weight_cache_max_entries == 0u) {
@@ -515,7 +615,7 @@ void weight_cache_evict_locked(ob_context* ctx,
                                const CachedWeightTile* keep = nullptr,
                                size_t incoming_entries = 1u) {
   const bool periodic_refresh =
-      (ctx->simulated_mem_available_bytes > 0u || ctx->simulated_mem_available_set) ||
+      weight_cache_budget_is_dynamic(ctx) ||
       (!ctx->mock_mode && ((ctx->weight_cache_misses & 31u) == 0u ||
                            ctx->weight_cache_bytes + incoming_bytes > ctx->weight_cache_max_bytes));
   ensure_weight_cache_budget(ctx, periodic_refresh);
@@ -550,7 +650,7 @@ CachedWeightTile* weight_cache_find_locked(ob_context* ctx, const WeightTileKey&
     ctx->weight_cache_lru.splice(ctx->weight_cache_lru.begin(), ctx->weight_cache_lru, t->lru_it);
   }
   ctx->weight_cache_hits += 1u;
-  if ((ctx->simulated_mem_available_bytes > 0u || ctx->simulated_mem_available_set) ||
+  if (weight_cache_budget_is_dynamic(ctx) ||
       (!ctx->mock_mode && (ctx->weight_cache_hits & 63u) == 0u)) {
     ensure_weight_cache_budget(ctx, true);
     if (ctx->weight_cache_bytes > ctx->weight_cache_max_bytes ||
@@ -2272,6 +2372,34 @@ size_t compute_weight_cache_budget_bytes(ob_context* ctx) {
   return compute_weight_cache_budget_bytes_impl(ctx);
 }
 
+bool probe_platform_mem_available(size_t* out_bytes) {
+  return read_system_mem_available_bytes(out_bytes);
+}
+
+bool weight_cache_sim_access(ob_context* ctx, uint64_t tag, size_t bytes, bool* out_hit) {
+  if (out_hit) *out_hit = false;
+  if (!ctx || bytes == 0u) return false;
+  std::lock_guard<std::mutex> lk(ctx->gemm_mu);
+  WeightTileKey key;
+  key.h1 = tag;
+  key.h2 = tag ^ 0x9e3779b97f4a7c15ULL;
+  key.bytes = bytes;
+  CachedWeightTile* existing = weight_cache_find_locked(ctx, key);
+  if (existing && existing->in_cache) {
+    if (out_hit) *out_hit = true;
+    return true;
+  }
+  CachedWeightTile* tile = new (std::nothrow) CachedWeightTile();
+  if (!tile) return false;
+  tile->key = key;
+  tile->ext2_bytes = bytes;
+  if (!weight_cache_insert_locked(ctx, tile)) {
+    delete tile;
+    return false;
+  }
+  return true;
+}
+
 uint32_t quant_scale_D_grid(double raw_d) {
   return quant_scale_D_grid_impl(raw_d);
 }
@@ -2751,6 +2879,7 @@ ob_status_t pack_quant_group_tile_locked(ob_context* ctx,
     if (wbuf) ob_buffer_free(wbuf);
     return wst;
   }
+  ctx->weight_pack_count += 1u;
 
   CachedWeightTile* tile = new (std::nothrow) CachedWeightTile();
   if (!tile) {
@@ -3189,6 +3318,7 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
                 drain_all_cleanup();
                 return wst;
               }
+              ctx->weight_pack_count += 1u;
               w_tile = new (std::nothrow) ob::CachedWeightTile();
               if (!w_tile) {
                 ob_buffer_free(wbuf);
@@ -4874,6 +5004,7 @@ ob_status_t ob_gemm_swiglu_int8(ob_context_t* ctx,
     ob_buffer_free(wbuf);
     return st;
   }
+  ctx->weight_pack_count += 1u;
 
   // Unique graph cache key binding shape + all 9 exact float scales (weight-agnostic Probe-A!)
   uint64_t gkey = ctx->freetile_enabled ? 0x46545F5357493831ULL : 0x535749385F303031ULL;
@@ -6033,6 +6164,7 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
             drain_all_cleanup();
             return wst;
           }
+          ctx->weight_pack_count += 1u;
           w_tile = new (std::nothrow) ob::CachedWeightTile();
           if (!w_tile) {
             ob_buffer_free(wbuf);
