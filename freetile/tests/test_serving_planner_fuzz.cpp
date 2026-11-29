@@ -127,7 +127,7 @@ int main() {
         bad_profile.generation = TpuGeneration::V5E;
         const auto knees = roofline_knees(bad_profile);
         check(knees.clock_hz == knees.clock_hz, "huge profile clock is finite or inf, no UB");
-        check((int64_t)mxus_per_chip(bad_profile) <= 0x7fffffffLL, "mxu product saturates");
+        check(mxus_per_chip(bad_profile) >= 0 && mxus_per_chip(bad_profile) == INT32_MAX, "mxu product saturates");
     }
 
     // 2) Paged KV: valid parity + hostile shapes + forged plans.
