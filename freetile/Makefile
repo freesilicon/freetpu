@@ -56,13 +56,14 @@ TEST_SPLINES      := $(BUILD_DIR)/test_splines_and_flash_attn
 TEST_PARITY       := $(BUILD_DIR)/test_buenos_parity
 TEST_TWIN         := $(BUILD_DIR)/test_freetile_twin
 TEST_SERVING      := $(BUILD_DIR)/test_serving_planner
+TEST_FUZZ         := $(BUILD_DIR)/test_serving_planner_fuzz
 
 .PHONY: all host twin test verify-header clean openbuenos-host
 
 all: host
 
 host: $(FREETILE_LIB) $(FREETILE_TWIN_LIB) $(TWIN_CLI) $(ROOT_TWIN_CLI) \
-      $(TEST_FREETILE) $(TEST_SPLINES) $(TEST_PARITY) $(TEST_TWIN) $(TEST_SERVING)
+      $(TEST_FREETILE) $(TEST_SPLINES) $(TEST_PARITY) $(TEST_TWIN) $(TEST_SERVING) $(TEST_FUZZ)
 
 twin: $(TWIN_CLI) $(ROOT_TWIN_CLI)
 
@@ -104,6 +105,10 @@ $(TEST_SERVING): $(THIS_DIR)/tests/test_serving_planner.cpp $(FREETILE_LIB) $(CO
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS_BASE) $< $(FREETILE_LIB) -o $@ $(LDFLAGS)
 
+$(TEST_FUZZ): $(THIS_DIR)/tests/test_serving_planner_fuzz.cpp $(FREETILE_LIB) $(CORE_HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS_BASE) $< $(FREETILE_LIB) -o $@ $(LDFLAGS)
+
 $(TEST_SPLINES): $(THIS_DIR)/tests/test_splines_and_flash_attn.cpp $(FREETILE_LIB) $(CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS_NOEXC) $< $(FREETILE_LIB) -o $@ $(LDFLAGS)
@@ -120,12 +125,13 @@ verify-header: $(TWIN_HDR)
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Wpedantic -Werror $<
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Wpedantic -Werror $<
 
-test: verify-header $(TEST_FREETILE) $(TEST_SPLINES) $(TEST_PARITY) $(TEST_TWIN) $(TEST_SERVING) $(ROOT_TWIN_CLI)
+test: verify-header $(TEST_FREETILE) $(TEST_SPLINES) $(TEST_PARITY) $(TEST_TWIN) $(TEST_SERVING) $(TEST_FUZZ) $(ROOT_TWIN_CLI)
 	$(TEST_FREETILE)
 	$(TEST_SPLINES)
 	$(TEST_PARITY)
 	$(TEST_TWIN)
 	$(TEST_SERVING)
+	$(TEST_FUZZ)
 
 clean:
 	rm -rf $(THIS_DIR)/build $(ROOT_TWIN_CLI)

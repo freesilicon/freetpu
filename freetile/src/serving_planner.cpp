@@ -23,6 +23,10 @@ constexpr size_t kMaxScheduleRequests = 100000u;
 
 constexpr uint64_t kMib = 1024ull * 1024ull;
 constexpr uint64_t kGib = 1024ull * 1024ull * 1024ull;
+constexpr size_t kMaxBlockTableEntries = 1u << 26;
+constexpr size_t kMaxMoeAssignmentEntries = 1u << 26;
+constexpr size_t kMaxMoeCompactEntries = 1u << 26;
+constexpr uint64_t kMaxMoeWorkspaceFloats = 1ull << 28;
 
 bool fail(const char** err, const char* message) {
     if (err != nullptr) {
@@ -353,9 +357,127 @@ GenerationProfile make_tpu7x() {
 
 bool profile_ready(const GenerationProfile& profile) {
     return profile.valid && profile.mxu_m > 0 && profile.mxu_n > 0 &&
-           profile.tensorcores_per_chip > 0 && profile.chiplets_per_chip > 0 &&
-           profile.hbm_bw_gbps > 0 && profile.bf16_tflops > 0 &&
-           profile.vmem_bytes_per_chip > 0;
+           profile.mxus_per_tensorcore > 0 && profile.tensorcores_per_chip > 0 &&
+           profile.chiplets_per_chip > 0 && profile.vpu_lanes > 0 &&
+           profile.vpu_sublanes > 0 && profile.hbm_bw_gbps > 0 &&
+           profile.bf16_tflops > 0 && profile.vmem_bytes_per_chip > 0;
+}
+
+bool valid_codebook_format(CodebookFormat format) {
+    switch (format) {
+        case CodebookFormat::IQ4_XS:
+        case CodebookFormat::NF4:
+        case CodebookFormat::BOF4:
+        case CodebookFormat::FP4_MXFP4:
+            return true;
+    }
+    return false;
+}
+
+bool valid_codebook_path(CodebookPath path) {
+    switch (path) {
+        case CodebookPath::LUT:
+        case CodebookPath::SELECT_TREE:
+        case CodebookPath::NATIVE_FP4:
+            return true;
+    }
+    return false;
+}
+
+bool paged_plan_consistent(const PagedKvPlan& plan) {
+    if (!plan.ok || plan.page_size == 0u || plan.kv_dim == 0u || plan.num_pages == 0u ||
+        plan.num_sequences == 0u || plan.block_stride == 0u) {
+        return false;
+    }
+    if (plan.seq_len.size() != static_cast<size_t>(plan.num_sequences)) {
+        return false;
+    }
+    if (plan.seq_offset.size() != static_cast<size_t>(plan.num_sequences) + 1u) {
+        return false;
+    }
+    const uint64_t expected_entries =
+        static_cast<uint64_t>(plan.num_sequences) * plan.block_stride;
+    if (expected_entries > 0xffffffffull ||
+        plan.block_table.size() != static_cast<size_t>(expected_entries)) {
+        return false;
+    }
+    if (expected_entries > kMaxBlockTableEntries) {
+        return false;
+    }
+    uint64_t cursor = 0u;
+    for (uint32_t seq = 0u; seq < plan.num_sequences; ++seq) {
+        if (plan.seq_offset[seq] != static_cast<uint32_t>(cursor)) {
+            return false;
+        }
+        const uint32_t len = plan.seq_len[seq];
+        if (len == 0u) {
+            return false;
+        }
+        const uint64_t pages =
+            (static_cast<uint64_t>(len) + plan.page_size - 1u) / plan.page_size;
+        if (pages > plan.block_stride) {
+            return false;
+        }
+        for (uint64_t page = 0u; page < pages; ++page) {
+            const uint32_t id =
+                plan.block_table[static_cast<size_t>(seq) * plan.block_stride + page];
+            if (id >= plan.num_pages) {
+                return false;
+            }
+        }
+        cursor += len;
+        if (cursor > 0xffffffffull) {
+            return false;
+        }
+    }
+    if (plan.seq_offset[plan.num_sequences] != static_cast<uint32_t>(cursor)) {
+        return false;
+    }
+    if (plan.total_tokens != static_cast<uint32_t>(cursor)) {
+        return false;
+    }
+    return true;
+}
+
+bool moe_plan_consistent(const MoeRoutePlan& plan) {
+    if (!plan.ok || plan.num_tokens == 0u || plan.num_experts == 0u || plan.top_k == 0u ||
+        plan.hidden_dim == 0u) {
+        return false;
+    }
+    const uint64_t assign = static_cast<uint64_t>(plan.num_tokens) * plan.top_k;
+    if (assign > kMaxMoeAssignmentEntries ||
+        plan.assignment.size() != static_cast<size_t>(assign) ||
+        plan.scatter_index.size() != static_cast<size_t>(assign)) {
+        return false;
+    }
+    const uint64_t compact = static_cast<uint64_t>(plan.num_experts) * plan.capacity;
+    if (compact > kMaxMoeCompactEntries ||
+        plan.compact_tokens.size() != static_cast<size_t>(compact)) {
+        return false;
+    }
+    if (plan.expert_counts.size() != static_cast<size_t>(plan.num_experts)) {
+        return false;
+    }
+    for (uint32_t expert = 0u; expert < plan.num_experts; ++expert) {
+        if (plan.expert_counts[expert] > plan.capacity) {
+            return false;
+        }
+    }
+    for (size_t i = 0u; i < compact; ++i) {
+        const int32_t token = plan.compact_tokens[i];
+        if (token < -1 || token >= static_cast<int32_t>(plan.num_tokens)) {
+            return false;
+        }
+    }
+    for (size_t i = 0u; i < assign; ++i) {
+        const int32_t index = plan.scatter_index[i];
+        if (index < -1 || static_cast<uint64_t>(static_cast<uint32_t>(index)) >= compact) {
+            if (index != -1) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 uint32_t context_length(const ServingRequest& request, RequestPhase phase) {
@@ -456,7 +578,8 @@ RooflineKnees roofline_knees(const GenerationProfile& profile) {
         return knees;
     }
     const double bf16_flops = static_cast<double>(profile.bf16_tflops) * 1.0e12;
-    const double mxus = static_cast<double>(mxus_per_chip(profile));
+    const double mxus = static_cast<double>(profile.mxus_per_tensorcore) *
+                        static_cast<double>(profile.tensorcores_per_chip);
     const double lattice = mxus * 2.0 * static_cast<double>(profile.mxu_m) *
                            static_cast<double>(profile.mxu_n);
     knees.mxu_bf16_flops_per_s = bf16_flops;
@@ -634,6 +757,9 @@ bool dequant_codebook(CodebookFormat format,
     if (out == nullptr && n_values == 0u) {
         return true;
     }
+    if (!valid_codebook_format(format) || !valid_codebook_path(path)) {
+        return fail(err, "unknown codebook format or path");
+    }
     if (!is_finite(static_cast<double>(scale))) {
         return fail(err, "codebook scale must be finite");
     }
@@ -716,6 +842,12 @@ bool plan_paged_kv(const PagedKvRequest& request, PagedKvPlan* out) {
         out->error = "paged KV working set is out of range";
         return false;
     }
+    const uint64_t block_entries =
+        static_cast<uint64_t>(request.num_sequences) * stride;
+    if (block_entries > kMaxBlockTableEntries) {
+        out->error = "paged KV block table is out of range";
+        return false;
+    }
     const uint64_t page_bytes = static_cast<uint64_t>(request.page_size) *
                                 static_cast<uint64_t>(request.kv_dim) * sizeof(float);
     if (page_bytes == 0u || total_pages > kMaxWorkingSetBytes / page_bytes) {
@@ -751,7 +883,8 @@ bool plan_paged_kv(const PagedKvRequest& request, PagedKvPlan* out) {
     for (uint32_t seq = 0u; seq < request.num_sequences; ++seq) {
         out->seq_offset[seq] = cursor;
         const uint32_t len = out->seq_len[seq];
-        const uint32_t pages = (len + request.page_size - 1u) / request.page_size;
+        const uint32_t pages = static_cast<uint32_t>(
+            (static_cast<uint64_t>(len) + request.page_size - 1u) / request.page_size);
         for (uint32_t page = 0u; page < pages; ++page) {
             out->block_table[static_cast<size_t>(seq) * stride + page] = next_page++;
         }
@@ -763,7 +896,7 @@ bool plan_paged_kv(const PagedKvRequest& request, PagedKvPlan* out) {
 }
 
 bool paged_plan_ready(const PagedKvPlan& plan, const char** err) {
-    if (!plan.ok || plan.page_size == 0u || plan.kv_dim == 0u || plan.num_pages == 0u) {
+    if (!paged_plan_consistent(plan)) {
         return fail(err, "paged KV plan is not ready");
     }
     return true;
@@ -776,7 +909,9 @@ bool paged_kv_pack(const PagedKvPlan& plan, const float* tokens, float* pages, c
     if (tokens == nullptr || pages == nullptr) {
         return fail(err, "paged KV buffers are required");
     }
-    const uint64_t page_floats = static_cast<uint64_t>(plan.num_pages) * plan.page_size * plan.kv_dim;
+    const uint64_t page_floats = static_cast<uint64_t>(plan.num_pages) *
+                                 static_cast<uint64_t>(plan.page_size) *
+                                 static_cast<uint64_t>(plan.kv_dim);
     std::memset(pages, 0, static_cast<size_t>(page_floats) * sizeof(float));
     for (uint32_t seq = 0u; seq < plan.num_sequences; ++seq) {
         const uint32_t len = plan.seq_len[seq];
@@ -784,8 +919,14 @@ bool paged_kv_pack(const PagedKvPlan& plan, const float* tokens, float* pages, c
             const uint32_t page_slot = token / plan.page_size;
             const uint32_t page = plan.block_table[static_cast<size_t>(seq) * plan.block_stride + page_slot];
             const uint32_t offset = token % plan.page_size;
-            const float* src = tokens + (static_cast<size_t>(plan.seq_offset[seq] + token) * plan.kv_dim);
-            float* dst = pages + (static_cast<size_t>(page * plan.page_size + offset) * plan.kv_dim);
+            const size_t src_index =
+                (static_cast<size_t>(plan.seq_offset[seq]) + token) *
+                static_cast<size_t>(plan.kv_dim);
+            const size_t dst_index =
+                (static_cast<size_t>(page) * static_cast<size_t>(plan.page_size) + offset) *
+                static_cast<size_t>(plan.kv_dim);
+            const float* src = tokens + src_index;
+            float* dst = pages + dst_index;
             std::memcpy(dst, src, static_cast<size_t>(plan.kv_dim) * sizeof(float));
         }
     }
@@ -805,8 +946,14 @@ bool paged_kv_gather(const PagedKvPlan& plan, const float* pages, float* tokens,
             const uint32_t page_slot = token / plan.page_size;
             const uint32_t page = plan.block_table[static_cast<size_t>(seq) * plan.block_stride + page_slot];
             const uint32_t offset = token % plan.page_size;
-            const float* src = pages + (static_cast<size_t>(page * plan.page_size + offset) * plan.kv_dim);
-            float* dst = tokens + (static_cast<size_t>(plan.seq_offset[seq] + token) * plan.kv_dim);
+            const size_t src_index =
+                (static_cast<size_t>(page) * static_cast<size_t>(plan.page_size) + offset) *
+                static_cast<size_t>(plan.kv_dim);
+            const size_t dst_index =
+                (static_cast<size_t>(plan.seq_offset[seq]) + token) *
+                static_cast<size_t>(plan.kv_dim);
+            const float* src = pages + src_index;
+            float* dst = tokens + dst_index;
             std::memcpy(dst, src, static_cast<size_t>(plan.kv_dim) * sizeof(float));
         }
     }
@@ -872,8 +1019,17 @@ bool plan_moe_route(const MoeRouteRequest& request, MoeRoutePlan* out) {
         return false;
     }
 
-    const size_t assign_count = static_cast<size_t>(request.num_tokens) * request.top_k;
-    const size_t compact_count = static_cast<size_t>(request.num_experts) * capacity;
+    const uint64_t assign_count_u64 =
+        static_cast<uint64_t>(request.num_tokens) * request.top_k;
+    const uint64_t compact_count_u64 =
+        static_cast<uint64_t>(request.num_experts) * capacity;
+    if (assign_count_u64 > kMaxMoeAssignmentEntries ||
+        compact_count_u64 > kMaxMoeCompactEntries) {
+        out->error = "MoE route tables are out of range";
+        return false;
+    }
+    const size_t assign_count = static_cast<size_t>(assign_count_u64);
+    const size_t compact_count = static_cast<size_t>(compact_count_u64);
     out->num_tokens = request.num_tokens;
     out->num_experts = request.num_experts;
     out->top_k = request.top_k;
@@ -944,7 +1100,7 @@ bool moe_apply_reference(const MoeRoutePlan& plan,
                          const float* token_hidden,
                          float* token_out,
                          const char** err) {
-    if (!plan.ok || plan.hidden_dim == 0u) {
+    if (!moe_plan_consistent(plan)) {
         return fail(err, "MoE plan is not ready");
     }
     if (token_hidden == nullptr || token_out == nullptr) {
@@ -952,13 +1108,18 @@ bool moe_apply_reference(const MoeRoutePlan& plan,
     }
     const uint32_t hidden = plan.hidden_dim;
     const size_t compact_count = plan.compact_tokens.size();
-    std::vector<float> workspace(compact_count * hidden, 0.0f);
+    const uint64_t workspace_floats =
+        static_cast<uint64_t>(compact_count) * static_cast<uint64_t>(hidden);
+    if (workspace_floats > kMaxMoeWorkspaceFloats) {
+        return fail(err, "MoE workspace is out of range");
+    }
+    std::vector<float> workspace(static_cast<size_t>(workspace_floats), 0.0f);
     for (uint32_t expert = 0u; expert < plan.num_experts; ++expert) {
         const float weight = static_cast<float>(expert + 1u);
         const size_t base = static_cast<size_t>(expert) * plan.capacity;
         for (uint32_t local = 0u; local < plan.expert_counts[expert]; ++local) {
             const int32_t token = plan.compact_tokens[base + local];
-            if (token < 0) {
+            if (token < 0 || static_cast<uint32_t>(token) >= plan.num_tokens) {
                 return fail(err, "compact expert slot is empty");
             }
             const float* src = token_hidden + static_cast<size_t>(token) * hidden;
@@ -1023,6 +1184,9 @@ SliceTopology slice_topology(SliceShape shape) {
 
 uint64_t fnv1a64(const void* data, size_t size) {
     uint64_t hash = 14695981039346656037ull;
+    if (data == nullptr) {
+        return hash;
+    }
     const auto* bytes = static_cast<const uint8_t*>(data);
     for (size_t i = 0u; i < size; ++i) {
         hash ^= bytes[i];
@@ -1077,7 +1241,15 @@ bool d2d_buddy(const SliceTopology& topology, const ChipPlacement& place, ChipPl
         return false;
     }
     const uint32_t devices = slice_device_count(topology);
-    if (place.device >= devices || place.chiplet > 1u) {
+    if (devices == 0u || place.device >= devices || place.chiplet > 1u) {
+        return false;
+    }
+    const uint64_t packages =
+        static_cast<uint64_t>(topology.dim_x) * static_cast<uint64_t>(topology.dim_y);
+    if (static_cast<uint64_t>(place.package) >= packages) {
+        return false;
+    }
+    if (place.chip_x >= topology.dim_x || place.chip_y >= topology.dim_y) {
         return false;
     }
     *buddy = place;

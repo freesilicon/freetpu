@@ -73,7 +73,15 @@ struct GenerationProfile {
 };
 
 inline int32_t mxus_per_chip(const GenerationProfile& profile) {
-    return profile.mxus_per_tensorcore * profile.tensorcores_per_chip;
+    const int64_t product = static_cast<int64_t>(profile.mxus_per_tensorcore) *
+                            static_cast<int64_t>(profile.tensorcores_per_chip);
+    if (product > static_cast<int64_t>(0x7fffffff)) {
+        return 0x7fffffff;
+    }
+    if (product < static_cast<int64_t>(-0x7fffffff - 1)) {
+        return static_cast<int32_t>(-0x7fffffff - 1);
+    }
+    return static_cast<int32_t>(product);
 }
 
 GenerationProfile generation_profile(TpuGeneration generation);
@@ -382,7 +390,16 @@ struct ScheduleStep {
 };
 
 inline uint32_t slice_device_count(const SliceTopology& topology) {
-    return topology.dim_x * topology.dim_y * topology.chiplets_per_chip;
+    if (topology.dim_x == 0u || topology.dim_y == 0u || topology.chiplets_per_chip == 0u) {
+        return 0u;
+    }
+    const uint64_t total = static_cast<uint64_t>(topology.dim_x) *
+                           static_cast<uint64_t>(topology.dim_y) *
+                           static_cast<uint64_t>(topology.chiplets_per_chip);
+    if (total > 0xffffffffull) {
+        return 0u;
+    }
+    return static_cast<uint32_t>(total);
 }
 
 SliceTopology slice_topology(SliceShape shape);

@@ -40,6 +40,13 @@ target_link_libraries(test_serving_planner PRIVATE freetile)
 target_compile_options(test_serving_planner PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME freetile_serving_planner_tests COMMAND test_serving_planner)
 
+add_executable(test_serving_planner_fuzz
+    tests/test_serving_planner_fuzz.cpp
+)
+target_link_libraries(test_serving_planner_fuzz PRIVATE freetile)
+target_compile_options(test_serving_planner_fuzz PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME freetile_serving_planner_fuzz COMMAND test_serving_planner_fuzz)
+
 option(FREETILE_BUILD_BUENOS_PARITY_TEST "Build bit-exact parity test against sibling libopenbuenos" ON)
 option(FREETILE_BUILD_DIGITAL_TWIN "Build freetile-twin digital twin library, CLI, and tests" ON)
 
