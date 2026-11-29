@@ -1260,9 +1260,27 @@ PJRT_Error* ot_pjrt_client_create(PJRT_Client_Create_Args* args) {
       chiplets_per_func =
           mock_geom.logical_chiplets_per_pci_func > 0 ? mock_geom.logical_chiplets_per_pci_func : 1u;
     }
+    // Fail closed on any zero or absurd topology derived from hostile env/geometry.
+    if (pci_funcs == 0 || chiplets_per_func == 0) {
+      return make_err(PJRT_Error_Code_INTERNAL, "invalid mock topology: zero pci/chiplet count");
+    }
+    if (pci_funcs > 64u || chiplets_per_func > 64u) {
+      return make_err(PJRT_Error_Code_INTERNAL, "invalid mock topology: exceeds sanity bound");
+    }
   }
 
+  if (pci_funcs == 0 || chiplets_per_func == 0 || pci_funcs > 64u ||
+      chiplets_per_func > 64u) {
+    return make_err(PJRT_Error_Code_INTERNAL, "invalid topology dimensions");
+  }
+  // Overflow guard: total_logical = pci_funcs * chiplets_per_func must not wrap size_t.
+  if (chiplets_per_func != 0 && (pci_funcs > (std::numeric_limits<size_t>::max() / chiplets_per_func))) {
+    return make_err(PJRT_Error_Code_INTERNAL, "mock topology size overflow");
+  }
   const size_t total_logical = pci_funcs * chiplets_per_func;
+  if (total_logical == 0 || total_logical > 64u) {
+    return make_err(PJRT_Error_Code_INTERNAL, "mock topology logical device count out of range");
+  }
   std::vector<int> selected_ids;
   if (has_visible_devs) {
     selected_ids.reserve(visible_devs.size());

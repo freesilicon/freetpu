@@ -27,7 +27,7 @@ bool parse_hex_u64(const std::string& text, uint64_t* out) {
   char* end = nullptr;
   errno = 0;
   unsigned long long v = std::strtoull(text.c_str(), &end, 0);
-  if (errno != 0 || end == text.c_str()) return false;
+  if (errno != 0 || end == text.c_str() || (end && *end != '\0')) return false;
   *out = static_cast<uint64_t>(v);
   return true;
 }

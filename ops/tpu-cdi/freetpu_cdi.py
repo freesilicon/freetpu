@@ -134,18 +134,27 @@ TPU_HBM_GIB_PER_LOGICAL_DEVICE: Dict[str, int] = {
 }
 
 
-def tpu_topology_metadata(generation: str) -> Dict[str, int]:
+def tpu_topology_metadata(generation: object) -> Dict[str, Optional[int]]:
     """Return `{'chiplets_per_pkg': int, 'hbm_gib_per_logical_device': int|None}`."""
+    # Fail-closed: any non-str or unhashable generation defaults to 1/None.
+    if not isinstance(generation, str):
+        return {"chiplets_per_pkg": 1, "hbm_gib_per_logical_device": None}
     gen = generation
-    chiplets = (
-        _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(gen, 1)
-        if gen in _PCI_FUNCTIONS_PER_PHYSICAL_CHIP
-        else TPU_CHIPLETS_PER_PKG.get(gen, 1)
-    )
+    try:
+        chiplets = (
+            _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(gen, 1)
+            if gen in _PCI_FUNCTIONS_PER_PHYSICAL_CHIP
+            else TPU_CHIPLETS_PER_PKG.get(gen, 1)
+        )
+        hbm = TPU_HBM_GIB_PER_LOGICAL_DEVICE.get(gen)
+    except TypeError:
+        return {"chiplets_per_pkg": 1, "hbm_gib_per_logical_device": None}
     return {
         "chiplets_per_pkg": chiplets,
-        "hbm_gib_per_logical_device": TPU_HBM_GIB_PER_LOGICAL_DEVICE.get(gen),
+        "hbm_gib_per_logical_device": hbm,
     }
+
+
 _SYSFS_PCI_ROOT_RE = re.compile(r"^pci([0-9a-fA-F]{4,}:[0-9a-fA-F]{2})\Z")
 _ALLOWED_HOOK_NAMES = frozenset(
     {
@@ -2229,6 +2238,14 @@ def build_cdi_spec(
                 only_numa = next(iter(unit_numas))
                 if only_numa is not None:
                     ann["freetpu.dev/numa-node"] = str(only_numa)
+            # Emit topology metadata for homogeneous shared groups (Ironwood dual-chiplet).
+            if len(set(unit_gens)) == 1:
+                _shared_meta = tpu_topology_metadata(unit_gens[0])
+                ann["freetpu.dev/chiplets-per-pkg"] = str(_shared_meta["chiplets_per_pkg"])
+                if _shared_meta["hbm_gib_per_logical_device"] is not None:
+                    ann["freetpu.dev/hbm-gib-per-logical-device"] = str(
+                        _shared_meta["hbm_gib_per_logical_device"]
+                    )
             if devnums_str:
                 ann["freetpu.dev/vfio-devnums"] = devnums_str
             devices.append(
