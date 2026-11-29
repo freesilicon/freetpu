@@ -63,9 +63,16 @@ def _lut(idx, table, tree):
 
 
 def dequant_iq4_xs_row(block_bytes, k, tree=True):
-    """Dequantize one IQ4_XS row of width k (136 B per 256 weights)."""
-    out = np.empty(k, dtype=np.float32)
-    for sb in range(k // 256):
+    """Dequantize one IQ4_XS row of width k (136 B per 256 weights).
+
+    Handles non-multiple k tails (partial super-block) so every output is
+    written; k may be any value, trailing partial super-block uses the
+    same scale decoding and only the first k%256 values are produced.
+    """
+    out = np.zeros(k, dtype=np.float32)
+    nsb_full = k // 256
+    rem = k % 256
+    for sb in range(nsb_full):
         blk = block_bytes[sb * 136:(sb + 1) * 136]
         d = float(np.frombuffer(blk[0:2], dtype=np.float16)[0])
         scales_h = struct.unpack_from("<H", blk, 2)[0]
@@ -78,12 +85,33 @@ def dequant_iq4_xs_row(block_bytes, k, tree=True):
             base = sb * 256 + ib * 32
             out[base:base + 16] = dl * _lut(chunk & 0xF, KVALUES_IQ4NL, tree)
             out[base + 16:base + 32] = dl * _lut(chunk >> 4, KVALUES_IQ4NL, tree)
+    if rem:
+        sb = nsb_full
+        blk = block_bytes[sb * 136:(sb + 1) * 136]
+        d = float(np.frombuffer(blk[0:2], dtype=np.float16)[0])
+        scales_h = struct.unpack_from("<H", blk, 2)[0]
+        scales_l = blk[4:8]
+        qs = np.frombuffer(blk[8:136], dtype=np.uint8)
+        for ib in range(8):
+            base = ib * 32
+            if base >= rem:
+                break
+            want = min(32, rem - base)
+            ls = ((scales_l[ib // 2] >> (4 * (ib & 1))) & 0xF) | (((scales_h >> (2 * ib)) & 3) << 4)
+            dl = np.float32(d) * np.float32(ls - 32)
+            chunk = qs[ib * 16:(ib + 1) * 16]
+            out_base = sb * 256 + base
+            if want <= 16:
+                out[out_base:out_base + want] = dl * _lut(chunk[:want] & 0xF, KVALUES_IQ4NL, tree)
+            else:
+                out[out_base:out_base + 16] = dl * _lut(chunk & 0xF, KVALUES_IQ4NL, tree)
+                out[out_base + 16:out_base + want] = dl * _lut(chunk[:want - 16] >> 4, KVALUES_IQ4NL, tree)
     return out
 
 
 def iq4xs_dequant_matmul(a_mk, w_bytes, m, k, n, tree=True):
     """C[MxN] = A[MxK] @ dequant(W)^T, W = N IQ4_XS rows. Float32 accum."""
-    row_bytes = (k // 256) * 136
+    row_bytes = ((k + 255) // 256) * 136
     w = np.empty((n, k), dtype=np.float32)
     for r in range(n):
         w[r] = dequant_iq4_xs_row(w_bytes[r * row_bytes:(r + 1) * row_bytes], k, tree)
@@ -91,6 +119,10 @@ def iq4xs_dequant_matmul(a_mk, w_bytes, m, k, n, tree=True):
 
 
 def count_selects(bits=4):
+    if bits < 0 or bits >= 32:
+        raise ValueError("bits out of range (0..31 for select count)")
+    if bits == 0:
+        return 0
     return (1 << bits) - 1
 
 

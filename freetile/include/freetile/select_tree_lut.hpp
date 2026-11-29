@@ -90,7 +90,11 @@ constexpr int32_t select_tree4_i32(uint32_t idx, const int32_t* table16) {
 float select_tree_f32(uint32_t idx, const float* table, uint32_t bits);
 
 // Number of select ops in a `bits`-wide tree: 2^bits - 1.
-constexpr uint32_t select_tree_select_count(uint32_t bits) { return (1u << bits) - 1u; }
+// Hardened against shift UB for bits >= 32: saturates to UINT32_MAX.
+constexpr uint32_t select_tree_select_count(uint32_t bits) {
+    return bits >= 32u ? 0xFFFFFFFFu
+                         : static_cast<uint32_t>((1ULL << bits) - 1ULL);
+}
 
 // --- GGUF block layouts (byte-identical to libopenbuenos) -----------------
 #pragma pack(push, 1)

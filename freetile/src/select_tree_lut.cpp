@@ -102,9 +102,13 @@ float fp16_to_f32(uint16_t h) {
 }
 
 void dequant_iq4_nl_row(const void* blocks, uint32_t k, float* out, bool tree) {
+    if (!blocks || !out) throw std::invalid_argument("dequant_iq4_nl_row: null pointer");
+    if (k == 0) return;
     const auto* blks = static_cast<const BlockIq4Nl*>(blocks);
     const float* t = codebook4_table_f32(Codebook4::IQ4_NL).data();
-    for (uint32_t b = 0, nb = k / 32; b < nb; ++b) {
+    const uint32_t nb_full = k / 32;
+    const uint32_t rem = k % 32;
+    for (uint32_t b = 0; b < nb_full; ++b) {
         const float d = fp16_to_f32(load_u16(&blks[b].d));
         float* y = out + b * 32;
         for (uint32_t j = 0; j < 16; ++j) {
@@ -113,12 +117,33 @@ void dequant_iq4_nl_row(const void* blocks, uint32_t k, float* out, bool tree) {
             y[j + 16] = d * lut4(byte >> 4, t, tree);
         }
     }
+    if (rem) {
+        const uint32_t b = nb_full;
+        const float d = fp16_to_f32(load_u16(&blks[b].d));
+        float* y = out + b * 32;
+        const uint32_t take = rem < 16 ? rem : 16;
+        for (uint32_t j = 0; j < take; ++j) {
+            const uint8_t byte = blks[b].qs[j];
+            y[j] = d * lut4(byte & 0xFu, t, tree);
+        }
+        if (rem > 16) {
+            const uint32_t hi = rem - 16;
+            for (uint32_t j = 0; j < hi; ++j) {
+                const uint8_t byte = blks[b].qs[j];
+                y[16 + j] = d * lut4(byte >> 4, t, tree);
+            }
+        }
+    }
 }
 
 void dequant_iq4_xs_row(const void* blocks, uint32_t k, float* out, bool tree) {
+    if (!blocks || !out) throw std::invalid_argument("dequant_iq4_xs_row: null pointer");
+    if (k == 0) return;
     const auto* blks = static_cast<const BlockIq4Xs*>(blocks);
     const float* t = codebook4_table_f32(Codebook4::IQ4_XS).data();
-    for (uint32_t sb = 0, nsb = k / 256; sb < nsb; ++sb) {
+    const uint32_t nsb_full = k / 256;
+    const uint32_t rem256 = k % 256;
+    for (uint32_t sb = 0; sb < nsb_full; ++sb) {
         const BlockIq4Xs& blk = blks[sb];
         const float d = fp16_to_f32(load_u16(&blk.d));
         const uint16_t scales_h = load_u16(&blk.scales_h);
@@ -137,10 +162,47 @@ void dequant_iq4_xs_row(const void* blocks, uint32_t k, float* out, bool tree) {
             y += 32; qs += 16;
         }
     }
+    if (rem256) {
+        const uint32_t sb = nsb_full;
+        const BlockIq4Xs& blk = blks[sb];
+        const float d = fp16_to_f32(load_u16(&blk.d));
+        const uint16_t scales_h = load_u16(&blk.scales_h);
+        const uint8_t* qs = blk.qs;
+        float* y = out + sb * 256;
+        for (uint32_t ib = 0; ib < 8; ++ib) {
+            const uint32_t base = ib * 32;
+            if (base >= rem256) break;
+            const uint32_t want = rem256 - base < 32 ? rem256 - base : 32;
+            const int32_t ls = static_cast<int32_t>(
+                ((blk.scales_l[ib / 2] >> (4u * (ib & 1u))) & 0x0Fu) |
+                (((scales_h >> (2u * ib)) & 3u) << 4));
+            const float dl = d * static_cast<float>(ls - 32);
+            const uint8_t* qib = qs + ib * 16;
+            if (want <= 16) {
+                for (uint32_t j = 0; j < want; ++j) {
+                    const uint8_t byte = qib[j];
+                    y[j] = dl * lut4(byte & 0xFu, t, tree);
+                }
+            } else {
+                for (uint32_t j = 0; j < 16; ++j) {
+                    const uint8_t byte = qib[j];
+                    y[j] = dl * lut4(byte & 0xFu, t, tree);
+                }
+                const uint32_t hi = want - 16;
+                for (uint32_t j = 0; j < hi; ++j) {
+                    const uint8_t byte = qib[j];
+                    y[16 + j] = dl * lut4(byte >> 4, t, tree);
+                }
+            }
+            y += 32;
+        }
+    }
 }
 
 void dequant_codebook4_row(Codebook4 cb, const uint8_t* nibbles, const float* scales32,
                            uint32_t k, float* out, bool tree) {
+    if (!nibbles || !scales32 || !out) throw std::invalid_argument("dequant_codebook4_row: null pointer");
+    if (k == 0) return;
     const float* t = codebook4_table_f32(cb).data();
     for (uint32_t i = 0; i < k; ++i) {
         const uint8_t byte = nibbles[i / 2];
@@ -151,7 +213,14 @@ void dequant_codebook4_row(Codebook4 cb, const uint8_t* nibbles, const float* sc
 
 void iq4xs_dequant_matmul(const float* a_mk, const void* w_blocks_nk, float* c_mn,
                           uint32_t m, uint32_t k, uint32_t n, bool tree) {
-    const size_t row_bytes = static_cast<size_t>(k / 256) * sizeof(BlockIq4Xs);
+    if (!a_mk || !w_blocks_nk || !c_mn) throw std::invalid_argument("iq4xs_dequant_matmul: null pointer");
+    if (m == 0 || n == 0 || k == 0) return;
+    if (k % 256 != 0) {
+        // Allow non-multiple K but require correct ceil row stride; partial tails are
+        // handled by dequant_iq4_xs_row. This keeps the byte layout ceil(K/256)*136.
+    }
+    const size_t nsb = (static_cast<size_t>(k) + 255u) / 256u;
+    const size_t row_bytes = nsb * sizeof(BlockIq4Xs);
     std::vector<float> wrow(k);
     for (uint32_t ni = 0; ni < n; ++ni) {
         dequant_iq4_xs_row(static_cast<const uint8_t*>(w_blocks_nk) + ni * row_bytes, k,
