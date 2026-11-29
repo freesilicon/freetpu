@@ -12,6 +12,7 @@ add_library(freetile STATIC
     src/buenos_splines.cpp
     src/flash_attn_planner.cpp
     src/malibu_profile.cpp
+    src/serving_planner.cpp
 )
 target_include_directories(freetile PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_options(freetile PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -31,6 +32,13 @@ target_link_libraries(test_splines_and_flash_attn PRIVATE freetile)
 target_compile_options(test_splines_and_flash_attn PRIVATE
     -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
 add_test(NAME freetile_splines_flash_attn_tests COMMAND test_splines_and_flash_attn)
+
+add_executable(test_serving_planner
+    tests/test_serving_planner.cpp
+)
+target_link_libraries(test_serving_planner PRIVATE freetile)
+target_compile_options(test_serving_planner PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME freetile_serving_planner_tests COMMAND test_serving_planner)
 
 option(FREETILE_BUILD_BUENOS_PARITY_TEST "Build bit-exact parity test against sibling libopenbuenos" ON)
 option(FREETILE_BUILD_DIGITAL_TWIN "Build freetile-twin digital twin library, CLI, and tests" ON)

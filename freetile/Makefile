@@ -27,7 +27,8 @@ CORE_SRCS := \
 	$(THIS_DIR)/src/buenos_emitter.cpp \
 	$(THIS_DIR)/src/buenos_splines.cpp \
 	$(THIS_DIR)/src/flash_attn_planner.cpp \
-	$(THIS_DIR)/src/malibu_profile.cpp
+	$(THIS_DIR)/src/malibu_profile.cpp \
+	$(THIS_DIR)/src/serving_planner.cpp
 
 CORE_HDRS := \
 	$(THIS_DIR)/include/freetile/tile_ir.hpp \
@@ -35,7 +36,8 @@ CORE_HDRS := \
 	$(THIS_DIR)/include/freetile/buenos_emitter.hpp \
 	$(THIS_DIR)/include/freetile/buenos_splines.hpp \
 	$(THIS_DIR)/include/freetile/flash_attn_planner.hpp \
-	$(THIS_DIR)/include/freetile/malibu_profile.hpp
+	$(THIS_DIR)/include/freetile/malibu_profile.hpp \
+	$(THIS_DIR)/include/freetile/serving_planner.hpp
 
 TWIN_HDR := $(THIS_DIR)/include/freetile/twin.h
 TWIN_SRC := $(THIS_DIR)/src/twin.cpp
@@ -53,13 +55,14 @@ TEST_FREETILE     := $(BUILD_DIR)/test_freetile
 TEST_SPLINES      := $(BUILD_DIR)/test_splines_and_flash_attn
 TEST_PARITY       := $(BUILD_DIR)/test_buenos_parity
 TEST_TWIN         := $(BUILD_DIR)/test_freetile_twin
+TEST_SERVING      := $(BUILD_DIR)/test_serving_planner
 
 .PHONY: all host twin test verify-header clean openbuenos-host
 
 all: host
 
 host: $(FREETILE_LIB) $(FREETILE_TWIN_LIB) $(TWIN_CLI) $(ROOT_TWIN_CLI) \
-      $(TEST_FREETILE) $(TEST_SPLINES) $(TEST_PARITY) $(TEST_TWIN)
+      $(TEST_FREETILE) $(TEST_SPLINES) $(TEST_PARITY) $(TEST_TWIN) $(TEST_SERVING)
 
 twin: $(TWIN_CLI) $(ROOT_TWIN_CLI)
 
@@ -97,6 +100,10 @@ $(TEST_FREETILE): $(THIS_DIR)/tests/test_freetile.cpp $(FREETILE_LIB) $(CORE_HDR
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS_BASE) $< $(FREETILE_LIB) -o $@ $(LDFLAGS)
 
+$(TEST_SERVING): $(THIS_DIR)/tests/test_serving_planner.cpp $(FREETILE_LIB) $(CORE_HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS_BASE) $< $(FREETILE_LIB) -o $@ $(LDFLAGS)
+
 $(TEST_SPLINES): $(THIS_DIR)/tests/test_splines_and_flash_attn.cpp $(FREETILE_LIB) $(CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS_NOEXC) $< $(FREETILE_LIB) -o $@ $(LDFLAGS)
@@ -113,11 +120,12 @@ verify-header: $(TWIN_HDR)
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Wpedantic -Werror $<
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Wpedantic -Werror $<
 
-test: verify-header $(TEST_FREETILE) $(TEST_SPLINES) $(TEST_PARITY) $(TEST_TWIN) $(ROOT_TWIN_CLI)
+test: verify-header $(TEST_FREETILE) $(TEST_SPLINES) $(TEST_PARITY) $(TEST_TWIN) $(TEST_SERVING) $(ROOT_TWIN_CLI)
 	$(TEST_FREETILE)
 	$(TEST_SPLINES)
 	$(TEST_PARITY)
 	$(TEST_TWIN)
+	$(TEST_SERVING)
 
 clean:
 	rm -rf $(THIS_DIR)/build $(ROOT_TWIN_CLI)
