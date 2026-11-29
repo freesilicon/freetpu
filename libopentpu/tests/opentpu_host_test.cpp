@@ -2524,6 +2524,73 @@ static void test_pjrt_dual_chiplet_tpu7x_enumeration() {
   printf("[PASS] test_pjrt_dual_chiplet_tpu7x_enumeration\n");
 }
 
+static void test_pjrt_single_chiplet_tpu7x_enumeration() {
+  const PJRT_Api* api = GetPjrtApi();
+  OT_CHECK(api != nullptr);
+
+  // Alternative Day-1 PCI enumeration: 8 single-chiplet PCI functions each
+  // exposing one logical TensorCore. Must still yield 8 logical devices with
+  // the same tpu7x HAL geometry as the 4 dual-chiplet-function default:
+  // MXU 256x256, FP8 inner tile (4,1), 96 GiB HBM3e per logical device.
+  setenv("OPENTPU_MOCK", "1", 1);
+  setenv("OPENTPU_MOCK_CHIP", "tpu7x", 1);
+  setenv("OPENTPU_MOCK_TOPOLOGY", "tpu7x-4t-single", 1);
+
+  PJRT_Client_Create_Args c_args = {};
+  c_args.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;
+  OT_CHECK(api->PJRT_Client_Create(&c_args) == nullptr && c_args.client != nullptr);
+
+  PJRT_Client_AddressableDevices_Args d_args = {};
+  d_args.struct_size = PJRT_Client_AddressableDevices_Args_STRUCT_SIZE;
+  d_args.client = c_args.client;
+  OT_CHECK(api->PJRT_Client_AddressableDevices(&d_args) == nullptr);
+  OT_CHECK(d_args.num_addressable_devices == 8u);
+
+  ot_device_geometry_t g7 = {};
+  OT_CHECK(ot_chip_geometry_for_device_id(0x0075u, &g7) == OT_OK);
+  OT_CHECK(g7.chip_gen == OT_CHIP_TPU7X);
+  OT_CHECK(g7.mxu_rows == 256u && g7.mxu_cols == 256u);
+  OT_CHECK(g7.fp8_inner_rows == 4u && g7.fp8_inner_cols == 1u);
+  OT_CHECK(g7.supports_native_fp8 == 1u);
+  OT_CHECK(g7.hbm_bytes_per_logical_chiplet == (96ULL << 30));
+
+  for (size_t i = 0; i < 8u; ++i) {
+    PJRT_Device_GetDescription_Args gd = {};
+    gd.struct_size = PJRT_Device_GetDescription_Args_STRUCT_SIZE;
+    gd.device = d_args.addressable_devices[i];
+    OT_CHECK(api->PJRT_Device_GetDescription(&gd) == nullptr);
+
+    PJRT_DeviceDescription_Id_Args id_args = {};
+    id_args.struct_size = PJRT_DeviceDescription_Id_Args_STRUCT_SIZE;
+    id_args.device_description = gd.device_description;
+    OT_CHECK(api->PJRT_DeviceDescription_Id(&id_args) == nullptr);
+    OT_CHECK(id_args.id == static_cast<int>(i));
+
+    PJRT_DeviceDescription_Kind_Args k_args = {};
+    k_args.struct_size = PJRT_DeviceDescription_Kind_Args_STRUCT_SIZE;
+    k_args.device_description = gd.device_description;
+    OT_CHECK(api->PJRT_DeviceDescription_Kind(&k_args) == nullptr);
+    OT_CHECK(std::string(k_args.device_kind, k_args.device_kind_size) == "TPU v7x");
+
+    PJRT_DeviceDescription_Attributes_Args attr_args = {};
+    attr_args.struct_size = PJRT_DeviceDescription_Attributes_Args_STRUCT_SIZE;
+    attr_args.device_description = gd.device_description;
+    OT_CHECK(api->PJRT_DeviceDescription_Attributes(&attr_args) == nullptr);
+    // Single-chiplet functions expose only coords (no core_on_chip).
+    OT_CHECK(attr_args.num_attributes == 1u);
+  }
+
+  PJRT_Client_Destroy_Args cd_args = {};
+  cd_args.struct_size = PJRT_Client_Destroy_Args_STRUCT_SIZE;
+  cd_args.client = c_args.client;
+  OT_CHECK(api->PJRT_Client_Destroy(&cd_args) == nullptr);
+
+  unsetenv("OPENTPU_MOCK_TOPOLOGY");
+  unsetenv("OPENTPU_MOCK_CHIP");
+  unsetenv("OPENTPU_MOCK");
+  printf("[PASS] test_pjrt_single_chiplet_tpu7x_enumeration\n");
+}
+
 static void test_pjrt_multidevice_isolation_and_topology() {
   const PJRT_Api* api = GetPjrtApi();
   OT_CHECK(api != nullptr);
@@ -3282,6 +3349,7 @@ int main() {
   test_mock_multitile_and_quant_matmul();
   test_multigen_hal_geometry_and_rebar();
   test_pjrt_dual_chiplet_tpu7x_enumeration();
+  test_pjrt_single_chiplet_tpu7x_enumeration();
   test_pjrt_multidevice_isolation_and_topology();
   printf("ALL_HOST_TESTS_PASSED\n");
   return 0;

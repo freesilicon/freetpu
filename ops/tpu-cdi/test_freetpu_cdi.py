@@ -6580,6 +6580,56 @@ class FreeTpuCdiTests(unittest.TestCase):
                 for d_rec in all_devs:
                     self.assertIn(d_rec["bdf"], obs_ann)
 
+    def test_tpu7x_dual_chiplet_topology_metadata(self) -> None:
+        # Issue #21: tpu7x Ironwood exposes 8 logical devices (2 chiplets per
+        # 192 GiB package) x 96 GiB HBM3e each. 0x1ae0:0x0075 is provisional
+        # pending Day-1 `lspci -nn` capture.
+        self.assertEqual(freetpu_cdi.TPU_PCI_DEVICES["0x0075"][0], "tpu7x")
+        self.assertEqual(freetpu_cdi.TPU_PCI_DEVICES["0x0076"][0], "tpu7x")
+        self.assertEqual(freetpu_cdi.TPU_CHIPLETS_PER_PKG["tpu7x"], 2)
+        self.assertEqual(freetpu_cdi.TPU_HBM_GIB_PER_LOGICAL_DEVICE["tpu7x"], 96)
+        self.assertEqual(
+            freetpu_cdi.tpu_topology_metadata("tpu7x"),
+            {"chiplets_per_pkg": 2, "hbm_gib_per_logical_device": 96},
+        )
+        # Single-chiplet generations default to 1.
+        self.assertEqual(freetpu_cdi.tpu_topology_metadata("v6e")["chiplets_per_pkg"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            devices = [
+                {
+                    "bdf": f"0000:00:0{4 + (i // 2):x}.{i % 2}",
+                    "vendor": "0x1ae0",
+                    "device": "0x0075",
+                    "driver": "vfio-pci",
+                    "iommu_group": str(i),
+                }
+                for i in range(4)
+            ]
+            sysfs_root, dev_root = _make_mock_pci_vfio(
+                root,
+                devices=devices,
+                create_vfio_nodes=[str(i) for i in range(4)],
+            )
+            with _mock_vfio_char_devices():
+                chips, ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=sysfs_root, dev_root=dev_root
+                )
+                self.assertEqual(len(chips), 4)
+                self.assertTrue(all(c.generation == "tpu7x" for c in chips))
+                spec = freetpu_cdi.build_cdi_spec(chips, ctrl)
+                self.assertEqual(freetpu_cdi.validate_cdi_spec(spec), [])
+                by_name = {d["name"]: d for d in spec["devices"]}
+                pci_sel = by_name["pci-0000-00-04-0"]
+                self.assertEqual(pci_sel["annotations"]["freetpu.dev/chiplets-per-pkg"], "2")
+                self.assertEqual(
+                    pci_sel["annotations"]["freetpu.dev/hbm-gib-per-logical-device"], "96"
+                )
+                all_ann = by_name["all"]["annotations"]
+                self.assertEqual(all_ann["freetpu.dev/chiplets-per-pkg"], "2")
+                self.assertEqual(all_ann["freetpu.dev/hbm-gib-per-logical-device"], "96")
+
 
 if __name__ == "__main__":
     unittest.main()

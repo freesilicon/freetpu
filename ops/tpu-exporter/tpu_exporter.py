@@ -255,6 +255,23 @@ _GEN_DEVICES_PER_CHIP: Dict[str, int] = {
     "tpu7x": 2,
 }
 
+# Dual-chiplet topology metadata per generation (Issue #21, Ironwood Day-1):
+# `chiplets_per_pkg` = logical TensorCore chiplets per physical package (2 on
+# tpu7x Ironwood: 4 packages x 2 chiplets = 8 logical devices on
+# `tpu7x-standard-4t`); `hbm_gib_per_logical_device` = HBM3e GiB per logical
+# device (96 GiB on tpu7x). `0x1ae0:0x0075` is provisional pending Day-1
+# `lspci -nn` capture.
+TPU_CHIPLETS_PER_PKG: Dict[str, int] = dict(_GEN_DEVICES_PER_CHIP)
+TPU_HBM_GIB_PER_LOGICAL_DEVICE: Dict[str, int] = {
+    "tpu7x": 96,
+    "v5e": 16,
+    "v6e": 32,
+    "v6e-pf": 32,
+    "v5p": 95,
+    "v4": 32,
+    "v4lite": 8,
+}
+
 
 def _read_fdinfo_flags(fdinfo_path: Path) -> Tuple[Optional[int], bool]:
     """Read octal open `flags:` from `/proc/<pid>/fdinfo/<fd>`.

@@ -1174,6 +1174,16 @@ PJRT_Error* ot_pjrt_client_create(PJRT_Client_Create_Args* args) {
         topo_did = 0x0075u;
         pci_funcs = 4;
         chiplets_per_func = 2;
+      } else if (std::strcmp(topo_env, "tpu7x-4t-single") == 0 ||
+                 std::strcmp(topo_env, "tpu7x_4t_single") == 0) {
+        // Alternative Day-1 PCI enumeration: 8 single-chiplet PCI functions each
+        // exposing one logical TensorCore (same 8 logical devices, same 96 GiB
+        // HBM3e per logical device as the 4 dual-chiplet-function default).
+        has_named_topo = true;
+        topo_gen = OT_CHIP_TPU7X;
+        topo_did = 0x0075u;
+        pci_funcs = 8;
+        chiplets_per_func = 1;
       } else if (std::strcmp(topo_env, "v6e-8") == 0 || std::strcmp(topo_env, "v6e_8") == 0) {
         has_named_topo = true;
         topo_gen = OT_CHIP_V6E;

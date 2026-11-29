@@ -7244,6 +7244,19 @@ TPU Runtime Utilization
                     f"Duty RPC timeout must subtract startup+import time from parent deadline: {seen_t}",
                 )
 
+    def test_tpu7x_dual_chiplet_topology_metadata(self) -> None:
+        # Issue #21: tpu7x Ironwood exposes 8 logical devices (2 chiplets per
+        # 192 GiB package) x 96 GiB HBM3e each. 0x1ae0:0x0075 is provisional
+        # pending Day-1 `lspci -nn` capture.
+        self.assertEqual(tpu_exporter.TPU_PCI_DEVICES["0x0075"][0], "tpu7x")
+        self.assertEqual(tpu_exporter.TPU_PCI_DEVICES["0x0076"][0], "tpu7x")
+        self.assertEqual(tpu_exporter.TPU_PCI_DEVICES["0x0075"][2], 96 * 1024**3)
+        self.assertEqual(tpu_exporter.TPU_PCI_DEVICES["0x0076"][2], 96 * 1024**3)
+        self.assertEqual(tpu_exporter.TPU_CHIPLETS_PER_PKG["tpu7x"], 2)
+        self.assertEqual(tpu_exporter.TPU_HBM_GIB_PER_LOGICAL_DEVICE["tpu7x"], 96)
+        self.assertEqual(tpu_exporter.TPU_CHIPLETS_PER_PKG["v6e"], 1)
+        self.assertEqual(tpu_exporter.TPU_HBM_GIB_PER_LOGICAL_DEVICE["v6e"], 32)
+
     def _assert_valid_prometheus_text(self, text: str) -> None:
         lines = [ln for ln in text.splitlines() if ln.strip()]
         self.assertGreater(len(lines), 0)

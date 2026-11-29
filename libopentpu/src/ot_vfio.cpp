@@ -626,7 +626,9 @@ bool VfioTransport::open_device(const ot_config_t& cfg, ot_device_info_t* info, 
       }
     } else if (const char* topo_env = std::getenv("OPENTPU_MOCK_TOPOLOGY")) {
       if (std::strcmp(topo_env, "tpu7x-1t") == 0 || std::strcmp(topo_env, "tpu7x_1t") == 0 ||
-          std::strcmp(topo_env, "tpu7x-4t") == 0 || std::strcmp(topo_env, "tpu7x_4t") == 0) {
+          std::strcmp(topo_env, "tpu7x-4t") == 0 || std::strcmp(topo_env, "tpu7x_4t") == 0 ||
+          std::strcmp(topo_env, "tpu7x-4t-single") == 0 ||
+          std::strcmp(topo_env, "tpu7x_4t_single") == 0) {
         mock_did = 0x0075u;
       } else if (std::strcmp(topo_env, "v6e-8") == 0 || std::strcmp(topo_env, "v6e_8") == 0) {
         mock_did = 0x006fu;

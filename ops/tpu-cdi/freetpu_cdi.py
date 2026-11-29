@@ -114,6 +114,38 @@ _PCI_FUNCTIONS_PER_PHYSICAL_CHIP: Dict[str, int] = {
     "v2-v3": 2,
     "tpu7x": 2,
 }
+
+# Dual-chiplet topology metadata per generation (Issue #21, Ironwood Day-1):
+# `chiplets_per_pkg` = logical TensorCore chiplets per physical package (2 on
+# tpu7x Ironwood, 1 otherwise); `hbm_gib_per_logical_device` = HBM3e GiB per
+# logical device (96 GiB on tpu7x: 192 GiB/package / 2 chiplets).
+# `0x1ae0:0x0075` is provisional pending Day-1 `lspci -nn` capture.
+TPU_CHIPLETS_PER_PKG: Dict[str, int] = {
+    "tpu7x": 2,
+}
+TPU_HBM_GIB_PER_LOGICAL_DEVICE: Dict[str, int] = {
+    "tpu7x": 96,
+    "v5e": 16,
+    "v6e": 32,
+    "v6e-pf": 32,
+    "v5p": 95,
+    "v4": 32,
+    "v4lite": 8,
+}
+
+
+def tpu_topology_metadata(generation: str) -> Dict[str, int]:
+    """Return `{'chiplets_per_pkg': int, 'hbm_gib_per_logical_device': int|None}`."""
+    gen = generation
+    chiplets = (
+        _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(gen, 1)
+        if gen in _PCI_FUNCTIONS_PER_PHYSICAL_CHIP
+        else TPU_CHIPLETS_PER_PKG.get(gen, 1)
+    )
+    return {
+        "chiplets_per_pkg": chiplets,
+        "hbm_gib_per_logical_device": TPU_HBM_GIB_PER_LOGICAL_DEVICE.get(gen),
+    }
 _SYSFS_PCI_ROOT_RE = re.compile(r"^pci([0-9a-fA-F]{4,}:[0-9a-fA-F]{2})\Z")
 _ALLOWED_HOOK_NAMES = frozenset(
     {
@@ -2147,6 +2179,12 @@ def build_cdi_spec(
                 "freetpu.dev/optional-cap-add": "IPC_LOCK",
                 "freetpu.dev/required-ulimit-memlock": "-1",
             }
+            _tpu_meta = tpu_topology_metadata(rep.generation)
+            ann["freetpu.dev/chiplets-per-pkg"] = str(_tpu_meta["chiplets_per_pkg"])
+            if _tpu_meta["hbm_gib_per_logical_device"] is not None:
+                ann["freetpu.dev/hbm-gib-per-logical-device"] = str(
+                    _tpu_meta["hbm_gib_per_logical_device"]
+                )
             if rep.numa_node is not None:
                 ann["freetpu.dev/numa-node"] = str(rep.numa_node)
             if devnums_str:
@@ -2260,6 +2298,15 @@ def build_cdi_spec(
             "freetpu.dev/optional-cap-add": "IPC_LOCK",
             "freetpu.dev/required-ulimit-memlock": "-1",
         }
+        if len(set(topo_slice.generations)) == 1:
+            _slice_meta = tpu_topology_metadata(topo_slice.generations[0])
+            slice_ann_base["freetpu.dev/chiplets-per-pkg"] = str(
+                _slice_meta["chiplets_per_pkg"]
+            )
+            if _slice_meta["hbm_gib_per_logical_device"] is not None:
+                slice_ann_base["freetpu.dev/hbm-gib-per-logical-device"] = str(
+                    _slice_meta["hbm_gib_per_logical_device"]
+                )
         # Record freetpu.dev/numa-node ONLY with the actual sysfs NUMA node;
         # never substitute a PCIe domain ordinal or invent a node when sysfs has none.
         if topo_slice.numa_node is not None:
@@ -2349,6 +2396,13 @@ def build_cdi_spec(
             "freetpu.dev/optional-cap-add": "IPC_LOCK",
             "freetpu.dev/required-ulimit-memlock": "-1",
         }
+        if len(all_generations) == 1:
+            _all_meta = tpu_topology_metadata(all_generations[0])
+            all_ann["freetpu.dev/chiplets-per-pkg"] = str(_all_meta["chiplets_per_pkg"])
+            if _all_meta["hbm_gib_per_logical_device"] is not None:
+                all_ann["freetpu.dev/hbm-gib-per-logical-device"] = str(
+                    _all_meta["hbm_gib_per_logical_device"]
+                )
         if len(chips) != all_complete_chips or all_incomplete_fns > 0:
             all_ann["freetpu.dev/pci-function-count"] = str(len(chips))
         if all_incomplete_fns > 0:
