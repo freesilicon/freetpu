@@ -57,6 +57,32 @@ void check_vec_close(const std::vector<float>& got,
     }
 }
 
+void test_select_tree_lut4_program() {
+    // freetpu#43: branchless VREG select-tree LUT. 15 selects, zero gather,
+    // on non-power-of-2 MoE shapes for the IQ4_XS codebook.
+    const std::array<float, 16> iq4 = {-127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f,
+                                       1.f, 13.f, 25.f, 38.f, 53.f, 69.f, 89.f, 113.f};
+    auto count = [](const std::string& s, const char* needle) {
+        size_t c = 0, p = 0;
+        while ((p = s.find(needle, p)) != std::string::npos) { ++c; p += std::strlen(needle); }
+        return c;
+    };
+    for (int64_t kn : {2304, 3072, 4096, 6144}) {
+        const std::string mlir = cloudtpu::emit_select_tree_lut4_program({kn, kn}, iq4);
+        CHECK_TRUE(count(mlir, "\"stablehlo.select\"") == 15, "select-tree emits exactly 15 selects");
+        CHECK_TRUE(count(mlir, "stablehlo.gather") == 0, "select-tree emits zero gather");
+        CHECK_TRUE(mlir.find("func.func public @main") != std::string::npos, "select-tree module @main");
+        CHECK_TRUE(mlir.find("xui32") != std::string::npos, "select-tree ui32 index tensor");
+        CHECK_TRUE(mlir.find("-1.27000000e+02") != std::string::npos, "IQ4 leaf -127 present");
+        CHECK_TRUE(mlir.find("1.13000000e+02") != std::string::npos, "IQ4 leaf 113 present");
+    }
+    bool threw = false;
+    try { (void)cloudtpu::emit_select_tree_lut4_program({}, iq4); }
+    catch (const std::invalid_argument&) { threw = true; }
+    CHECK_TRUE(threw, "select-tree rejects empty dims");
+    std::printf("  [PASS] StableHLO select-tree LUT4 (15 selects, 0 gather, 2304/3072/4096/6144)\n");
+}
+
 void test_compile_options_proto() {
     cloudtpu::PjrtCompileOptions o1;
     const std::string p1 = cloudtpu::encode_compile_options_proto(o1);
@@ -7460,6 +7486,7 @@ int main(int argc, char** argv) {
     }
 
     test_compile_options_proto();
+    test_select_tree_lut4_program();
     test_half_bf16_conversions();
 
     test_lru_cache_and_hbm_roundtrip(rt);

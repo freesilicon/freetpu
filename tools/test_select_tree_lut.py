@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Bit-exact (0.0 diff) parity tests for tools/select_tree_lut.py (freetpu#43)."""
+import os
+import sys
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import select_tree_lut as st  # noqa: E402
+
+
+class TestSelectTree(unittest.TestCase):
+    def test_exhaustive_all_codebooks(self):
+        for name, table in st.CODEBOOKS.items():
+            idx = np.arange(16, dtype=np.uint32)
+            self.assertTrue(np.array_equal(st.select_tree4(idx, table), table), name)
+
+    def test_large_non_pow2_shape_zero_diff(self):
+        rng = np.random.default_rng(1)
+        for name in ("iq4_xs", "nf4", "fp4_e2m1"):
+            table = st.CODEBOOKS[name]
+            idx = rng.integers(0, 16, size=(2304, 2304), dtype=np.uint32)
+            diff = float(np.max(np.abs(st.select_tree4(idx, table) - table[idx])))
+            self.assertEqual(diff, 0.0, name)
+
+    def test_2_3_bit_composition(self):
+        t2 = np.array([-1.5, -0.5, 0.25, 2.0], dtype=np.float32)
+        t3 = np.linspace(-3, 3, 8).astype(np.float32)
+        self.assertTrue(np.array_equal(st.select_tree(np.arange(4, dtype=np.uint32), t2, 2), t2))
+        self.assertTrue(np.array_equal(st.select_tree(np.arange(8, dtype=np.uint32), t3, 3), t3))
+        with self.assertRaises(ValueError):
+            st.select_tree(np.arange(4, dtype=np.uint32), t2, 5)
+
+    def test_select_counts(self):
+        self.assertEqual((st.count_selects(2), st.count_selects(3), st.count_selects(4)), (3, 7, 15))
+
+    def test_iq4xs_dequant_matmul_shapes(self):
+        rng = np.random.default_rng(7)
+        # Tiled N for Python CI speed; full-shape verification is in the C++ suite.
+        for (m, k, n) in [(1, 2304, 512), (8, 3072, 512), (8, 4096, 256), (8, 6144, 128)]:
+            raw = bytearray(rng.integers(0, 256, size=n * (k // 256) * 136, dtype=np.uint8).tobytes())
+            for off in range(0, len(raw), 136):
+                raw[off:off + 2] = np.float16(0.01).tobytes()
+            a = (rng.standard_normal((m, k)) * 0.01).astype(np.float32)
+            ca = st.iq4xs_dequant_matmul(a, bytes(raw), m, k, n, tree=True)
+            cb = st.iq4xs_dequant_matmul(a, bytes(raw), m, k, n, tree=False)
+            self.assertEqual(float(np.max(np.abs(ca - cb))), 0.0, (m, k, n))
+
+    def test_tables(self):
+        self.assertEqual(st.KVALUES_IQ4NL[0], np.float32(-127))
+        self.assertEqual(st.KVALUES_IQ4NL[15], np.float32(113))
+        self.assertEqual(st.NF4[7], np.float32(0.0))
+        self.assertEqual(st.FP4_E2M1[7], np.float32(6.0))
+        self.assertEqual(st.FP4_E2M1[15], np.float32(-6.0))
+
+
+if __name__ == "__main__":
+    unittest.main()

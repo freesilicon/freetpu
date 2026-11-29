@@ -975,7 +975,45 @@ std::string build_canonical_cache_key(const std::string& mlir_text,
     return oss.str();
 }
 
+// Branchless 4-bit select-tree LUT on a ui32 index tensor (freetpu#43):
+// b0..b3 predicates, 16 splat leaves, 8->4->2->1 stablehlo.select levels.
+SsaValue select_tree_lut4_value(StableHloBuilder& b, const SsaValue& idx,
+                                const std::array<float, 16>& table16) {
+    SsaValue zero = b.emit_const_splat_int(0, idx.dims, PjrtDType::U32);
+    SsaValue one = b.emit_const_splat_int(1, idx.dims, PjrtDType::U32);
+    std::vector<SsaValue> pred;
+    for (int bit = 0; bit < 4; ++bit) {
+        SsaValue bits = idx;
+        if (bit > 0) {
+            SsaValue shamt = b.emit_const_splat_int(bit, idx.dims, PjrtDType::U32);
+            bits = b.emit_binary("stablehlo.shift_right_logical", idx, shamt);
+        }
+        SsaValue bitv = b.emit_binary("stablehlo.and", bits, one);
+        pred.push_back(b.emit_compare("NE", bitv, zero));
+    }
+    std::vector<SsaValue> level;
+    for (float v : table16) level.push_back(b.emit_const_splat_f32(v, idx.dims, PjrtDType::F32));
+    for (int bit = 0; bit < 4; ++bit) {
+        std::vector<SsaValue> up;
+        for (size_t i = 0; i + 1 < level.size(); i += 2)
+            up.push_back(b.emit_select(pred[static_cast<size_t>(bit)], level[i + 1], level[i]));
+        level = std::move(up);
+    }
+    return level[0];
+}
+
 }  // namespace
+
+std::string emit_select_tree_lut4_program(const std::vector<int64_t>& dims,
+                                          const std::array<float, 16>& table16) {
+    if (dims.empty()) throw std::invalid_argument("emit_select_tree_lut4_program: dims empty");
+    for (int64_t d : dims)
+        if (d <= 0) throw std::invalid_argument("emit_select_tree_lut4_program: dims must be positive");
+    StableHloBuilder b;
+    b.add_arg("%arg0", PjrtDType::U32, dims);
+    SsaValue out = select_tree_lut4_value(b, b.arg_val(0), table16);
+    return b.finish({out});
+}
 
 std::string format_sdy_mesh_op(int32_t num_chips,
                                int32_t d2d_group_size,

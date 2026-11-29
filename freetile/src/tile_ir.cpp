@@ -209,6 +209,10 @@ const char* quant_format_name(QuantFormat fmt) {
         case QuantFormat::Q6_K: return "q6_k";
         case QuantFormat::Q4_0: return "q4_0";
         case QuantFormat::Q8_0: return "q8_0";
+        case QuantFormat::IQ4_XS: return "iq4_xs";
+        case QuantFormat::IQ4_NL: return "iq4_nl";
+        case QuantFormat::NF4: return "nf4";
+        case QuantFormat::FP4: return "fp4";
         default: return "unknown";
     }
 }
@@ -218,7 +222,13 @@ int64_t quant_block_size(QuantFormat fmt) {
         case QuantFormat::NONE: return 1;
         case QuantFormat::Q4_K:
         case QuantFormat::Q4_0:
-        case QuantFormat::Q8_0: return 32;
+        case QuantFormat::Q8_0:
+        // Codebook formats: one effective scale per 32 weights (IQ4_XS
+        // 256-superblock = 8x32 sub-blocks with pre-folded scales).
+        case QuantFormat::IQ4_XS:
+        case QuantFormat::IQ4_NL:
+        case QuantFormat::NF4:
+        case QuantFormat::FP4: return 32;
         case QuantFormat::Q6_K: return 16;
         default: return 0;
     }
@@ -226,6 +236,11 @@ int64_t quant_block_size(QuantFormat fmt) {
 
 bool quant_has_min(QuantFormat fmt) {
     return fmt == QuantFormat::Q4_K;
+}
+
+bool quant_is_codebook4(QuantFormat fmt) {
+    return fmt == QuantFormat::IQ4_XS || fmt == QuantFormat::IQ4_NL ||
+           fmt == QuantFormat::NF4 || fmt == QuantFormat::FP4;
 }
 
 const char* memory_space_name(MemorySpace space) {
@@ -385,9 +400,11 @@ bool TileKernel::validate(std::string* err) const {
                 return fail(err, "Quantized TileMatmul scale_dtype must be BF16 or F32");
             }
             const DType expected_w_dt =
-                (matmul.quant == QuantFormat::Q4_K || matmul.quant == QuantFormat::Q4_0)
-                    ? (matmul.unsigned_q4 ? DType::U4 : DType::S4)
-                    : DType::S8;
+                quant_is_codebook4(matmul.quant)
+                    ? DType::U4 // codebook indices are unsigned 4-bit
+                    : (matmul.quant == QuantFormat::Q4_K || matmul.quant == QuantFormat::Q4_0)
+                          ? (matmul.unsigned_q4 ? DType::U4 : DType::S4)
+                          : DType::S8;
             if (matmul.weight_dtype != expected_w_dt) {
                 return fail(err, "Quantized TileMatmul weight_dtype does not match QuantFormat/unsigned_q4");
             }
@@ -573,7 +590,9 @@ bool plan_quant_matmul_kernel(ChipTarget target,
     }
 
     DType w_dt = DType::BF16;
-    if (fmt == QuantFormat::Q4_K || fmt == QuantFormat::Q4_0) {
+    if (quant_is_codebook4(fmt)) {
+        w_dt = DType::U4; // unsigned codebook indices -> select-tree LUT
+    } else if (fmt == QuantFormat::Q4_K || fmt == QuantFormat::Q4_0) {
         w_dt = unsigned_q4 ? DType::U4 : DType::S4;
     } else if (fmt == QuantFormat::Q6_K || fmt == QuantFormat::Q8_0) {
         w_dt = DType::S8;
