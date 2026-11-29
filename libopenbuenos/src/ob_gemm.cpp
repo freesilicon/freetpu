@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 #include <unistd.h>
 #if defined(__APPLE__)
@@ -370,8 +371,9 @@ void detach_timed_out_buffers_locked(ob_context* ctx,
           ctx, handle, {w_tile ? w_tile->ext2_buf : nullptr, in_buf, out_buf})) {
     if (w_tile && w_tile->in_cache) {
       ctx->weight_cache_map.erase(w_tile->key);
-      const size_t total_b = w_tile->ext2_bytes + w_tile->outlier_cols_bytes;
-      ctx->weight_cache_bytes -= std::min(ctx->weight_cache_bytes, total_b);
+      ctx->weight_cache_bytes -= std::min(ctx->weight_cache_bytes, w_tile->ext2_bytes);
+      ctx->outlier_cache_bytes -=
+          std::min(ctx->outlier_cache_bytes, w_tile->outlier_cols_bytes);
       ctx->weight_cache_lru.erase(w_tile->lru_it);
       w_tile->in_cache = false;
     }
@@ -439,10 +441,13 @@ bool env_span_ok(const char* end) {
   return *end == '\0';
 }
 
-// OPENBUENOS_WEIGHT_CACHE_MB. 0 and non-numeric values are not an override.
+// OPENBUENOS_WEIGHT_CACHE_MB. 0, negative and non-numeric values are not an override.
 bool parse_weight_cache_mb_env(size_t* out_bytes) {
   const char* env = std::getenv("OPENBUENOS_WEIGHT_CACHE_MB");
   if (!env || !env[0] || !out_bytes) return false;
+  const char* first = env;
+  while (*first == ' ' || *first == '\t') ++first;
+  if (*first == '-') return false;  // strtoul wraps negatives to ULONG_MAX-ish.
   char* end = nullptr;
   const unsigned long mb = std::strtoul(env, &end, 10);
   if (end == env || !env_span_ok(end) || mb == 0ul) return false;
@@ -468,9 +473,17 @@ bool parse_cache_cap_bytes_env(size_t* out_bytes) {
   return true;
 }
 
+size_t sat_add_size_t(size_t a, size_t b) {
+  const size_t kSizeMax = std::numeric_limits<size_t>::max();
+  if (a > kSizeMax - b) return kSizeMax;
+  return a + b;
+}
+
 size_t clamp_explicit_request(uint64_t bytes) {
   const uint64_t kMaxBytes = static_cast<uint64_t>(kExplicitMaxMb) * kMiB;
   if (bytes > kMaxBytes) bytes = kMaxBytes;
+  const uint64_t kSizeMax = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+  if (bytes > kSizeMax) bytes = kSizeMax;
   return static_cast<size_t>(bytes);
 }
 
@@ -512,7 +525,11 @@ bool read_system_mem_available_bytes(size_t* out_bytes) {
   while (std::fgets(line, sizeof(line), f)) {
     unsigned long long kb = 0ULL;
     if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
-      *out_bytes = static_cast<size_t>(kb) * 1024u;
+      const uint64_t kSizeMax = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+      const uint64_t bytes = kb > kSizeMax / 1024u
+          ? kSizeMax
+          : kb * 1024u;
+      *out_bytes = static_cast<size_t>(bytes);
       found = true;
       break;
     }
@@ -522,17 +539,25 @@ bool read_system_mem_available_bytes(size_t* out_bytes) {
 #elif defined(__APPLE__)
   vm_statistics64_data_t vm{};
   mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  const mach_port_t host = mach_host_self();
   const kern_return_t kr = host_statistics64(
-      mach_host_self(), HOST_VM_INFO64,
+      host, HOST_VM_INFO64,
       reinterpret_cast<host_info64_t>(&vm), &count);
+  ::mach_port_deallocate(mach_task_self(), host);
   if (kr != KERN_SUCCESS) return false;
   const long page = ::sysconf(_SC_PAGESIZE);
   if (page <= 0) return false;
-  const uint64_t pages = static_cast<uint64_t>(vm.free_count) +
-                         static_cast<uint64_t>(vm.inactive_count) +
-                         static_cast<uint64_t>(vm.speculative_count) +
-                         static_cast<uint64_t>(vm.purgeable_count);
-  const uint64_t bytes = pages * static_cast<uint64_t>(page);
+  const uint64_t kSizeMax = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+  const uint64_t page_sz = static_cast<uint64_t>(page);
+  const uint64_t free_p =
+      static_cast<uint64_t>(vm.free_count) + static_cast<uint64_t>(vm.inactive_count);
+  const uint64_t pages = (free_p > kSizeMax / 4096ull)
+      ? (kSizeMax / 4096ull)
+      : (free_p + static_cast<uint64_t>(vm.speculative_count) +
+         static_cast<uint64_t>(vm.purgeable_count));
+  const uint64_t bytes = (pages > kSizeMax / page_sz)
+      ? kSizeMax
+      : pages * page_sz;
   if (bytes == 0u) return false;
   *out_bytes = static_cast<size_t>(bytes);
   return true;
@@ -573,7 +598,7 @@ size_t compute_weight_cache_budget_bytes_impl(ob_context* ctx) {
     have_mem_avail = true;
     // /proc/meminfo MemAvailable excludes our own unswappable DMA-BUF cache;
     // add weight_cache_bytes back so our own cache cannot self-ratchet downward.
-    mem_avail += ctx->weight_cache_bytes;
+    mem_avail = sat_add_size_t(mem_avail, ctx->weight_cache_bytes);
   }
   if (have_mem_avail) {
     if (explicit_cap) {
@@ -599,8 +624,18 @@ void ensure_weight_cache_budget(ob_context* ctx, bool refresh_meminfo = false) {
   }
   if (ctx->weight_cache_max_entries == 0u) {
     const char* env_e = std::getenv("OPENBUENOS_WEIGHT_CACHE_ENTRIES");
+    char* end = nullptr;
+    unsigned long lim = 0ul;
+    bool env_ok = false;
     if (env_e && env_e[0]) {
-      unsigned long lim = std::strtoul(env_e, nullptr, 10);
+      const char* first = env_e;
+      while (*first == ' ' || *first == '\t') ++first;
+      if (*first != '-') {
+        lim = std::strtoul(env_e, &end, 10);
+        env_ok = (end != env_e) && env_span_ok(end);
+      }
+    }
+    if (env_ok) {
       if (lim < 64ul) lim = 64ul;
       if (lim > 32768ul) lim = 32768ul;
       ctx->weight_cache_max_entries = static_cast<size_t>(lim);
@@ -617,10 +652,12 @@ void weight_cache_evict_locked(ob_context* ctx,
   const bool periodic_refresh =
       weight_cache_budget_is_dynamic(ctx) ||
       (!ctx->mock_mode && ((ctx->weight_cache_misses & 31u) == 0u ||
-                           ctx->weight_cache_bytes + incoming_bytes > ctx->weight_cache_max_bytes));
+                           sat_add_size_t(ctx->weight_cache_bytes, incoming_bytes) >
+                               ctx->weight_cache_max_bytes));
   ensure_weight_cache_budget(ctx, periodic_refresh);
   auto it = ctx->weight_cache_lru.end();
-  while ((ctx->weight_cache_bytes + incoming_bytes > ctx->weight_cache_max_bytes ||
+  while ((sat_add_size_t(ctx->weight_cache_bytes, incoming_bytes) >
+              ctx->weight_cache_max_bytes ||
           ctx->weight_cache_map.size() + incoming_entries > ctx->weight_cache_max_entries) &&
          it != ctx->weight_cache_lru.begin()) {
     --it;
@@ -628,8 +665,7 @@ void weight_cache_evict_locked(ob_context* ctx,
     if (victim == keep || victim->in_use > 0u) continue;
     auto erase_it = it;
     ctx->weight_cache_map.erase(victim->key);
-    const size_t victim_total = victim->ext2_bytes + victim->outlier_cols_bytes;
-    ctx->weight_cache_bytes -= std::min(ctx->weight_cache_bytes, victim_total);
+    ctx->weight_cache_bytes -= std::min(ctx->weight_cache_bytes, victim->ext2_bytes);
     ctx->outlier_cache_bytes -= std::min(ctx->outlier_cache_bytes, victim->outlier_cols_bytes);
     victim->in_cache = false;
     it = ctx->weight_cache_lru.erase(erase_it);
@@ -661,7 +697,7 @@ CachedWeightTile* weight_cache_find_locked(ob_context* ctx, const WeightTileKey&
     if (t->in_cache && t_total > ctx->weight_cache_max_bytes) {
       ctx->weight_cache_map.erase(t->key);
       ctx->weight_cache_lru.erase(t->lru_it);
-      ctx->weight_cache_bytes -= std::min(ctx->weight_cache_bytes, t_total);
+      ctx->weight_cache_bytes -= std::min(ctx->weight_cache_bytes, t->ext2_bytes);
       t->in_cache = false;
       ctx->weight_cache_evictions += 1u;
     }
@@ -671,7 +707,8 @@ CachedWeightTile* weight_cache_find_locked(ob_context* ctx, const WeightTileKey&
 
 bool weight_cache_insert_locked(ob_context* ctx, CachedWeightTile* tile) {
   weight_cache_evict_locked(ctx, tile->ext2_bytes);
-  if (ctx->weight_cache_bytes + tile->ext2_bytes > ctx->weight_cache_max_bytes ||
+  if (sat_add_size_t(ctx->weight_cache_bytes, tile->ext2_bytes) >
+          ctx->weight_cache_max_bytes ||
       ctx->weight_cache_map.size() >= ctx->weight_cache_max_entries) {
     tile->in_cache = false;
     return false;
@@ -707,7 +744,8 @@ ob_status_t weight_cache_prepare_space_locked(ob_context* ctx,
     return OB_OK;
   }
   weight_cache_evict_locked(ctx, incoming_bytes);
-  while ((ctx->weight_cache_bytes + incoming_bytes > ctx->weight_cache_max_bytes ||
+  while ((sat_add_size_t(ctx->weight_cache_bytes, incoming_bytes) >
+              ctx->weight_cache_max_bytes ||
           ctx->weight_cache_map.size() >= ctx->weight_cache_max_entries) &&
          ring_count > 0u) {
     ob_status_t dst = drain_one();
@@ -715,7 +753,8 @@ ob_status_t weight_cache_prepare_space_locked(ob_context* ctx,
     weight_cache_evict_locked(ctx, incoming_bytes);
   }
   *out_cacheable =
-      (ctx->weight_cache_bytes + incoming_bytes <= ctx->weight_cache_max_bytes) &&
+      (sat_add_size_t(ctx->weight_cache_bytes, incoming_bytes) <=
+       ctx->weight_cache_max_bytes) &&
       (ctx->weight_cache_map.size() < ctx->weight_cache_max_entries);
   return OB_OK;
 }
@@ -2388,6 +2427,13 @@ bool weight_cache_sim_access(ob_context* ctx, uint64_t tag, size_t bytes, bool* 
   if (existing && existing->in_cache) {
     if (out_hit) *out_hit = true;
     return true;
+  }
+  // find_locked hands back a self-evicted (oversized) tile that production
+  // callers consume under PinnedWeightTile. This host-only helper holds no
+  // pin, so reclaim it here instead of leaking it.
+  if (existing) {
+    if (existing->ext2_buf) ob_buffer_free(existing->ext2_buf);
+    delete existing;
   }
   CachedWeightTile* tile = new (std::nothrow) CachedWeightTile();
   if (!tile) return false;
