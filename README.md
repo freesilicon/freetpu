@@ -54,7 +54,7 @@
 Build `libopenbuenos`, verify strict C11/C++17 headers, and run the offline unit test suite (zero device or proprietary `.dgc0` files required):
 
 ```bash
-git clone https://github.com/saariuslystoned/freetpu.git
+git clone https://github.com/freesilicon/freetpu.git
 cd freetpu
 
 # 1. Build & test libopenbuenos (CMake + host mock mode)
@@ -158,6 +158,15 @@ export OPENBUENOS_DIVE_INTERP_PATH=/data/local/tmp/tpu_open_stack/dive_interp_rv
 - [Headless Colab TPU Tooling](docs/cloud-tpu/colab-headless-tooling.md) — Track B `v6e-1`/`v5e-1` headless harness (`tools/colab_tpu_bench.py`), Colab MCP/`v1beta` contract & Track C boundaries
 - [Cloud TPU Ops: Container CDI & Prometheus Telemetry](docs/cloud-tpu/ops-container-telemetry.md) — Zero-dep `tpu-exporter` (`:9400/metrics`) & `freetpu-cdi` CNCF CDI `v0.6.0` (`freetpu.dev/tpu=all`) Docker/K8s manifests
 - [FreeTPU Router v0 Guide](docs/router/README.md) — OpenAI-compatible router across Pixel Tensor G5 clusters, local hosts, and Cloud TPU slices
+
+---
+
+## Related FreeSilicon Stack
+
+- **[freesilicon/freesched](https://github.com/freesilicon/freesched)** — Cross-vendor zero-copy `DMA-BUF`/`AHardwareBuffer` runtime & `ggml` scheduler coordinating Google Tensor (GPU + EdgeTPU + `SME2`) and Qualcomm Snapdragon (`Adreno` + `Hexagon` HMX).
+- **[freesilicon/freepvr](https://github.com/freesilicon/freepvr)** — Clean-room PowerVR Volcanic GPU ISA (`FreeUSC`) & command-stream (`FreeCS`) specs and offline validators for Pixel 10 (`DXT-48-1536`) & Pixel 11 (`CXTP-48-1536`).
+- **[freesilicon/mesa](https://github.com/freesilicon/mesa)** — Clean-room Mesa fork for PowerVR Volcanic (`15.12 t/s` zero-env `llama.cpp` beating stock Android `14.89 t/s`, `0` faults).
+- **[freesilicon/linux-omamobile](https://github.com/freesilicon/linux-omamobile)** — Mainline Linux `v7.3` kernel for Pixel 10 (`laguna`) with `pvr_laguna`, 3-bus memory-fabric OPP (`3.66x`), and event-driven `iif` DMA-fence bridge.
 
 ---
 
