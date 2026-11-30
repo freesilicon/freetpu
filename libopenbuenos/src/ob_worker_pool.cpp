@@ -74,6 +74,34 @@ inline void cpu_yield_hint() {
 #endif
 }
 
+uint32_t ceil_div_u32(uint32_t n, uint32_t d) {
+  if (d == 0u) return 0u;
+  const uint32_t q = n / d;
+  if ((n % d) == 0u || q == UINT32_MAX) return q;
+  return q + 1u;
+}
+
+// Publish the next unclaimed index without wrapping next_item back into [0, total).
+// fetch_add(step) on a uint32 cursor does that once s+step exceeds 2^32, and the
+// following worker then reissues ranges that already ran.
+uint32_t claim_work_start(std::atomic<uint32_t>& next_item, uint32_t step, uint32_t total) {
+  uint32_t s = next_item.load(std::memory_order_relaxed);
+  for (;;) {
+    if (s >= total) return s;
+    const uint32_t n = (step == 0u || step >= total || s > total - step) ? total : (s + step);
+    if (next_item.compare_exchange_weak(s, n, std::memory_order_relaxed,
+                                         std::memory_order_relaxed)) {
+      return s;
+    }
+  }
+}
+
+uint32_t claim_work_end(uint32_t s, uint32_t step, uint32_t total) {
+  if (s >= total) return s;
+  if (step == 0u || step >= total || s > total - step) return total;
+  return s + step;
+}
+
 struct WorkerLaunchArg {
   WorkerPool* pool = nullptr;
   uint32_t worker_idx = 0u;
@@ -115,10 +143,9 @@ void* worker_thread_main(void* raw) {
 
     if (fn != nullptr) {
       for (;;) {
-        const uint32_t s = p->next_item.fetch_add(step, std::memory_order_relaxed);
+        const uint32_t s = claim_work_start(p->next_item, step, total);
         if (s >= total) break;
-        const uint32_t e = (s + step < total) ? (s + step) : total;
-        fn(arg, s, e, tid);
+        fn(arg, s, claim_work_end(s, step, total), tid);
       }
       if (p->workers_remaining.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
         pthread_mutex_lock(&p->mu);
@@ -196,7 +223,7 @@ void WorkerPool::parallel_for(uint32_t total, uint32_t min_chunk, TaskFn fn, voi
     }
   }
 
-  const uint32_t max_useful = (total + min_chunk - 1u) / min_chunk;
+  const uint32_t max_useful = ceil_div_u32(total, min_chunk);
   const uint32_t active_threads = std::min<uint32_t>(num_threads, max_useful);
   if (active_threads <= 1u) {
     fn(arg, 0u, total, 0u);
@@ -206,7 +233,7 @@ void WorkerPool::parallel_for(uint32_t total, uint32_t min_chunk, TaskFn fn, voi
   const uint32_t active_workers = active_threads - 1u;
   // Work-stealing granularity (~4 chunks/thread) balances heterogeneous ARM64 big+mid cores.
   const uint32_t target_chunks = active_threads * 4u;
-  const uint32_t step = std::max<uint32_t>(min_chunk, (total + target_chunks - 1u) / target_chunks);
+  const uint32_t step = std::max<uint32_t>(min_chunk, ceil_div_u32(total, target_chunks));
 
   pthread_mutex_lock(&mu);
   cur_fn = fn;
@@ -222,10 +249,9 @@ void WorkerPool::parallel_for(uint32_t total, uint32_t min_chunk, TaskFn fn, voi
 
   // Main thread participates as tid=0
   for (;;) {
-    const uint32_t s = next_item.fetch_add(step, std::memory_order_relaxed);
+    const uint32_t s = claim_work_start(next_item, step, total);
     if (s >= total) break;
-    const uint32_t e = (s + step < total) ? (s + step) : total;
-    fn(arg, s, e, 0u);
+    fn(arg, s, claim_work_end(s, step, total), 0u);
   }
 
   // Brief bounded yield spin (~25 us) before sleeping on done_cv to avoid futex wakeup jitter

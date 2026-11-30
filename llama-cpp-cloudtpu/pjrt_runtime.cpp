@@ -298,7 +298,12 @@ size_t pjrt_dtype_nbytes(PjrtDType dt, size_t num_elements) {
     if (bits == 0 || num_elements == 0) {
         return 0;
     }
-    return (num_elements / 8) * bits + ((num_elements % 8) * bits + 7) / 8;
+    // ceil(num_elements * bits / 8), rejecting a product that cannot fit in size_t.
+    if (num_elements > (SIZE_MAX / bits)) {
+        throw std::overflow_error("pjrt_dtype_nbytes: element count overflows host byte size");
+    }
+    const size_t total_bits = num_elements * bits;
+    return total_bits / 8u + ((total_bits % 8u) != 0u ? 1u : 0u);
 }
 
 size_t pjrt_host_nbytes(PjrtDType dt, size_t num_elements) {
@@ -308,6 +313,9 @@ size_t pjrt_host_nbytes(PjrtDType dt, size_t num_elements) {
     }
     // OpenXLA PJRT BufferFromHostBuffer(byte_strides=nullptr) reads 1 byte per element for S4/U4.
     const size_t host_elem_bytes = (bits < 8) ? 1 : (bits / 8);
+    if (host_elem_bytes != 0u && num_elements > (SIZE_MAX / host_elem_bytes)) {
+        throw std::overflow_error("pjrt_host_nbytes: element count overflows host byte size");
+    }
     return num_elements * host_elem_bytes;
 }
 
@@ -582,10 +590,29 @@ void PjrtEventDeleter::operator()(PJRT_Event* ev) const noexcept {
     }
 }
 
-size_t PjrtBuffer::num_elements() const {
+static bool shape_num_elements(const int64_t* dims, size_t n_dims, size_t* out) {
     size_t n = 1;
-    for (int64_t d : dims) {
-        n *= static_cast<size_t>(d);
+    for (size_t i = 0; i < n_dims; ++i) {
+        const int64_t dim = dims[i];
+        if (dim < 0) {
+            return false;
+        }
+        const size_t factor = static_cast<size_t>(dim);
+        if (factor != 0u && n > (SIZE_MAX / factor)) {
+            return false;
+        }
+        n *= factor;
+    }
+    if (out != nullptr) {
+        *out = n;
+    }
+    return true;
+}
+
+size_t PjrtBuffer::num_elements() const {
+    size_t n = 0;
+    if (!shape_num_elements(dims.data(), dims.size(), &n)) {
+        throw std::overflow_error("PjrtBuffer shape overflows");
     }
     return n;
 }
@@ -821,9 +848,9 @@ struct MockTensor {
     std::vector<uint8_t> bytes;
 
     size_t num_elements() const {
-        size_t n = 1;
-        for (int64_t d : dims) {
-            n *= static_cast<size_t>(d);
+        size_t n = 0;
+        if (!shape_num_elements(dims.data(), dims.size(), &n)) {
+            throw std::overflow_error("MockPJRT: tensor shape overflows");
         }
         return n;
     }
@@ -2595,12 +2622,22 @@ struct MockBuffer {
     std::shared_ptr<std::atomic<int64_t>> allocated_bytes;
     int device_id = 0;
 };
+struct StagedOutput {
+    MockBuffer* buf = nullptr;
+    bool charged = false;
+};
+struct DeviceByteCounter {
+    int device_id = -1;
+    std::shared_ptr<std::atomic<int64_t>> bytes;
+};
 struct MockExecutable {
     MockProgram program;
 };
 struct MockLoadedExecutable {
     MockExecutable exec;
-    std::vector<std::shared_ptr<std::atomic<int64_t>>> device_allocated_bytes;
+    // Hardware id paired with that device's counter. Enumeration order is not
+    // the hardware id when the mock client scrambles chiplet order.
+    std::vector<DeviceByteCounter> device_byte_counters;
     std::vector<int> assigned_device_ids;
 };
 
@@ -2856,27 +2893,42 @@ static PJRT_Error* mock_buffer_from_host(PJRT_Client_BufferFromHostBuffer_Args* 
     if (dt == PjrtDType::INVALID) {
         return mock_error("MockPJRT: unsupported PJRT_Buffer_Type");
     }
+    if (args->num_dims > 0 && args->dims == nullptr) {
+        return mock_error("MockPJRT: missing buffer dimensions");
+    }
     std::vector<int64_t> shape(args->dims, args->dims + args->num_dims);
     auto* mb = new MockBuffer();
-    mb->allocated_bytes = d ? d->allocated_bytes : nullptr;
-    mb->device_id = d ? d->id : 0;
-    mb->tensor.allocate(dt, std::move(shape));
-    if (!mb->tensor.bytes.empty() && args->data) {
-        const size_t nelems = mb->tensor.num_elements();
-        if (dt == PjrtDType::S4) {
-            pack_s4_from_i8(static_cast<const int8_t*>(args->data), nelems, mb->tensor.bytes.data());
-        } else if (dt == PjrtDType::U4) {
-            pack_u4_from_u8(static_cast<const uint8_t*>(args->data), nelems, mb->tensor.bytes.data());
-        } else {
-            std::memcpy(mb->tensor.bytes.data(), args->data, mb->tensor.bytes.size());
+    bool charged = false;
+    try {
+        mb->allocated_bytes = d ? d->allocated_bytes : nullptr;
+        mb->device_id = d ? d->id : 0;
+        mb->tensor.allocate(dt, std::move(shape));
+        if (!mb->tensor.bytes.empty() && args->data) {
+            const size_t nelems = mb->tensor.num_elements();
+            if (dt == PjrtDType::S4) {
+                pack_s4_from_i8(static_cast<const int8_t*>(args->data), nelems, mb->tensor.bytes.data());
+            } else if (dt == PjrtDType::U4) {
+                pack_u4_from_u8(static_cast<const uint8_t*>(args->data), nelems, mb->tensor.bytes.data());
+            } else {
+                std::memcpy(mb->tensor.bytes.data(), args->data, mb->tensor.bytes.size());
+            }
         }
+        if (mb->allocated_bytes) {
+            mb->allocated_bytes->fetch_add(static_cast<int64_t>(mb->tensor.bytes.size()),
+                                           std::memory_order_relaxed);
+            charged = true;
+        }
+        args->done_with_host_buffer = reinterpret_cast<PJRT_Event*>(new MockEvent());
+        args->buffer = reinterpret_cast<PJRT_Buffer*>(mb);
+        return nullptr;
+    } catch (const std::exception& e) {
+        if (charged && mb->allocated_bytes) {
+            mb->allocated_bytes->fetch_sub(static_cast<int64_t>(mb->tensor.bytes.size()),
+                                           std::memory_order_relaxed);
+        }
+        delete mb;
+        return mock_error(std::string("MockPJRT: ") + e.what());
     }
-    if (mb->allocated_bytes) {
-        mb->allocated_bytes->fetch_add(static_cast<int64_t>(mb->tensor.bytes.size()), std::memory_order_relaxed);
-    }
-    args->done_with_host_buffer = reinterpret_cast<PJRT_Event*>(new MockEvent());
-    args->buffer = reinterpret_cast<PJRT_Buffer*>(mb);
-    return nullptr;
 }
 static PJRT_Error* mock_buffer_destroy(PJRT_Buffer_Destroy_Args* args) {
     auto* mb = reinterpret_cast<MockBuffer*>(args->buffer);
@@ -2940,9 +2992,9 @@ static PJRT_Error* mock_client_compile(PJRT_Client_Compile_Args* args) {
         auto* le = new MockLoadedExecutable();
         le->exec.program = parse_stablehlo_mlir(code);
         if (c) {
-            le->device_allocated_bytes.reserve(c->devices.size());
+            le->device_byte_counters.reserve(c->devices.size());
             for (const auto& d : c->devices) {
-                le->device_allocated_bytes.push_back(d->allocated_bytes);
+                le->device_byte_counters.push_back(DeviceByteCounter{d->id, d->allocated_bytes});
             }
         }
         le->assigned_device_ids =
@@ -2973,6 +3025,26 @@ static PJRT_Error* mock_exec_num_outputs(PJRT_Executable_NumOutputs_Args* args) 
     return nullptr;
 }
 static PJRT_Error* mock_loaded_exec_execute(PJRT_LoadedExecutable_Execute_Args* args) {
+    std::vector<StagedOutput> staged;
+    std::vector<PJRT_Event*> staged_events;
+    auto discard_staged = [&]() {
+        for (PJRT_Event* ev : staged_events) {
+            delete reinterpret_cast<MockEvent*>(ev);
+        }
+        staged_events.clear();
+        for (StagedOutput& s : staged) {
+            if (s.buf == nullptr) {
+                continue;
+            }
+            if (s.charged && s.buf->allocated_bytes) {
+                s.buf->allocated_bytes->fetch_sub(static_cast<int64_t>(s.buf->tensor.bytes.size()),
+                                                  std::memory_order_relaxed);
+            }
+            delete s.buf;
+            s.buf = nullptr;
+        }
+        staged.clear();
+    };
     try {
         auto* le = reinterpret_cast<MockLoadedExecutable*>(args->executable);
         const size_t n_devs = std::max<size_t>(1, args->num_devices);
@@ -2998,9 +3070,11 @@ static PJRT_Error* mock_loaded_exec_execute(PJRT_LoadedExecutable_Execute_Args* 
         std::vector<std::shared_ptr<std::atomic<int64_t>>> alloc_bytes(n_devs);
         for (size_t d = 0; d < n_devs; ++d) {
             const int expected_dev_id = le->assigned_device_ids[d];
-            if (expected_dev_id >= 0 &&
-                static_cast<size_t>(expected_dev_id) < le->device_allocated_bytes.size()) {
-                alloc_bytes[d] = le->device_allocated_bytes[static_cast<size_t>(expected_dev_id)];
+            for (const DeviceByteCounter& slot : le->device_byte_counters) {
+                if (slot.device_id == expected_dev_id) {
+                    alloc_bytes[d] = slot.bytes;
+                    break;
+                }
             }
             for (size_t i = 0; i < args->num_args; ++i) {
                 auto* mb = reinterpret_cast<MockBuffer*>(args->argument_lists[d][i]);
@@ -3049,26 +3123,45 @@ static PJRT_Error* mock_loaded_exec_execute(PJRT_LoadedExecutable_Execute_Args* 
                 }
             }
         }
+        staged.reserve(n_devs * prog.return_names.size());
         for (size_t d = 0; d < n_devs; ++d) {
             const int dev_id = le->assigned_device_ids[d];
             for (size_t oi = 0; oi < prog.return_names.size(); ++oi) {
                 auto* out_mb = new MockBuffer();
+                staged.push_back(StagedOutput{out_mb, false});
                 out_mb->allocated_bytes = alloc_bytes[d];
                 out_mb->device_id = dev_id;
                 // Copy rather than move so repeated SSA values in return_names stay valid.
+                // .at throws before the copy when a return name was never defined.
                 out_mb->tensor = envs[d].at(prog.return_names[oi]);
                 if (out_mb->allocated_bytes) {
                     out_mb->allocated_bytes->fetch_add(
                         static_cast<int64_t>(out_mb->tensor.bytes.size()), std::memory_order_relaxed);
+                    staged.back().charged = true;
                 }
-                args->output_lists[d][oi] = reinterpret_cast<PJRT_Buffer*>(out_mb);
-            }
-            if (args->device_complete_events) {
-                args->device_complete_events[d] = reinterpret_cast<PJRT_Event*>(new MockEvent());
             }
         }
+        if (args->device_complete_events) {
+            staged_events.reserve(n_devs);
+            for (size_t d = 0; d < n_devs; ++d) {
+                staged_events.push_back(reinterpret_cast<PJRT_Event*>(new MockEvent()));
+            }
+        }
+        size_t staged_i = 0;
+        for (size_t d = 0; d < n_devs; ++d) {
+            for (size_t oi = 0; oi < prog.return_names.size(); ++oi) {
+                args->output_lists[d][oi] = reinterpret_cast<PJRT_Buffer*>(staged[staged_i].buf);
+                ++staged_i;
+            }
+            if (args->device_complete_events) {
+                args->device_complete_events[d] = staged_events[d];
+            }
+        }
+        staged.clear();
+        staged_events.clear();
         return nullptr;
     } catch (const std::exception& e) {
+        discard_staged();
         return mock_error(e.what());
     }
 }
@@ -3702,8 +3795,8 @@ void PjrtRuntime::buffer_to_host(PJRT_Buffer* buf, void* dst, size_t dst_size) {
         dim_args.struct_size = PJRT_Buffer_Dimensions_Args_STRUCT_SIZE;
         dim_args.buffer = buf;
         check_error(api_->PJRT_Buffer_Dimensions(&dim_args), "PJRT_Buffer_Dimensions");
-        for (size_t i = 0; i < dim_args.num_dims; ++i) {
-            nelems *= static_cast<size_t>(dim_args.dims[i]);
+        if (!shape_num_elements(dim_args.dims, dim_args.num_dims, &nelems)) {
+            throw std::overflow_error("buffer_to_host: tensor shape overflows");
         }
         if (dim_args.num_dims > 1) {
             minor_to_major.resize(dim_args.num_dims);

@@ -215,8 +215,20 @@ ob_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
         dws.i32_vector_field(tp, 0, &dims);
         uint8_t dt = dws.field_u8(tp, 1, 2);
         uint64_t bytes = darwinn_dtype_bytes(dt);
+        bool scratch_overflow = false;
         for (int32_t d : dims) {
-          if (d > 0) bytes *= static_cast<uint64_t>(d);
+          if (d <= 0) continue;
+          const uint64_t factor = static_cast<uint64_t>(d);
+          if (factor != 0u && bytes > (UINT64_MAX / factor)) {
+            scratch_overflow = true;
+            break;
+          }
+          bytes *= factor;
+        }
+        if (scratch_overflow) {
+          out->dive_scratch_size = 0u;
+          if (err) *err = "DGC0 scratchpad dimension product overflows";
+          return OB_ERR_OVERFLOW;
         }
         if (bytes > out->dive_scratch_size) out->dive_scratch_size = bytes;
       }
