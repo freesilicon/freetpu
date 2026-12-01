@@ -82,7 +82,7 @@ void test_env_extremes() {
 
   // OPENBUENOS_WEIGHT_CACHE_MB hostile values.
   const char* bad_mb[] = {"", "abc", "-16", "-8192", "0", "16.5", "100abc",
-                          "0x40", "1e3", "  -5", "\n-16", "\v-16", "+", "+16"};
+                          "0x40", "1e3", "  -5", "\n-16", "\v-16", "+", "++16", "+ 16", "+-16"};
   for (const char* v : bad_mb) {
     ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", v, 1);
     // All must be ignored -> auto 1536 MiB at >= 4 GiB / 3.5 GiB.
@@ -92,6 +92,8 @@ void test_env_extremes() {
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 16ull * kMiB);
   ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "15", 1);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 16ull * kMiB);
+  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "+64", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 64ull * kMiB);
   if (sizeof(size_t) >= 8u) {
     ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "8193", 1);
     CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 8192ull * kMiB);
@@ -102,14 +104,25 @@ void test_env_extremes() {
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 100ull * kMiB);
   ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
 
-  // OPENBUENOS_CACHE_CAP hostile values.
-  const char* small_cap[] = {"0", "1", "1048576", "-5", "-1048577", "\n-2000000", "nope", ""};
+  // OPENBUENOS_CACHE_CAP hostile & signed-positive values.
+  const char* small_cap[] = {"0", "1", "1048576", "+64", "-5", "-1048577", "\n-2000000", "nope", ""};
   for (const char* v : small_cap) {
     ::setenv("OPENBUENOS_CACHE_CAP", v, 1);
     CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1536ull * kMiB);
   }
   ::setenv("OPENBUENOS_CACHE_CAP", "1048577", 1);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1048577ull);
+  ::setenv("OPENBUENOS_CACHE_CAP", "+2147483648", 1);
+  if (sizeof(size_t) >= 8u) {
+    CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 2ull * kGiB);
+  } else {
+    CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 2048ull * kMiB);
+  }
+  ::setenv("OPENBUENOS_WEIGHT_CACHE_ENTRIES", "+64", 1);
+  g.ctx->weight_cache_max_entries = 0u;
+  (void)ob::weight_cache_sim_access(g.ctx, 9999u, 1ull * kMiB, nullptr);
+  CHECK(g.ctx->weight_cache_max_entries == 64u);
+  ::unsetenv("OPENBUENOS_WEIGHT_CACHE_ENTRIES");
   if (sizeof(size_t) >= 8u) {
     ::setenv("OPENBUENOS_CACHE_CAP", "9223372036854775807", 1);
     CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 8192ull * kMiB);

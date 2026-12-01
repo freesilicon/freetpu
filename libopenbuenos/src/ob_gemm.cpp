@@ -453,6 +453,7 @@ bool parse_env_u64(const char* name, uint64_t* out_val) {
   if (!env || !env[0] || !out_val) return false;
   const char* first = env;
   while (*first && std::isspace(static_cast<unsigned char>(*first))) ++first;
+  if (*first == '+') ++first;
   if (!std::isdigit(static_cast<unsigned char>(*first))) return false;
   char* end = nullptr;
   const unsigned long long parsed = std::strtoull(first, &end, 10);
