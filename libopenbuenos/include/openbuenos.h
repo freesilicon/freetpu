@@ -309,6 +309,35 @@ ob_status_t ob_context_get_profile(const ob_context_t* ctx, ob_profile_stats_t* 
 ob_status_t ob_context_reset_profile(ob_context_t* ctx);
 
 /*
+ * ext[2] weight-cache byte cap. 0 restores MemAvailable auto-size.
+ * Environment (wins over this setter):
+ *   OPENBUENOS_WEIGHT_CACHE_MB — MiB cap (16..8192). 0 / non-numeric is ignored.
+ *   OPENBUENOS_CACHE_CAP — values <= 1048576 stay the ggml graph-entry count.
+ *     Values above that are an explicit weight-cache byte cap (>= 1.5 GiB).
+ * Explicit caps are clamped to leave MemAvailable headroom (512 MiB, or half
+ * when MemAvailable is at most 1024 MiB), subject to a 1 MiB minimum cache floor.
+ */
+#define OB_HAS_WEIGHT_CACHE_STATS 1
+ob_status_t ob_context_set_weight_cache_cap(ob_context_t* ctx, uint64_t cap_bytes);
+
+/* Hit/miss/eviction + repack telemetry for the ext[2] weight cache. */
+typedef struct ob_weight_cache_stats {
+  uint64_t hits;
+  uint64_t misses;
+  uint64_t evictions;
+  uint64_t bytes_resident;
+  uint64_t peak_bytes;
+  uint64_t budget_bytes;
+  uint64_t pack_count;
+  uint64_t pack_us;
+  uint32_t entries;
+  uint32_t reserved;
+} ob_weight_cache_stats_t;
+
+ob_status_t ob_context_get_weight_cache_stats(const ob_context_t* ctx,
+                                              ob_weight_cache_stats_t* out_stats);
+
+/*
  * Opt-in / defaultable FreeTile BUENOS_A0 VLIW/DGC0 emitter switch.
  *
  * When enabled (via OPENBUENOS_FREETILE=1, compile-time OPENBUENOS_FREETILE_DEFAULT_ON,

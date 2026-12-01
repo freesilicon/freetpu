@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -3001,16 +3002,18 @@ void test_phase7a_neon_horiz_fusion_profiler_and_lmkd() {
 
   // 17c. Android LMKD-Safe Single-Copy Memory Budgeting (simulated 7B-14B streaming sweep)
   {
-    // Verify MemAvailable / 3 dynamic cap arithmetic
+    // Verify large-device auto ceiling (min(1536 MiB, MemAvailable/2)).
     ob_config_t cfg = ob_config_default();
     cfg.mock_mode = 1;
     ob_context_t* bctx = nullptr;
     CHECK(ob_context_create(&cfg, &bctx) == OB_OK);
-    bctx->simulated_mem_available_bytes = 3ULL * 1024u * 1024u * 1024u; // 3 GiB -> LMKD cap 1 GiB
-    bctx->mock_mode = false; // test Android HW path (2048 MiB base cap)
-    CHECK(ob::compute_weight_cache_budget_bytes(bctx) == 1024ULL * 1024u * 1024u);
-    bctx->simulated_mem_available_bytes = 12ULL * 1024u * 1024u * 1024u; // 12 GiB -> capped at 2048 MiB
-    CHECK(ob::compute_weight_cache_budget_bytes(bctx) == 2048ULL * 1024u * 1024u);
+    bctx->simulated_mem_available_bytes = 3ULL * 1024u * 1024u * 1024u; // 3 GiB -> 1536 MiB ceiling
+    bctx->mock_mode = false;
+    CHECK(ob::compute_weight_cache_budget_bytes(bctx) == 1536ULL * 1024u * 1024u);
+#if UINTPTR_MAX == UINT64_MAX
+    bctx->simulated_mem_available_bytes = 12ULL * 1024u * 1024u * 1024u; // 12 GiB -> 1536 MiB ceiling
+    CHECK(ob::compute_weight_cache_budget_bytes(bctx) == 1536ULL * 1024u * 1024u);
+#endif
     bctx->mock_mode = true;
     ob_context_destroy(bctx);
 
@@ -6366,6 +6369,12 @@ void test_zero_repack_weight_cache_and_prepack() {
     CHECK(ob_context_set_profile(ctx, 1) == OB_OK);
     ob_profile_stats_t prof_before{};
     CHECK(ob_context_get_profile(ctx, &prof_before) == OB_OK);
+    ob_weight_cache_stats_t cache_before{};
+    CHECK(ob_context_get_weight_cache_stats(ctx, &cache_before) == OB_OK);
+    CHECK(cache_before.pack_count > 0u);
+    CHECK(cache_before.hits == prof_before.weight_cache_hits);
+    CHECK(cache_before.misses == prof_before.weight_cache_misses);
+    CHECK(cache_before.evictions == prof_before.weight_cache_evictions);
 
     ob_invoke_stats_t ist1{};
     CHECK(ob_gemm_matmul_f32_quant_batch(ctx, a_f32.data(), M, K, jobs, 3u, &ist1) == OB_OK);
@@ -6374,10 +6383,18 @@ void test_zero_repack_weight_cache_and_prepack() {
 
     ob_profile_stats_t prof_after{};
     CHECK(ob_context_get_profile(ctx, &prof_after) == OB_OK);
+    ob_weight_cache_stats_t cache_after{};
+    CHECK(ob_context_get_weight_cache_stats(ctx, &cache_after) == OB_OK);
     CHECK(prof_after.weight_cache_misses == prof_before.weight_cache_misses);
     CHECK(prof_after.weight_cache_evictions == prof_before.weight_cache_evictions);
     CHECK(prof_after.weight_pack_us == prof_before.weight_pack_us);
     CHECK(prof_after.weight_cache_hits > prof_before.weight_cache_hits);
+    CHECK(cache_after.pack_count == cache_before.pack_count);
+    CHECK(cache_after.pack_us == cache_before.pack_us);
+    CHECK(cache_after.hits == prof_after.weight_cache_hits);
+    CHECK(cache_after.misses == prof_after.weight_cache_misses);
+    CHECK(cache_after.evictions == prof_after.weight_cache_evictions);
+    CHECK(cache_after.hits > cache_before.hits);
 
     // Numerical sanity vs CPU dequant reference for Q job.
     std::vector<float> ref_row(K);
@@ -6437,7 +6454,7 @@ void test_zero_repack_weight_cache_and_prepack() {
   }
 
   // 3. Budget guard & FD-entry cap:
-  //    - auto uses LMKD-safe MemAvailable/3 (2200 MiB -> ~733 MiB)
+  //    - auto above 2 GiB is min(1536 MiB, MemAvailable/2) (2200 MiB -> 1100 MiB)
   //    - explicit OPENBUENOS_WEIGHT_CACHE_MB=1200 is honored
   //    - oversized explicit OPENBUENOS_WEIGHT_CACHE_MB=2048 honors 512 MiB headroom reserve (2200 -> 1688 MiB)
   //    - default kDefaultWeightCacheMaxEntries = 16384 and OPENBUENOS_WEIGHT_CACHE_ENTRIES honors up to 32768
@@ -6452,8 +6469,9 @@ void test_zero_repack_weight_cache_and_prepack() {
     ctx->mock_mode = false;
 
     ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
+    ::unsetenv("OPENBUENOS_CACHE_CAP");
     ctx->simulated_mem_available_bytes = 2200ULL * 1024u * 1024u;
-    CHECK(ob::compute_weight_cache_budget_bytes(ctx) == (2200ULL * 1024u * 1024u) / 3u);
+    CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1100ULL * 1024u * 1024u);
 
     ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "1200", 1);
     CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1200ULL * 1024u * 1024u);
@@ -6528,6 +6546,578 @@ void test_external_dmabuf_map_unmap() {
   std::printf("[PASS] test_external_dmabuf_map_unmap\n");
 }
 
+void test_weight_cache_cap_autosize_and_telemetry() {
+  struct EnvGuard {
+    const char* name;
+    EnvGuard(const char* n) : name(n) { ::unsetenv(name); }
+    ~EnvGuard() { ::unsetenv(name); }
+  };
+  EnvGuard guard_mb("OPENBUENOS_WEIGHT_CACHE_MB");
+  EnvGuard guard_cap("OPENBUENOS_CACHE_CAP");
+
+  struct FixedProbe {
+    size_t bytes = 0;
+    bool fail = false;
+  };
+  auto probe = [](size_t* out, void* user) -> bool {
+    auto* p = static_cast<FixedProbe*>(user);
+    if (!out || !p || p->fail) return false;
+    *out = p->bytes;
+    return true;
+  };
+
+  constexpr uint64_t kMiB = 1024ull * 1024ull;
+  constexpr uint64_t kGiB = 1024ull * kMiB;
+
+  size_t live_bytes = 0u;
+  const bool live_ok = ob::probe_platform_mem_available(&live_bytes);
+  (void)live_ok;
+  (void)live_bytes;
+  CHECK(ob::probe_platform_mem_available(nullptr) == false);
+
+  ob_config_t cfg = ob_config_default();
+  cfg.mock_mode = 1;
+  ob_context_t* ctx = nullptr;
+  CHECK(ob_context_create(&cfg, &ctx) == OB_OK);
+  FixedProbe mem;
+  ctx->mem_probe.fn = probe;
+  ctx->mem_probe.user = &mem;
+
+#if UINTPTR_MAX == UINT64_MAX
+  const size_t kLargeHostMem = static_cast<size_t>(16ull * kGiB);
+  const uint64_t tiers[] = {2ull * kGiB, 4ull * kGiB, 8ull * kGiB, 12ull * kGiB, 16ull * kGiB, 24ull * kGiB};
+#else
+  const size_t kLargeHostMem = static_cast<size_t>(3584ull * kMiB);
+  const uint64_t tiers[] = {2ull * kGiB, 3584ull * kMiB};
+#endif
+  for (uint64_t avail : tiers) {
+    mem.bytes = static_cast<size_t>(avail);
+    const size_t cap = ob::compute_weight_cache_budget_bytes(ctx);
+    const size_t expect = (avail <= 2ull * kGiB) ? (1024ull * kMiB) : (1536ull * kMiB);
+    CHECK(cap == expect);
+    CHECK(cap <= avail / 2u);
+    CHECK(avail - cap >= 512ull * kMiB);
+  }
+
+  // Pixel 10 pocket: MemAvailable/3 was 896 MiB and thrashed a 916 MiB working set.
+  mem.bytes = static_cast<size_t>(896ull * 3ull * kMiB);
+  const size_t pixel_cap = ob::compute_weight_cache_budget_bytes(ctx);
+  CHECK(pixel_cap == 1344ull * kMiB);
+  CHECK(pixel_cap >= 1280ull * kMiB && pixel_cap <= 1536ull * kMiB);
+  CHECK(pixel_cap > 916ull * kMiB);
+
+  mem.bytes = kLargeHostMem;
+  ::setenv("OPENBUENOS_CACHE_CAP", "1610612736", 1); // 1.5 GiB
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1536ull * kMiB);
+  ::setenv("OPENBUENOS_CACHE_CAP", "2147483648", 1); // 2 GiB
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 2ull * kGiB);
+  ::setenv("OPENBUENOS_CACHE_CAP", "0", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1536ull * kMiB);
+  ::setenv("OPENBUENOS_CACHE_CAP", "nope", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1536ull * kMiB);
+  ::setenv("OPENBUENOS_CACHE_CAP", "2048", 1); // historical graph-entry count
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1536ull * kMiB);
+  ::unsetenv("OPENBUENOS_CACHE_CAP");
+
+  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "0", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1536ull * kMiB);
+  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "abc", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1536ull * kMiB);
+  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "1600", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1600ull * kMiB);
+#if UINTPTR_MAX == UINT64_MAX
+  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "99999", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 8192ull * kMiB);
+#endif
+  ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
+
+  // Explicit byte cap is clamped to MemAvailable - 512 MiB.
+#if UINTPTR_MAX == UINT64_MAX
+  mem.bytes = static_cast<size_t>(4ull * kGiB);
+  ::setenv("OPENBUENOS_CACHE_CAP", "4294967296", 1); // 4 GiB
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == (4ull * kGiB - 512ull * kMiB));
+  ::unsetenv("OPENBUENOS_CACHE_CAP");
+#endif
+
+  mem.fail = true;
+  mem.bytes = 0u;
+  CHECK(ob_context_set_weight_cache_cap(ctx, 1792ull * kMiB) == OB_OK);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1792ull * kMiB);
+  ::setenv("OPENBUENOS_CACHE_CAP", "2147483648", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 2ull * kGiB);
+  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "1600", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1600ull * kMiB);
+  ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
+  ::unsetenv("OPENBUENOS_CACHE_CAP");
+  CHECK(ob_context_set_weight_cache_cap(ctx, 0u) == OB_OK);
+  CHECK(ob_context_get_weight_cache_stats(nullptr, nullptr) == OB_ERR_INVALID_ARG);
+  ob_context_destroy(ctx);
+
+  auto run_working_set = [&](size_t avail, const char* cap_env, uint64_t* cold_evict,
+                             uint64_t* steady_evict, size_t* budget_out) {
+    ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
+    if (cap_env) {
+      ::setenv("OPENBUENOS_CACHE_CAP", cap_env, 1);
+    } else {
+      ::unsetenv("OPENBUENOS_CACHE_CAP");
+    }
+    ob_config_t c = ob_config_default();
+    c.mock_mode = 1;
+    ob_context_t* sctx = nullptr;
+    CHECK(ob_context_create(&c, &sctx) == OB_OK);
+    FixedProbe sample;
+    sample.bytes = avail;
+    sctx->mem_probe.fn = probe;
+    sctx->mem_probe.user = &sample;
+    const size_t budget = ob::compute_weight_cache_budget_bytes(sctx);
+    constexpr size_t kTile = 2u * 1024u * 1024u;
+    constexpr size_t kWorking = 916ull * 1024ull * 1024ull;
+    constexpr uint32_t kTiles = static_cast<uint32_t>(kWorking / kTile);
+    CHECK(static_cast<size_t>(kTiles) * kTile == kWorking);
+    uint64_t hits = 0u;
+    uint64_t misses = 0u;
+    for (uint32_t i = 1u; i <= kTiles; ++i) {
+      bool hit = true;
+      CHECK(ob::weight_cache_sim_access(sctx, i, kTile, &hit));
+      if (hit) ++hits;
+      else ++misses;
+    }
+    ob_weight_cache_stats_t cold{};
+    CHECK(ob_context_get_weight_cache_stats(sctx, &cold) == OB_OK);
+    CHECK(cold.misses == misses);
+    CHECK(cold.hits == hits);
+    CHECK(cold.evictions == sctx->weight_cache_evictions);
+    CHECK(cold.bytes_resident == sctx->weight_cache_bytes);
+    CHECK(cold.bytes_resident <= budget);
+    CHECK(cold.budget_bytes == budget);
+    CHECK(cold.entries == sctx->weight_cache_map.size());
+    const uint64_t evict_cold = cold.evictions;
+    uint64_t steady_hits = 0u;
+    for (uint32_t i = 1u; i <= kTiles; ++i) {
+      bool hit = false;
+      CHECK(ob::weight_cache_sim_access(sctx, i, kTile, &hit));
+      if (hit) ++steady_hits;
+    }
+    ob_weight_cache_stats_t steady{};
+    CHECK(ob_context_get_weight_cache_stats(sctx, &steady) == OB_OK);
+    CHECK(steady.hits == cold.hits + steady_hits);
+    CHECK(steady.evictions >= evict_cold);
+    CHECK(steady.bytes_resident <= budget);
+    CHECK(steady.pack_count == 0u);
+    *cold_evict = evict_cold;
+    *steady_evict = steady.evictions - evict_cold;
+    *budget_out = budget;
+    ob_context_destroy(sctx);
+  };
+
+  uint64_t cold_evict = 1u;
+  uint64_t steady_evict = 1u;
+  size_t budget = 0u;
+  run_working_set(kLargeHostMem, nullptr, &cold_evict, &steady_evict, &budget);
+  CHECK(budget == 1536ull * kMiB);
+  CHECK(budget >= 916ull * kMiB);
+  CHECK(cold_evict == 0u);
+  CHECK(steady_evict == 0u);
+
+  const std::string cap_896 = std::to_string(896ull * kMiB);
+  cold_evict = 0u;
+  steady_evict = 0u;
+  budget = 0u;
+  run_working_set(kLargeHostMem, cap_896.c_str(), &cold_evict, &steady_evict, &budget);
+  CHECK(budget == 896ull * kMiB);
+  CHECK(cold_evict > 0u);
+  CHECK(steady_evict > 0u);
+  ::unsetenv("OPENBUENOS_CACHE_CAP");
+  ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
+
+  // 1. Public C ABI preservation (LP64 offsets/sizes match origin/main exactly).
+#if UINTPTR_MAX == UINT64_MAX
+  static_assert(sizeof(ob_config_t) == 48u, "ob_config_t ABI size changed");
+  static_assert(offsetof(ob_config_t, reserved) == 46u, "ob_config_t tail offset changed");
+  static_assert(sizeof(ob_profile_stats_t) == 216u, "ob_profile_stats_t ABI size changed");
+  static_assert(offsetof(ob_profile_stats_t, weight_cache_evictions) == 184u,
+                "ob_profile_stats_t weight_cache_evictions offset changed");
+  static_assert(offsetof(ob_profile_stats_t, swiglu_calls) == 192u,
+                "ob_profile_stats_t swiglu_calls offset changed");
+  static_assert(offsetof(ob_profile_stats_t, swiglu_fallbacks) == 208u,
+                "ob_profile_stats_t swiglu_fallbacks offset changed");
+#endif
+  {
+    ob_config_t def_cfg = ob_config_default();
+    CHECK(def_cfg.struct_size == sizeof(ob_config_t));
+  }
+
+  // 2. Linux /proc/meminfo MemAvailable parser edge cases (0 kB != missing key).
+  {
+    size_t parsed = 12345u;
+    CHECK(ob::parse_linux_meminfo_available_bytes(
+        "MemTotal:       16384000 kB\nMemAvailable:          0 kB\nMemFree: 0 kB\n",
+        &parsed) == true);
+    CHECK(parsed == 0u);
+
+    parsed = 12345u;
+    CHECK(ob::parse_linux_meminfo_available_bytes(
+        "MemTotal:       16384000 kB\nMemFree:          4096 kB\n",
+        &parsed) == false);
+    CHECK(parsed == 0u);
+
+    CHECK(ob::parse_linux_meminfo_available_bytes(nullptr, &parsed) == false);
+    CHECK(ob::parse_linux_meminfo_available_bytes("", &parsed) == false);
+    CHECK(ob::parse_linux_meminfo_available_bytes(
+        "MemAvailable:    2752512 kB\n", nullptr) == false);
+
+    CHECK(ob::parse_linux_meminfo_available_bytes(
+        "MemAvailable:    2752512 kB\n", &parsed) == true);
+    CHECK(parsed == 2752512ull * 1024ull);
+
+    CHECK(ob::parse_linux_meminfo_available_bytes(
+        "MemAvailable: 18446744073709551615 kB\n", &parsed) == true);
+    CHECK(parsed == std::numeric_limits<size_t>::max());
+
+    // Explicit cap headroom clamp across the 1024 MiB threshold:
+    // 641 MiB -> 641/2 MiB (leaves >= half); 1025 MiB -> 513 MiB (leaves 512 MiB).
+    ob_config_t hc_cfg = ob_config_default();
+    hc_cfg.mock_mode = 1;
+    ob_context_t* hc_ctx = nullptr;
+    CHECK(ob_context_create(&hc_cfg, &hc_ctx) == OB_OK);
+    FixedProbe hc_mem;
+    hc_ctx->mem_probe.fn = probe;
+    hc_ctx->mem_probe.user = &hc_mem;
+    CHECK(ob_context_set_weight_cache_cap(hc_ctx, 2048ull * kMiB) == OB_OK);
+    hc_mem.bytes = static_cast<size_t>(641ull * kMiB);
+    CHECK(ob::compute_weight_cache_budget_bytes(hc_ctx) == static_cast<size_t>((641ull * kMiB) / 2u));
+    hc_mem.bytes = static_cast<size_t>(1025ull * kMiB);
+    CHECK(ob::compute_weight_cache_budget_bytes(hc_ctx) == static_cast<size_t>(513ull * kMiB));
+    ob_context_destroy(hc_ctx);
+  }
+
+  // 3. Real quantized pack/eviction accounting (pack_count > 0) AND outlier-bearing
+  //    eviction / self-eviction / timeout-detach byte accounting returning cleanly to 0.
+  {
+    std::vector<uint8_t> synth_interp = make_synthetic_dive_interp(0xC5u);
+    TempBinaryFile interp_file;
+    CHECK(interp_file.write(synth_interp.data(), synth_interp.size()));
+
+    constexpr uint32_t K = 1536u, N = 2048u; // ~3 MiB per ext[2] tile
+    constexpr uint32_t nb_k = K / OB_QK8_0;
+    std::vector<float> a_clean(K, 0.05f);
+
+    std::vector<std::vector<ob_block_q4_0_t>> weights(4u);
+    std::vector<std::vector<float>> outputs(4u, std::vector<float>(N, 0.0f));
+    for (uint32_t i = 0u; i < 4u; ++i) {
+      weights[i].resize(static_cast<size_t>(N) * nb_k);
+      std::memset(weights[i].data(), 0, weights[i].size() * sizeof(ob_block_q4_0_t));
+      weights[i][0].d = fp32_to_fp16(0.05f + 0.01f * static_cast<float>(i));
+      weights[i][0].qs[0] = static_cast<uint8_t>(0x50u + i);
+    }
+
+    // 3a. Real ob_gemm_matmul_f32_quant_batch thrash at 8 MiB vs steady zero-evict at 24 MiB.
+    {
+      ob_config_t rcfg = ob_config_default();
+      rcfg.mock_mode = 1;
+      ob_context_t* rctx = nullptr;
+      CHECK(ob_context_create(&rcfg, &rctx) == OB_OK);
+      CHECK(ob_gemm_register_builtin_emitter(rctx, interp_file.path()) == OB_OK);
+      CHECK(ob_context_set_weight_cache_cap(rctx, 8ull * kMiB) == OB_OK);
+
+      for (int pass = 0; pass < 2; ++pass) {
+        for (uint32_t i = 0u; i < 4u; ++i) {
+          ob_gemm_f32_quant_job_t job{weights[i].data(), outputs[i].data(), N, OB_ACT_NONE, 1u, {0, 0, 0}};
+          ob_invoke_stats_t st{};
+          CHECK(ob_gemm_matmul_f32_quant_batch(rctx, a_clean.data(), 1u, K, &job, 1u, &st) == OB_OK);
+        }
+      }
+      ob_weight_cache_stats_t thrash_st{};
+      CHECK(ob_context_get_weight_cache_stats(rctx, &thrash_st) == OB_OK);
+      CHECK(thrash_st.pack_count > 4u);
+      CHECK(thrash_st.evictions > 0u);
+      CHECK(thrash_st.misses > 4u);
+      CHECK(thrash_st.bytes_resident <= thrash_st.budget_bytes);
+
+      // Raise cap to 24 MiB, clear by shrinking to 1 MiB, then run 2 passes: 4 cold packs, 0 steady repacks.
+      CHECK(ob_context_set_weight_cache_cap(rctx, 1ull * kMiB) == OB_OK);
+      ob_weight_cache_stats_t cleared{};
+      CHECK(ob_context_get_weight_cache_stats(rctx, &cleared) == OB_OK);
+      CHECK(cleared.bytes_resident == 0u);
+      CHECK(cleared.entries == 0u);
+
+      CHECK(ob_context_set_weight_cache_cap(rctx, 24ull * kMiB) == OB_OK);
+      const uint64_t pack_base = cleared.pack_count;
+      const uint64_t evict_base = cleared.evictions;
+      for (uint32_t i = 0u; i < 4u; ++i) {
+        ob_gemm_f32_quant_job_t job{weights[i].data(), outputs[i].data(), N, OB_ACT_NONE, 1u, {0, 0, 0}};
+        ob_invoke_stats_t st{};
+        CHECK(ob_gemm_matmul_f32_quant_batch(rctx, a_clean.data(), 1u, K, &job, 1u, &st) == OB_OK);
+      }
+      ob_weight_cache_stats_t warm_cold{};
+      CHECK(ob_context_get_weight_cache_stats(rctx, &warm_cold) == OB_OK);
+      CHECK(warm_cold.pack_count == pack_base + 4u);
+      CHECK(warm_cold.evictions == evict_base);
+      CHECK(warm_cold.entries == 4u);
+
+      for (uint32_t i = 0u; i < 4u; ++i) {
+        ob_gemm_f32_quant_job_t job{weights[i].data(), outputs[i].data(), N, OB_ACT_NONE, 1u, {0, 0, 0}};
+        ob_invoke_stats_t st{};
+        CHECK(ob_gemm_matmul_f32_quant_batch(rctx, a_clean.data(), 1u, K, &job, 1u, &st) == OB_OK);
+      }
+      ob_weight_cache_stats_t warm_steady{};
+      CHECK(ob_context_get_weight_cache_stats(rctx, &warm_steady) == OB_OK);
+      CHECK(warm_steady.pack_count == warm_cold.pack_count);
+      CHECK(warm_steady.misses == warm_cold.misses);
+      CHECK(warm_steady.evictions == warm_cold.evictions);
+      CHECK(warm_steady.hits == warm_cold.hits + 4u);
+      ob_context_destroy(rctx);
+    }
+
+    // 3b. Production outlier admission (exercised end-to-end via DeviceTestHooks transport)
+    //     + ordinary eviction, hit self-eviction, and timeout detach must subtract
+    //     ext2_bytes + outlier_cols_bytes cleanly back to 0.
+    {
+      struct ProdOutlierTransport {
+        std::deque<std::pair<uint64_t, uint16_t>> q;
+        uint32_t next_handle = 0x2000u;
+      } hw;
+
+      ob::DeviceTestHooks hw_hooks{};
+      hw_hooks.user_data = &hw;
+      hw_hooks.submit_cmd = [](ob_context*, const void* outer_buf, size_t outer_len,
+                               uint64_t seq, int* out_errno, void* ud) -> int {
+        auto* t = static_cast<ProdOutlierTransport*>(ud);
+        const auto* p = static_cast<const uint8_t*>(outer_buf);
+        struct litebuf_header hdr{};
+        struct litebuf_vii_command_root root{};
+        if (!p || outer_len < sizeof(hdr)) {
+          if (out_errno) *out_errno = EINVAL;
+          return -1;
+        }
+        std::memcpy(&hdr, p, sizeof(hdr));
+        if (hdr.root_offset + sizeof(root) > outer_len) {
+          if (out_errno) *out_errno = EINVAL;
+          return -1;
+        }
+        std::memcpy(&root, p + hdr.root_offset, sizeof(root));
+        t->q.push_back({seq, root.union_type});
+        return 0;
+      };
+      hw_hooks.pop_resp = [](ob_context*, uint8_t resp_buf[LITEBUF_VII_RESPONSE_BYTES],
+                             uint64_t* out_seq, uint16_t* out_code, int* out_errno,
+                             void* ud) -> int {
+        auto* t = static_cast<ProdOutlierTransport*>(ud);
+        if (t->q.empty()) {
+          if (out_errno) *out_errno = ENOENT;
+          return -1;
+        }
+        const auto item = t->q.front();
+        t->q.pop_front();
+        *out_seq = item.first;
+        *out_code = 0u;
+        if (item.second == LITEBUF_VII_CMD_REGISTER_MODEL) {
+          build_test_vii_response(resp_buf, LITEBUF_VII_RESP_REGISTER_MODEL);
+          uint16_t m_sz = 8u;
+          uint32_t handle = t->next_handle++;
+          std::memcpy(resp_buf + 0x20u, &m_sz, 2u);
+          std::memcpy(resp_buf + 0x24u, &handle, 4u);
+        } else if (item.second == LITEBUF_VII_CMD_EXECUTE) {
+          build_test_vii_response(resp_buf, LITEBUF_VII_RESP_EXECUTE, 50u);
+        } else {
+          build_test_vii_response(resp_buf, LITEBUF_VII_RESP_VOID_OK);
+        }
+        return 0;
+      };
+      hw_hooks.poll_fds = [](ob_context*, int, bool* out_resp, bool* out_err,
+                             int*, void* ud) -> int {
+        auto* t = static_cast<ProdOutlierTransport*>(ud);
+        *out_resp = !t->q.empty();
+        *out_err = false;
+        return 0;
+      };
+
+      ob_config_t ocfg = ob_config_default();
+      ocfg.mock_mode = 1;
+      ob_context_t* octx = nullptr;
+      CHECK(ob_context_create(&ocfg, &octx) == OB_OK);
+      CHECK(ob_gemm_register_builtin_emitter(octx, interp_file.path()) == OB_OK);
+      octx->test_hooks = &hw_hooks;
+      FixedProbe omem;
+      omem.bytes = kLargeHostMem;
+      octx->mem_probe.fn = probe;
+      octx->mem_probe.user = &omem;
+
+      constexpr uint32_t kColsPerPass = 8u;
+      constexpr uint32_t kNumPasses = 20u; // 160 unique columns = kDefaultMaxCachedOutlierCols
+      constexpr uint32_t kTotalCols = kColsPerPass * kNumPasses;
+      const size_t expected_outlier_bytes =
+          static_cast<size_t>(kTotalCols) * static_cast<size_t>(N) * sizeof(float);
+
+      auto admit_outlier_cols_via_prod = [&](const ob_gemm_f32_quant_job_t& job) {
+        ob_invoke_stats_t st{};
+        std::vector<float> row_buf(K, 0.05f);
+        for (uint32_t pass = 0u; pass < kNumPasses; ++pass) {
+          std::fill(row_buf.begin(), row_buf.end(), 0.05f);
+          for (uint32_t j = 0u; j < kColsPerPass; ++j) {
+            row_buf[pass * kColsPerPass + j] = (j & 1u) ? -3.5f : 3.5f;
+          }
+          CHECK(ob_gemm_matmul_f32_quant_batch(octx, row_buf.data(), 1u, K, &job, 1u, &st) == OB_OK);
+          if (pass == 0u) {
+            CHECK(octx->weight_cache_map.size() == 1u);
+            const size_t first_col_bytes =
+                static_cast<size_t>(kColsPerPass) * static_cast<size_t>(N) * sizeof(float);
+            CHECK(octx->outlier_cache_bytes == first_col_bytes);
+            CHECK(octx->weight_cache_bytes ==
+                  octx->weight_cache_lru.front()->ext2_bytes + first_col_bytes);
+          }
+        }
+      };
+
+      // Ordinary eviction of a production-admitted outlier-bearing tile (~3 MiB ext2 + 1.25 MiB outliers).
+      ob_gemm_f32_quant_job_t job0{weights[0].data(), outputs[0].data(), N, OB_ACT_NONE, 1u, {0, 0, 0}};
+      ob_invoke_stats_t st{};
+      admit_outlier_cols_via_prod(job0);
+      CHECK(octx->weight_cache_map.size() == 1u);
+      CHECK(octx->outlier_cache_bytes == expected_outlier_bytes);
+      CHECK(octx->weight_cache_lru.front()->outlier_cols_bytes == expected_outlier_bytes);
+      ob_weight_cache_stats_t prod_out_st{};
+      CHECK(ob_context_get_weight_cache_stats(octx, &prod_out_st) == OB_OK);
+      const size_t tile0_ext2_bytes = octx->weight_cache_lru.front()->ext2_bytes;
+      const size_t expected_total = tile0_ext2_bytes + expected_outlier_bytes;
+      CHECK(tile0_ext2_bytes <= 4ull * kMiB);
+      CHECK(expected_total > 4ull * kMiB);
+      CHECK(octx->weight_cache_bytes == expected_total);
+      CHECK(prod_out_st.bytes_resident == expected_total);
+
+      // Evict tile 0 by loading tile 1 under a tight 6 MiB cap (fits 1 tile, evicts tile 0).
+      CHECK(ob_context_set_weight_cache_cap(octx, 6ull * kMiB) == OB_OK);
+      ob_gemm_f32_quant_job_t job1{weights[1].data(), outputs[1].data(), N, OB_ACT_NONE, 1u, {0, 0, 0}};
+      CHECK(ob_gemm_matmul_f32_quant_batch(octx, a_clean.data(), 1u, K, &job1, 1u, &st) == OB_OK);
+      CHECK(octx->outlier_cache_bytes == 0u);
+      CHECK(octx->weight_cache_map.size() == 1u);
+      CHECK(octx->weight_cache_bytes == octx->weight_cache_lru.front()->ext2_bytes);
+
+      // Shrink cap to 1 MiB -> trims tile 1 immediately to 0.
+      CHECK(ob_context_set_weight_cache_cap(octx, 1ull * kMiB) == OB_OK);
+      CHECK(octx->weight_cache_bytes == 0u);
+      CHECK(octx->outlier_cache_bytes == 0u);
+      CHECK(octx->weight_cache_map.empty());
+
+      // Hit-triggered self-eviction in weight_cache_find_locked on an outlier-bearing tile:
+      // ext2 (~3 MiB) <= budget (4 MiB) < ext2 + outliers (~4.25+ MiB).
+      CHECK(ob_context_set_weight_cache_cap(octx, 0u) == OB_OK);
+      omem.bytes = kLargeHostMem;
+      admit_outlier_cols_via_prod(job0);
+      CHECK(octx->weight_cache_map.size() == 1u);
+      CHECK(octx->outlier_cache_bytes == expected_outlier_bytes);
+      const uint64_t evict_before_self = octx->weight_cache_evictions;
+      // Drop MemAvailable to 12 MiB -> auto cap = 4 MiB (between ext2 and ext2+outliers).
+      omem.bytes = static_cast<size_t>(12ull * kMiB);
+      CHECK(ob_gemm_matmul_f32_quant_batch(octx, a_clean.data(), 1u, K, &job0, 1u, &st) == OB_OK);
+      CHECK(octx->weight_cache_evictions == evict_before_self + 1u);
+      CHECK(octx->weight_cache_bytes == 0u);
+      CHECK(octx->outlier_cache_bytes == 0u);
+      CHECK(octx->weight_cache_map.empty());
+
+      // Timeout detach of a production-admitted outlier-bearing tile.
+      omem.bytes = kLargeHostMem;
+      admit_outlier_cols_via_prod(job0);
+      CHECK(octx->weight_cache_map.size() == 1u);
+      CHECK(octx->outlier_cache_bytes == expected_outlier_bytes);
+      ob::CachedWeightTile* w_tile = octx->weight_cache_lru.front();
+      ob_exec_handle_t fake_h = 0xCAFEBABEu;
+      {
+        std::lock_guard<std::mutex> vlk(octx->vii_mu);
+        octx->credits[0].state = ob::CreditSlot::IN_FLIGHT;
+        octx->credits[0].handle = fake_h;
+        octx->credits[0].seq = 42u;
+        octx->inflight_count = 1u;
+      }
+      {
+        std::lock_guard<std::mutex> glk(octx->gemm_mu);
+        ob::detach_timed_out_buffers_locked(octx, fake_h, w_tile, nullptr, nullptr);
+      }
+      CHECK(octx->weight_cache_bytes == 0u);
+      CHECK(octx->outlier_cache_bytes == 0u);
+      CHECK(octx->weight_cache_map.empty());
+      if (w_tile->ext2_buf) ob_buffer_free(w_tile->ext2_buf);
+      delete w_tile;
+      {
+        std::lock_guard<std::mutex> vlk(octx->vii_mu);
+        for (ob_buffer* rb : octx->credits[0].retired_bufs) {
+          if (rb) ob_buffer_free(rb);
+        }
+        octx->credits[0].retired_bufs.clear();
+        octx->credits[0].state = ob::CreditSlot::FREE;
+        octx->credits[0].abandoned = false;
+        octx->inflight_count = 0u;
+      }
+      ob_context_destroy(octx);
+    }
+
+    // 3c. Prepack mid-pack budget drop must neither evict prior prepacked tiles nor leak wbuf.
+    {
+      struct ShrinkingProbe {
+        int calls = 0;
+        size_t first_bytes = 0;
+        size_t shrink_bytes = 0;
+      };
+      auto shrink_probe = [](size_t* out, void* user) -> bool {
+        auto* p = static_cast<ShrinkingProbe*>(user);
+        if (!out || !p) return false;
+        ++p->calls;
+        *out = (p->calls <= 1) ? p->first_bytes : p->shrink_bytes;
+        return true;
+      };
+
+      ob_config_t pcfg = ob_config_default();
+      pcfg.mock_mode = 1;
+      ob_context_t* pctx = nullptr;
+      CHECK(ob_context_create(&pcfg, &pctx) == OB_OK);
+      CHECK(ob_context_set_profile(pctx, 1) == OB_OK);
+      CHECK(ob_gemm_register_builtin_emitter(pctx, interp_file.path()) == OB_OK);
+
+      ob_gemm_f32_quant_job_t pjob0{weights[0].data(), outputs[0].data(), N, OB_ACT_NONE, 1u, {0, 0, 0}};
+      ob_prepack_stats_t pst0{};
+      CHECK(ob_gemm_prepack_quant_batch(pctx, 1u, K, &pjob0, 1u, &pst0) == OB_OK);
+      CHECK(pst0.tiles_prepacked == 1u);
+      CHECK(pctx->prof.weight_pack_ns > 0u);
+      const size_t resident_before = pctx->weight_cache_bytes;
+      const uint64_t evict_before = pctx->weight_cache_evictions;
+
+      ShrinkingProbe sp{0, kLargeHostMem, static_cast<size_t>(3ull * kMiB)};
+      pctx->mem_probe.fn = shrink_probe;
+      pctx->mem_probe.user = &sp;
+      ob_gemm_f32_quant_job_t pjob1{weights[1].data(), outputs[1].data(), N, OB_ACT_NONE, 1u, {0, 0, 0}};
+      ob_prepack_stats_t pst1{};
+      CHECK(ob_gemm_prepack_quant_batch(pctx, 1u, K, &pjob1, 1u, &pst1) == OB_OK);
+      CHECK(pst1.tiles_prepacked == 0u);
+      CHECK(pst1.tiles_skipped_budget == 1u);
+      CHECK(pctx->weight_cache_evictions == evict_before);
+      CHECK(pctx->weight_cache_bytes == resident_before);
+      CHECK(pctx->weight_cache_map.size() == 1u);
+
+      // Immediate budget-skip during prepack must not accrue weight_pack_ns while pack_count is flat.
+      CHECK(ob_context_set_weight_cache_cap(pctx, 3ull * kMiB) == OB_OK);
+      ob_weight_cache_stats_t skip_before{};
+      CHECK(ob_context_get_weight_cache_stats(pctx, &skip_before) == OB_OK);
+      const uint64_t pack_ns_before = pctx->prof.weight_pack_ns;
+      ob_gemm_f32_quant_job_t pjob2{weights[2].data(), outputs[2].data(), N, OB_ACT_NONE, 1u, {0, 0, 0}};
+      for (int rep = 0; rep < 32; ++rep) {
+        ob_prepack_stats_t pst2{};
+        CHECK(ob_gemm_prepack_quant_batch(pctx, 1u, K, &pjob2, 1u, &pst2) == OB_OK);
+        CHECK(pst2.tiles_prepacked == 0u);
+        CHECK(pst2.tiles_skipped_budget == 1u);
+      }
+      ob_weight_cache_stats_t skip_after{};
+      CHECK(ob_context_get_weight_cache_stats(pctx, &skip_after) == OB_OK);
+      CHECK(skip_after.pack_count == skip_before.pack_count);
+      CHECK(pctx->prof.weight_pack_ns == pack_ns_before);
+      ob_context_destroy(pctx);
+    }
+  }
+
+  ::unsetenv("OPENBUENOS_CACHE_CAP");
+  ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
+  std::printf("[PASS] test_weight_cache_cap_autosize_and_telemetry (ABI intact, Linux 0-kB parse, real pack/evict, outlier evict=0, 16 GiB->1536 MiB)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -6544,6 +7134,7 @@ int main() {
       "OPENBUENOS_STRICT_WEIGHT_HASH",
       "OPENBUENOS_WEIGHT_CACHE_MB",
       "OPENBUENOS_WEIGHT_CACHE_ENTRIES",
+      "OPENBUENOS_CACHE_CAP",
       "OPENBUENOS_PARAM_SWAP_SLOTS",
       "OPENBUENOS_SPIN_US",
       "OPENBUENOS_THREADS",
@@ -6584,9 +7175,10 @@ int main() {
   test_roundtable_s1_state_machine_hardening();
   test_zero_repack_weight_cache_and_prepack();
   test_external_dmabuf_map_unmap();
+  test_weight_cache_cap_autosize_and_telemetry();
 
   if (g_failures == 0) {
-    std::printf("ALL LIBOPENBUENOS HOST TESTS PASSED (27/27 suites)\n");
+    std::printf("ALL LIBOPENBUENOS HOST TESTS PASSED (28/28 suites)\n");
     return 0;
   }
   std::fprintf(stderr, "LIBOPENBUENOS HOST TESTS FAILED (%d failures)\n", g_failures);
