@@ -675,7 +675,7 @@ Pkt build_op640(uint32_t d, float scale, int32_t zp) {
     Pkt fl(std::begin(kBaseOp640), std::end(kBaseOp640));
     const uint32_t n_c32 = (d + 31u) / 32u;
     if (n_c32 > 1u) {
-        const uint64_t mask = (1ULL << n_c32) - 1ULL;
+        const uint64_t mask = (n_c32 >= 64u) ? ~0ULL : ((1ULL << n_c32) - 1ULL);
         fl[0].lo = (fl[0].lo & 0xFFFFFFFFFFFF0FFFULL) | (mask << 12);
         fl[0].hi = 0x0000043000000000ULL;
     }

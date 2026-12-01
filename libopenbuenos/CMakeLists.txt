@@ -128,6 +128,17 @@ if (OPENBUENOS_BUILD_TESTS)
     add_test(NAME openbuenos_host_test COMMAND openbuenos_host_test)
     add_test(NAME tpu_soc_probe_mock COMMAND tpu_soc_probe --mock)
 
+    add_executable(openbuenos_adversarial_test tests/openbuenos_adversarial_test.cpp)
+    target_link_libraries(openbuenos_adversarial_test PRIVATE openbuenos)
+    target_include_directories(openbuenos_adversarial_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${OPENBUENOS_ROOT}/docs/baremetal-vii
+      ${OPENBUENOS_ROOT}/docs/kernel-abi
+    )
+    target_compile_features(openbuenos_adversarial_test PRIVATE cxx_std_17)
+    target_compile_options(openbuenos_adversarial_test PRIVATE ${OPENBUENOS_COMPILE_FLAGS})
+    add_test(NAME openbuenos_adversarial_test COMMAND openbuenos_adversarial_test)
+
     add_executable(ob_quant_unpack_test tests/ob_quant_unpack_test.cpp)
     target_link_libraries(ob_quant_unpack_test PRIVATE openbuenos)
     target_include_directories(ob_quant_unpack_test PRIVATE
