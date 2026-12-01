@@ -975,7 +975,67 @@ std::string build_canonical_cache_key(const std::string& mlir_text,
     return oss.str();
 }
 
+// Branchless 4-bit select-tree LUT on an unsigned integer index tensor (freetpu#43):
+// b0..b3 predicates, 16 splat leaves, 8->4->2->1 stablehlo.select levels.
+SsaValue select_tree_lut4_value(StableHloBuilder& b, const SsaValue& idx,
+                                const std::array<float, 16>& table16) {
+    if (idx.dtype != PjrtDType::U32 && idx.dtype != PjrtDType::U8 && idx.dtype != PjrtDType::U4) {
+        throw std::invalid_argument("select_tree_lut4_value: idx dtype must be U32, U8, or U4");
+    }
+    const SsaValue idx_u32 = (idx.dtype == PjrtDType::U32) ? idx : b.emit_convert(idx, PjrtDType::U32);
+    SsaValue zero = b.emit_const_splat_int(0, idx_u32.dims, PjrtDType::U32);
+    SsaValue one = b.emit_const_splat_int(1, idx_u32.dims, PjrtDType::U32);
+    std::vector<SsaValue> pred;
+    for (int bit = 0; bit < 4; ++bit) {
+        SsaValue bits = idx_u32;
+        if (bit > 0) {
+            SsaValue shamt = b.emit_const_splat_int(bit, idx_u32.dims, PjrtDType::U32);
+            bits = b.emit_binary("stablehlo.shift_right_logical", idx_u32, shamt);
+        }
+        SsaValue bitv = b.emit_binary("stablehlo.and", bits, one);
+        pred.push_back(b.emit_compare("NE", bitv, zero));
+    }
+    std::vector<SsaValue> level;
+    for (float v : table16) level.push_back(b.emit_const_splat_f32(v, idx_u32.dims, PjrtDType::F32));
+    for (int bit = 0; bit < 4; ++bit) {
+        std::vector<SsaValue> up;
+        for (size_t i = 0; i + 1 < level.size(); i += 2)
+            up.push_back(b.emit_select(pred[static_cast<size_t>(bit)], level[i + 1], level[i]));
+        level = std::move(up);
+    }
+    return level[0];
+}
+
 }  // namespace
+
+std::string emit_select_tree_lut4_program(const std::vector<int64_t>& dims,
+                                          const std::array<float, 16>& table16,
+                                          PjrtDType idx_dtype) {
+    if (dims.empty()) throw std::invalid_argument("emit_select_tree_lut4_program: dims empty");
+    size_t elems = 1;
+    for (int64_t d : dims) {
+        if (d <= 0) throw std::invalid_argument("emit_select_tree_lut4_program: dims must be positive");
+        const uint64_t ud64 = static_cast<uint64_t>(d);
+        if (ud64 > std::numeric_limits<size_t>::max()) {
+            throw std::overflow_error("emit_select_tree_lut4_program: dimension exceeds size_t");
+        }
+        const size_t ud = static_cast<size_t>(ud64);
+        if (elems > std::numeric_limits<size_t>::max() / ud) {
+            throw std::overflow_error("emit_select_tree_lut4_program: element count overflow");
+        }
+        elems *= ud;
+    }
+    if (elems > std::numeric_limits<size_t>::max() / sizeof(float)) {
+        throw std::overflow_error("emit_select_tree_lut4_program: output byte extent overflow");
+    }
+    if (idx_dtype != PjrtDType::U32 && idx_dtype != PjrtDType::U8 && idx_dtype != PjrtDType::U4) {
+        throw std::invalid_argument("emit_select_tree_lut4_program: idx_dtype must be U32, U8, or U4");
+    }
+    StableHloBuilder b;
+    b.add_arg("%arg0", idx_dtype, dims);
+    SsaValue out = select_tree_lut4_value(b, b.arg_val(0), table16);
+    return b.finish({out});
+}
 
 std::string format_sdy_mesh_op(int32_t num_chips,
                                int32_t d2d_group_size,

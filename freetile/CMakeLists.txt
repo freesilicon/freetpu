@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(freetile STATIC
     src/tile_ir.cpp
+    src/select_tree_lut.cpp
     src/mosaic_emitter.cpp
     src/buenos_emitter.cpp
     src/buenos_splines.cpp
@@ -31,6 +32,13 @@ target_link_libraries(test_splines_and_flash_attn PRIVATE freetile)
 target_compile_options(test_splines_and_flash_attn PRIVATE
     -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
 add_test(NAME freetile_splines_flash_attn_tests COMMAND test_splines_and_flash_attn)
+
+add_executable(test_select_tree_lut
+    tests/test_select_tree_lut.cpp
+)
+target_link_libraries(test_select_tree_lut PRIVATE freetile)
+target_compile_options(test_select_tree_lut PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME freetile_select_tree_lut_tests COMMAND test_select_tree_lut)
 
 option(FREETILE_BUILD_BUENOS_PARITY_TEST "Build bit-exact parity test against sibling libopenbuenos" ON)
 option(FREETILE_BUILD_DIGITAL_TWIN "Build freetile-twin digital twin library, CLI, and tests" ON)
