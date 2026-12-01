@@ -57,6 +57,9 @@ size_t compute_slab_size(size_t requested) {
     while (s < requested) s <<= 1u;
     return s;
   }
+  // Page-align without wrapping. requested > SIZE_MAX-4095 makes the old
+  // (requested+4095) sum collapse to a 0-byte slab that posix_memalign accepts.
+  if (requested > (SIZE_MAX - 4095u)) return 0u;
   return (requested + 4095u) & ~static_cast<size_t>(4095u);
 }
 
@@ -99,11 +102,16 @@ ob_status_t alloc_raw_slab(ob_context* ctx, size_t slab_size, uint32_t map_flags
   }
 
 #if defined(__linux__)
-  int heap_fd = ::open(ctx->dma_heap_path.c_str(), O_RDONLY | O_CLOEXEC);
+  int heap_fd = ctx->dma_heap_fd;
+  bool close_heap_fd = false;
   if (heap_fd < 0) {
-    set_last_error(ctx, "open(" + ctx->dma_heap_path + ") failed errno=" +
-                            std::to_string(errno));
-    return OB_ERR_DEVICE;
+    heap_fd = ::open(ctx->dma_heap_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (heap_fd < 0) {
+      set_last_error(ctx, "open(" + ctx->dma_heap_path + ") failed errno=" +
+                              std::to_string(errno));
+      return OB_ERR_DEVICE;
+    }
+    close_heap_fd = true;
   }
 
   LocalDmaHeapAllocationData req{};
@@ -113,12 +121,12 @@ ob_status_t alloc_raw_slab(ob_context* ctx, size_t slab_size, uint32_t map_flags
   req.heap_flags = 0;
   if (::ioctl(heap_fd, OB_DMA_HEAP_IOCTL_ALLOC, &req) != 0) {
     int e = errno;
-    ::close(heap_fd);
+    if (close_heap_fd) ::close(heap_fd);
     set_last_error(ctx, "DMA_HEAP_IOCTL_ALLOC(" + std::to_string(slab_size) +
                             ") failed errno=" + std::to_string(e));
     return OB_ERR_IOCTL;
   }
-  ::close(heap_fd);
+  if (close_heap_fd) ::close(heap_fd);
   out->dmabuf_fd = static_cast<int>(req.fd);
 
   void* ptr = ::mmap(nullptr, slab_size, PROT_READ | PROT_WRITE, MAP_SHARED,
@@ -204,6 +212,96 @@ void buffer_pool_clear(ob_context* ctx) {
   ctx->pool_current_count = 0;
 }
 
+void ext_dmabuf_clear(ob_context* ctx) {
+  if (!ctx) return;
+  std::lock_guard<std::mutex> lk(ctx->pool_mu);
+#if defined(__linux__)
+  if (!ctx->mock_mode && ctx->tpu_fd >= 0) {
+    for (const auto& kv : ctx->ext_dmabuf_maps) {
+      const ExternalDmabufMap& rec = kv.second;
+      struct edgetpu_map_dmabuf_ioctl u {};
+      u.offset = rec.offset;
+      u.size = rec.size;
+      u.device_address = rec.iova;
+      u.dmabuf_fd = rec.dmabuf_fd;
+      u.flags = rec.map_flags;
+      u.die_index = rec.die_index;
+      ::ioctl(ctx->tpu_fd, EDGETPU_UNMAP_DMABUF, &u);
+    }
+  }
+#endif
+  ctx->ext_dmabuf_maps.clear();
+}
+
+ob_status_t buffer_sync_begin_read(ob_buffer* buf) {
+  if (!buf || !buf->ctx) return OB_ERR_INVALID_ARG;
+  if (buf->ctx->mock_mode) return OB_OK;
+#if defined(__linux__)
+  if (sync_dmabuf_fd(buf->slab.dmabuf_fd,
+                     OB_DMA_BUF_SYNC_START | OB_DMA_BUF_SYNC_READ) != 0) {
+    set_last_error(buf->ctx, "DMA_BUF_IOCTL_SYNC(START|READ) failed");
+    return OB_ERR_IOCTL;
+  }
+  return OB_OK;
+#else
+  return OB_ERR_UNSUPPORTED;
+#endif
+}
+
+ob_status_t buffer_sync_end_read(ob_buffer* buf) {
+  if (!buf || !buf->ctx) return OB_ERR_INVALID_ARG;
+  if (buf->ctx->mock_mode) return OB_OK;
+#if defined(__linux__)
+  if (sync_dmabuf_fd(buf->slab.dmabuf_fd,
+                     OB_DMA_BUF_SYNC_END | OB_DMA_BUF_SYNC_READ) != 0) {
+    set_last_error(buf->ctx, "DMA_BUF_IOCTL_SYNC(END|READ) failed");
+    return OB_ERR_IOCTL;
+  }
+  return OB_OK;
+#else
+  return OB_ERR_UNSUPPORTED;
+#endif
+}
+
+ob_status_t buffer_sync_begin_write(ob_buffer* buf) {
+  if (!buf || !buf->ctx) return OB_ERR_INVALID_ARG;
+  if (buf->ctx->mock_mode) return OB_OK;
+#if defined(__linux__)
+  if (sync_dmabuf_fd(buf->slab.dmabuf_fd,
+                     OB_DMA_BUF_SYNC_START | OB_DMA_BUF_SYNC_WRITE) != 0) {
+    set_last_error(buf->ctx, "DMA_BUF_IOCTL_SYNC(START|WRITE) failed");
+    return OB_ERR_IOCTL;
+  }
+  return OB_OK;
+#else
+  return OB_ERR_UNSUPPORTED;
+#endif
+}
+
+ob_status_t buffer_sync_end_write(ob_buffer* buf) {
+  if (!buf || !buf->ctx) return OB_ERR_INVALID_ARG;
+  if (buf->ctx->mock_mode) return OB_OK;
+#if defined(__linux__)
+  if (sync_dmabuf_fd(buf->slab.dmabuf_fd,
+                     OB_DMA_BUF_SYNC_END | OB_DMA_BUF_SYNC_WRITE) != 0) {
+    set_last_error(buf->ctx, "DMA_BUF_IOCTL_SYNC(END|WRITE) failed");
+    return OB_ERR_IOCTL;
+  }
+  return OB_OK;
+#else
+  return OB_ERR_UNSUPPORTED;
+#endif
+}
+
+size_t buffer_slab_size(size_t requested) {
+  return compute_slab_size(requested);
+}
+
+void buffer_retain(ob_buffer* buf) {
+  if (!buf) return;
+  buf->refcnt.fetch_add(1u, std::memory_order_relaxed);
+}
+
 }  // namespace ob
 
 extern "C" {
@@ -216,6 +314,10 @@ ob_status_t ob_buffer_alloc(ob_context_t* ctx,
   *out_buf = nullptr;
 
   const size_t slab_size = ob::compute_slab_size(size_bytes);
+  if (slab_size < size_bytes) {
+    ob::set_last_error(ctx, "buffer size overflow during slab rounding");
+    return OB_ERR_OVERFLOW;
+  }
   // Always map bidirectional when pooled so any future caller can reuse the slab safely.
   const uint32_t map_flags =
       (flags & OB_BUF_NO_POOL)
@@ -228,6 +330,21 @@ ob_status_t ob_buffer_alloc(ob_context_t* ctx,
   if (!(flags & OB_BUF_NO_POOL)) {
     std::lock_guard<std::mutex> lk(ctx->pool_mu);
     auto it = ctx->pool_buckets.find(slab_size);
+    if (it == ctx->pool_buckets.end() || it->second.empty()) {
+      // Best-fit fallback: reuse a slightly larger pooled slab (<= 2x) to avoid DMA-BUF churn.
+      size_t best_sz = 0u;
+      auto best_it = ctx->pool_buckets.end();
+      const size_t max_reuse = slab_size * 2u;
+      for (auto bit = ctx->pool_buckets.begin(); bit != ctx->pool_buckets.end(); ++bit) {
+        if (!bit->second.empty() && bit->first >= slab_size && bit->first <= max_reuse) {
+          if (best_sz == 0u || bit->first < best_sz) {
+            best_sz = bit->first;
+            best_it = bit;
+          }
+        }
+      }
+      it = best_it;
+    }
     if (it != ctx->pool_buckets.end() && !it->second.empty()) {
       auto lru_it = it->second.back();
       it->second.pop_back();
@@ -245,6 +362,16 @@ ob_status_t ob_buffer_alloc(ob_context_t* ctx,
   if (!got_pooled) {
     std::lock_guard<std::mutex> lk(ctx->pool_mu);
     ob_status_t st = ob::alloc_raw_slab(ctx, slab_size, map_flags, &slab);
+    if (st != OB_OK && !ctx->pool_lru.empty()) {
+      for (ob::PooledSlab& pooled : ctx->pool_lru) {
+        ob::buffer_destroy_slab(ctx, &pooled);
+      }
+      ctx->pool_lru.clear();
+      ctx->pool_buckets.clear();
+      ctx->pool_current_bytes = 0;
+      ctx->pool_current_count = 0;
+      st = ob::alloc_raw_slab(ctx, slab_size, map_flags, &slab);
+    }
     if (st != OB_OK) return st;
   }
 
@@ -280,6 +407,9 @@ ob_status_t ob_buffer_alloc(ob_context_t* ctx,
 
 void ob_buffer_free(ob_buffer_t* buf) {
   if (!buf) return;
+  if (buf->refcnt.fetch_sub(1u, std::memory_order_acq_rel) > 1u) {
+    return;
+  }
   ob_context* ctx = buf->ctx;
   ob::PooledSlab slab = buf->slab;
   uint32_t flags = buf->flags;
@@ -296,7 +426,7 @@ void ob_buffer_free(ob_buffer_t* buf) {
   // Evict oldest slabs until the returned slab fits within pool_max_bytes and FD-safe count cap
   while (!ctx->pool_lru.empty() &&
          (ctx->pool_current_bytes + slab.alloc_size > ctx->pool_max_bytes ||
-          ctx->pool_current_count >= ob::kDefaultBufferPoolMaxCount)) {
+          ctx->pool_current_count >= ctx->pool_max_count)) {
     auto victim_it = std::prev(ctx->pool_lru.end());
     size_t vsz = victim_it->alloc_size;
     auto& bucket = ctx->pool_buckets[vsz];
@@ -439,6 +569,114 @@ ob_status_t ob_context_buffer_pool_stats(const ob_context_t* ctx,
   if (out_pool_hits) *out_pool_hits = ctx->pool_hits;
   if (out_pool_misses) *out_pool_misses = ctx->pool_misses;
   return OB_OK;
+}
+
+ob_status_t ob_dmabuf_map(ob_context_t* ctx,
+                          int dmabuf_fd,
+                          uint64_t offset,
+                          uint64_t size,
+                          uint32_t flags,
+                          uint64_t* out_iova) {
+  if (out_iova) *out_iova = 0u;
+  if (!ctx || dmabuf_fd < 0 || size == 0u || !out_iova) {
+    return OB_ERR_INVALID_ARG;
+  }
+  if (offset > (UINT64_MAX - size) || size > (UINT64_MAX - 4095ULL)) {
+    return OB_ERR_INVALID_ARG;
+  }
+
+  const uint32_t map_flags = ob::map_flags_from_ob_flags(flags);
+  std::lock_guard<std::mutex> lk(ctx->pool_mu);
+
+  if (ctx->mock_mode) {
+    const uint64_t aligned = (size + 4095ULL) & ~4095ULL;
+    const uint64_t iova = ctx->next_mock_iova;
+    ctx->next_mock_iova += (aligned > 0u) ? aligned : 4096ULL;
+    ob::ExternalDmabufMap rec{};
+    rec.dmabuf_fd = dmabuf_fd;
+    rec.offset = offset;
+    rec.size = size;
+    rec.iova = iova;
+    rec.map_flags = map_flags;
+    rec.die_index = 0xffffffffu;
+    ctx->ext_dmabuf_maps[iova] = rec;
+    *out_iova = iova;
+    return OB_OK;
+  }
+
+#if defined(__linux__)
+  if (ctx->tpu_fd < 0) {
+    ob::set_last_error(ctx, "ob_dmabuf_map: EdgeTPU device fd is not open");
+    return OB_ERR_DEVICE;
+  }
+  struct edgetpu_map_dmabuf_ioctl m {};
+  m.offset = offset;
+  m.size = size;
+  m.dmabuf_fd = dmabuf_fd;
+  m.flags = map_flags;
+  m.die_index = 0xffffffffu;
+  if (::ioctl(ctx->tpu_fd, EDGETPU_MAP_DMABUF, &m) != 0) {
+    const int e = errno;
+    ob::set_last_error(ctx, "EDGETPU_MAP_DMABUF failed errno=" + std::to_string(e));
+    return OB_ERR_IOCTL;
+  }
+  ob::ExternalDmabufMap rec{};
+  rec.dmabuf_fd = dmabuf_fd;
+  rec.offset = offset;
+  rec.size = size;
+  rec.iova = m.device_address;
+  rec.map_flags = map_flags;
+  rec.die_index = m.die_index;
+  ctx->ext_dmabuf_maps[m.device_address] = rec;
+  *out_iova = m.device_address;
+  return OB_OK;
+#else
+  ob::set_last_error(ctx, "Non-mock DMA-BUF mapping requires Linux/Android");
+  return OB_ERR_UNSUPPORTED;
+#endif
+}
+
+ob_status_t ob_dmabuf_unmap(ob_context_t* ctx, uint64_t iova) {
+  if (!ctx || iova == 0u) {
+    return OB_ERR_INVALID_ARG;
+  }
+
+  std::lock_guard<std::mutex> lk(ctx->pool_mu);
+  auto it = ctx->ext_dmabuf_maps.find(iova);
+  if (it == ctx->ext_dmabuf_maps.end()) {
+    return OB_ERR_NOT_FOUND;
+  }
+#if defined(__linux__)
+  const ob::ExternalDmabufMap rec = it->second;
+#endif
+  ctx->ext_dmabuf_maps.erase(it);
+
+  if (ctx->mock_mode) {
+    return OB_OK;
+  }
+
+#if defined(__linux__)
+  if (ctx->tpu_fd < 0) {
+    ob::set_last_error(ctx, "ob_dmabuf_unmap: EdgeTPU device fd is not open");
+    return OB_ERR_DEVICE;
+  }
+  struct edgetpu_map_dmabuf_ioctl u {};
+  u.offset = rec.offset;
+  u.size = rec.size;
+  u.device_address = rec.iova;
+  u.dmabuf_fd = rec.dmabuf_fd;
+  u.flags = rec.map_flags;
+  u.die_index = rec.die_index;
+  if (::ioctl(ctx->tpu_fd, EDGETPU_UNMAP_DMABUF, &u) != 0) {
+    const int e = errno;
+    ob::set_last_error(ctx, "EDGETPU_UNMAP_DMABUF failed errno=" + std::to_string(e));
+    return OB_ERR_IOCTL;
+  }
+  return OB_OK;
+#else
+  ob::set_last_error(ctx, "Non-mock DMA-BUF unmapping requires Linux/Android");
+  return OB_ERR_UNSUPPORTED;
+#endif
 }
 
 }  // extern "C"

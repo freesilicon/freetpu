@@ -31,6 +31,9 @@ extern "C" {
 #define OB_MAX_CREDITS       16u
 #define OB_MAX_GRAPH_IO      8u
 #define OB_QK8_0             32u
+#define OB_QK_K              256u
+#define OB_K_SCALE_SIZE      12u
+#define OB_QK4_NL            32u
 
 /* =========================================================================
  * Status Codes
@@ -75,8 +78,22 @@ enum ob_stat_flags {
   OB_STAT_FLAG_MOCK         = (1u << 0),
   OB_STAT_FLAG_CACHE_HIT    = (1u << 1),
   OB_STAT_FLAG_CPU_FALLBACK = (1u << 2),
-  OB_STAT_FLAG_EMITTER_USED = (1u << 3)
+  OB_STAT_FLAG_EMITTER_USED = (1u << 3),
+  OB_STAT_FLAG_FREETILE     = (1u << 4)
 };
+
+/*
+ * Supported GGUF quantized weight block formats.
+ * Values 0 (Q8_0) and 1 (Q4_0) match legacy boolean `is_q4_0` fields for 100% ABI compatibility.
+ */
+typedef enum ob_quant_type {
+  OB_QUANT_Q8_0   = 0, /* 34 B /  32 weights (ob_block_q8_0_t) */
+  OB_QUANT_Q4_0   = 1, /* 18 B /  32 weights (ob_block_q4_0_t) */
+  OB_QUANT_Q4_K   = 2, /* 144 B / 256 weights (ob_block_q4_k_t) */
+  OB_QUANT_Q6_K   = 3, /* 210 B / 256 weights (ob_block_q6_k_t) */
+  OB_QUANT_IQ4_NL = 4, /* 18 B /  32 weights (ob_block_iq4_nl_t) */
+  OB_QUANT_IQ4_XS = 5  /* 136 B / 256 weights (ob_block_iq4_xs_t) */
+} ob_quant_type_t;
 
 /* =========================================================================
  * Opaque Handles & Public Structs
@@ -89,7 +106,7 @@ typedef struct ob_graph   ob_graph_t;
 /* Opaque non-zero asynchronous execution handle (0 == invalid) */
 typedef uint64_t ob_exec_handle_t;
 
-/* ggml-compatible Q8_0 (34B: fp16 d + 32 int8) and Q4_0 (18B: fp16 d + 16 packed nibbles) blocks */
+/* ggml-compatible quantized weight block layouts */
 #if defined(__GNUC__) || defined(__clang__)
 typedef struct __attribute__((packed)) ob_block_q8_0 {
   uint16_t d;
@@ -99,6 +116,28 @@ typedef struct __attribute__((packed)) ob_block_q4_0 {
   uint16_t d;
   uint8_t  qs[OB_QK8_0 / 2];
 } ob_block_q4_0_t;
+typedef struct __attribute__((packed)) ob_block_q4_k {
+  uint16_t d;
+  uint16_t dmin;
+  uint8_t  scales[OB_K_SCALE_SIZE];
+  uint8_t  qs[OB_QK_K / 2];
+} ob_block_q4_k_t;
+typedef struct __attribute__((packed)) ob_block_q6_k {
+  uint8_t  ql[OB_QK_K / 2];
+  uint8_t  qh[OB_QK_K / 4];
+  int8_t   scales[OB_QK_K / 16];
+  uint16_t d;
+} ob_block_q6_k_t;
+typedef struct __attribute__((packed)) ob_block_iq4_nl {
+  uint16_t d;
+  uint8_t  qs[OB_QK4_NL / 2];
+} ob_block_iq4_nl_t;
+typedef struct __attribute__((packed)) ob_block_iq4_xs {
+  uint16_t d;
+  uint16_t scales_h;
+  uint8_t  scales_l[OB_QK_K / 64];
+  uint8_t  qs[OB_QK_K / 2];
+} ob_block_iq4_xs_t;
 #else
 #pragma pack(push, 1)
 typedef struct ob_block_q8_0 {
@@ -109,6 +148,28 @@ typedef struct ob_block_q4_0 {
   uint16_t d;
   uint8_t  qs[OB_QK8_0 / 2];
 } ob_block_q4_0_t;
+typedef struct ob_block_q4_k {
+  uint16_t d;
+  uint16_t dmin;
+  uint8_t  scales[OB_K_SCALE_SIZE];
+  uint8_t  qs[OB_QK_K / 2];
+} ob_block_q4_k_t;
+typedef struct ob_block_q6_k {
+  uint8_t  ql[OB_QK_K / 2];
+  uint8_t  qh[OB_QK_K / 4];
+  int8_t   scales[OB_QK_K / 16];
+  uint16_t d;
+} ob_block_q6_k_t;
+typedef struct ob_block_iq4_nl {
+  uint16_t d;
+  uint8_t  qs[OB_QK4_NL / 2];
+} ob_block_iq4_nl_t;
+typedef struct ob_block_iq4_xs {
+  uint16_t d;
+  uint16_t scales_h;
+  uint8_t  scales_l[OB_QK_K / 64];
+  uint8_t  qs[OB_QK_K / 2];
+} ob_block_iq4_xs_t;
 #pragma pack(pop)
 #endif
 
@@ -142,6 +203,37 @@ typedef struct ob_invoke_stats {
   uint32_t tiles_dispatched;/* Number of hardware/mock tile dispatches (matmul) */
   uint32_t cache_hits;      /* Number of graph cache hits during operation */
 } ob_invoke_stats_t;
+
+/* Built-in microsecond stage profiler (enable via OPENBUENOS_PROFILE=1 or ob_context_set_profile) */
+typedef struct ob_profile_stats {
+  uint64_t quant_us;                  /* Activation quantization + outlier peel + RMS shift */
+  uint64_t hash_us;                   /* Weight tile hashing + cache lookup */
+  uint64_t weight_pack_us;            /* Cold Q4_0/Q8_0/INT8 requant + ext[2] pack + upload */
+  uint64_t dma_sync_us;               /* Input/output DMA-BUF write/read/sync time */
+  uint64_t submit_us;                 /* Graph acquire + VII async command submit ioctl */
+  uint64_t wait_us;                   /* Host wait/spin/poll for VII completion */
+  uint64_t dequant_us;                /* Sat check + int8->f32 dequant/accum + outlier + act */
+  uint64_t hw_us;                     /* Cumulative TPU firmware-reported execution_us */
+  uint64_t total_wall_us;             /* Cumulative ob_gemm_matmul_* wall time */
+  uint64_t calls;                     /* Number of matmul calls executed */
+  uint64_t tiles_dispatched;          /* Total hardware/mock tiles dispatched */
+  uint64_t horiz_fusions;             /* Horizontal multi-job weight-concat fusions */
+  uint64_t horiz_jobs_saved;          /* VII tile launches eliminated by horizontal fusion */
+  uint64_t sat_retries;               /* On-TPU saturation retries */
+  uint64_t spin_hits;                 /* VII completions harvested during user-space spin */
+  uint64_t poll_waits;                /* Kernel poll(resp_efd) sleeps */
+  uint64_t pool_hits;                 /* Snapshot of buffer pool hits */
+  uint64_t pool_misses;               /* Snapshot of buffer pool misses */
+  uint64_t weight_cache_hits;         /* Snapshot of ext[2] weight tile cache hits */
+  uint64_t weight_cache_misses;       /* Snapshot of ext[2] weight tile cache misses */
+  uint64_t weight_cache_bytes;        /* Current resident ext[2] DMA-BUF bytes */
+  uint64_t weight_cache_peak_bytes;   /* Peak resident ext[2] DMA-BUF bytes */
+  uint64_t weight_cache_budget_bytes; /* Effective LMKD-safe ext[2] DMA-BUF byte cap */
+  uint64_t weight_cache_evictions;    /* Cumulative weight cache LRU evictions */
+  uint64_t swiglu_calls;              /* Number of ob_gemm_swiglu_* calls executed */
+  uint64_t swiglu_chunks_chained;     /* Single-VII in-SRAM SwiGLU chunks dispatched */
+  uint64_t swiglu_fallbacks;          /* SwiGLU calls routed via M7A batched fallback */
+} ob_profile_stats_t;
 
 /* Parsed .dgc0 container metadata */
 typedef struct ob_dgc0_info {
@@ -212,6 +304,23 @@ const char* ob_context_last_error(const ob_context_t* ctx);
 uint32_t    ob_context_credit_size(const ob_context_t* ctx);
 int         ob_context_is_mock(const ob_context_t* ctx);
 ob_status_t ob_context_set_perf_mode(ob_context_t* ctx, uint32_t perf_mode);
+ob_status_t ob_context_set_profile(ob_context_t* ctx, int enable);
+ob_status_t ob_context_get_profile(const ob_context_t* ctx, ob_profile_stats_t* out_profile);
+ob_status_t ob_context_reset_profile(ob_context_t* ctx);
+
+/*
+ * Opt-in / defaultable FreeTile BUENOS_A0 VLIW/DGC0 emitter switch.
+ *
+ * When enabled (via OPENBUENOS_FREETILE=1, compile-time OPENBUENOS_FREETILE_DEFAULT_ON,
+ * or ob_context_set_freetile(ctx, 1)), supported W8A8/W8A16/fused-activation kernels
+ * are emitted through freetile::buenos_emitter with automatic fallback to the legacy
+ * builtin ob_gemm_emitter for unsupported shapes or epilogues (e.g. chained SwiGLU).
+ */
+int         ob_context_get_freetile(const ob_context_t* ctx);
+ob_status_t ob_context_set_freetile(ob_context_t* ctx, int enable);
+ob_status_t ob_context_freetile_stats(const ob_context_t* ctx,
+                                      uint64_t*           out_emitted,
+                                      uint64_t*           out_fallbacks);
 
 /* =========================================================================
  * DMA-BUF Slab / Pool Buffer API (/dev/dma_heap/system + EDGETPU_MAP_DMABUF)
@@ -239,6 +348,23 @@ ob_status_t ob_context_buffer_pool_stats(const ob_context_t* ctx,
                                          size_t*             out_pooled_count,
                                          uint64_t*           out_pool_hits,
                                          uint64_t*           out_pool_misses);
+
+/*
+ * Maps an external Linux DMA-BUF file descriptor into ctx's grouped EdgeTPU
+ * IOMMU domain (shared PASID with ctx->tpu_fd) via EDGETPU_MAP_DMABUF.
+ *
+ * `flags` accepts OB_BUF_TO_DEVICE / OB_BUF_FROM_DEVICE / OB_BUF_BIDIRECTIONAL
+ * (defaulting to bidirectional 36-bit IOVA). In mock_mode, validates arguments
+ * and returns a deterministic non-zero 36-bit synthetic IOVA.
+ */
+ob_status_t ob_dmabuf_map(ob_context_t* ctx,
+                          int           dmabuf_fd,
+                          uint64_t      offset,
+                          uint64_t      size,
+                          uint32_t      flags,
+                          uint64_t*     out_iova);
+
+ob_status_t ob_dmabuf_unmap(ob_context_t* ctx, uint64_t iova);
 
 /* =========================================================================
  * Graph Registration (Persistent LRU Handle Cache) & Sync/Async Execution
@@ -349,8 +475,15 @@ ob_status_t ob_gemm_register_emitter(ob_context_t*      ctx,
  *
  * `dive_interp_path` loads the external RV64 DIVE interpreter binary (ext[1],
  * 638,977 B raw image, or extracts ext[1] automatically if a .dgc0 file is
- * passed). If NULL or empty, checks env `OPENBUENOS_DIVE_INTERP_PATH` and
- * falls back to "/data/local/tmp/tpu_open_stack/dive_interp_rv64.bin".
+ * passed). If NULL or empty, checks `OPENBUENOS_DIVE_INTERP_PATH` and then
+ * probes XDG/FHS/Android locations (`$XDG_DATA_HOME/freetpu/dive_interp_rv64.bin`,
+ * `$HOME/.local/share/freetpu/dive_interp_rv64.bin`,
+ * `/usr/local/share/freetpu/dive_interp_rv64.bin`,
+ * `/usr/share/freetpu/dive_interp_rv64.bin`,
+ * `/usr/lib/firmware/google/dive_interp_rv64.bin`,
+ * `/lib/firmware/google/dive_interp_rv64.bin`,
+ * `/usr/share/omamobile/tpu/dive_interp_rv64.bin`,
+ * `/data/local/tmp/tpu_open_stack/dive_interp_rv64.bin`).
  */
 ob_status_t ob_gemm_register_builtin_emitter(ob_context_t* ctx,
                                              const char*   dive_interp_path);
@@ -417,21 +550,41 @@ ob_status_t ob_gemm_matmul_f32_q8_0(ob_context_t*      ctx,
                                     ob_invoke_stats_t* out_stats);
 
 /*
- * Batched multi-projection FP32 x {Q8_0, Q4_0} matmul sharing one input A[m_dim, k_dim]:
- *   - `is_q4_0=1`: hashes raw ggml block_q4_0 bytes in O(1) and unpacks nibbles ONCE
- *     on weight-cache miss directly into cached ext[2] DMA-BUF (zero per-token CPU unpack).
+ * Batched multi-projection FP32 x {Q8_0, Q4_0, Q4_K, Q6_K, IQ4_NL, IQ4_XS} matmul sharing one input A[m_dim, k_dim]:
+ *   - `is_q4_0`: encodes `ob_quant_type_t` (0=Q8_0, 1=Q4_0, 2=Q4_K, 3=Q6_K, 4=IQ4_NL, 5=IQ4_XS),
+ *     preserving 100% binary & source ABI compatibility with existing Q8_0/Q4_0 callers.
+ *   - Hashes raw ggml block bytes in O(1) and unpacks ONCE on weight-cache miss directly
+ *     into cached ext[2] DMA-BUF (zero per-token CPU unpack).
  *   - `num_jobs > 1`: quantizes & outlier-peels shared A ONCE and pipelines all sibling
- *     projections (e.g. Q/K/V or gate/up) concurrently into the 16-credit async VII ring.
- *   - `activation`: OB_ACT_NONE, OB_ACT_SILU, or OB_ACT_GELU applied to each job's output.
+ *     projections (e.g. Q/K/V or gate/up, including mixed Q4_K + Q6_K) concurrently into
+ *     the 16-credit async VII ring.
+ *   - `activation`: OB_ACT_NONE, OB_ACT_RELU, OB_ACT_RELU6, OB_ACT_SILU, or OB_ACT_GELU.
  */
 typedef struct ob_gemm_f32_quant_job {
-  const void* b_nk;       /* ob_block_q8_0_t (34B/32) or ob_block_q4_0_t (18B/32) [n_dim, k_dim] */
+  const void* b_nk;       /* Contiguous quantized weight blocks [n_dim, k_dim / qk] */
   float*      c_mn;       /* output [m_dim, n_dim] row-major float32 */
   uint32_t    n_dim;
-  uint32_t    activation; /* enum ob_activation: OB_ACT_NONE / OB_ACT_SILU / OB_ACT_GELU */
-  uint8_t     is_q4_0;    /* 0 = ob_block_q8_0_t, 1 = ob_block_q4_0_t */
+  uint32_t    activation; /* enum ob_activation: OB_ACT_NONE / OB_ACT_RELU / OB_ACT_RELU6 / OB_ACT_SILU / OB_ACT_GELU */
+  uint8_t     is_q4_0;    /* ob_quant_type_t: 0=Q8_0, 1=Q4_0, 2=Q4_K, 3=Q6_K, 4=IQ4_NL, 5=IQ4_XS */
   uint8_t     reserved[3];
 } ob_gemm_f32_quant_job_t;
+
+#if defined(__GNUC__) || defined(__clang__)
+#define OB_STATIC_INLINE static inline __attribute__((unused))
+#else
+#define OB_STATIC_INLINE static inline
+#endif
+
+OB_STATIC_INLINE void ob_gemm_f32_quant_job_set_type(ob_gemm_f32_quant_job_t* job,
+                                                     ob_quant_type_t          quant_type) {
+  if (job) {
+    job->is_q4_0 = (uint8_t)quant_type;
+  }
+}
+
+OB_STATIC_INLINE ob_quant_type_t ob_gemm_f32_quant_job_get_type(const ob_gemm_f32_quant_job_t* job) {
+  return job ? (ob_quant_type_t)job->is_q4_0 : OB_QUANT_Q8_0;
+}
 
 ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t*                  ctx,
                                            const float*                   a_mk,
@@ -440,6 +593,170 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t*                  ctx,
                                            const ob_gemm_f32_quant_job_t* jobs,
                                            uint32_t                       num_jobs,
                                            ob_invoke_stats_t*             out_stats);
+
+/*
+ * Chained zero-DRAM in-SRAM SwiGLU MLP block for llama.cpp (ggml-edgetpu):
+ *   C[m, n] = ((SiLU(A @ W_gate^T) * (A @ W_up^T)) @ W_down^T)[m, n]
+ *
+ * Executes gate -> 0x640 SiLU * up (0x100 MUL) -> down entirely inside Tensor G5
+ * TPU SRAM in a single VII launch per H-chunk on supported LLM shapes:
+ *   - SmolLM2-135M (K=576, H=1536, N=576): 1 VII call at M=1; 3 calls at M=64
+ *     when chained prefill is enabled
+ *   - Qwen2.5-1.5B (K=1536, H=8960, N=1536): 9 H=1024 chunks at M=1; 18 H=512
+ *     chunks at M=64 when chained prefill is enabled
+ *
+ * Execution routing by M:
+ *   - M == 1: chained in-SRAM execution (subject to the clipping guards below).
+ *   - 2 <= M <= 8 (default): exact NEON FP32 CPU fallback to preserve small-prompt
+ *     KV-cache precision without allocating extra weight-cache tiles.
+ *   - M > 8 (default): separate batched M7A lt_64x* GEMMs on TPU.
+ *   - Opt-in chained M=64 prefill: requires OPENBUENOS_SWIGLU_PREFILL=1, batched
+ *     large tiles enabled (default on unless OPENBUENOS_DISABLE_BATCHED_LARGE_TILES=1),
+ *     Q8_0 or Q4_0 weights, and passing the activation/norm clipping guards below.
+ *
+ * Automatically handles arbitrary M (chunking M > 64 internally), exact CPU FP32
+ * reference in mock_mode=1, and clean M7A batched fallback for unsupported shapes,
+ * extreme outlier rows, or OPENBUENOS_DISABLE_SWIGLU_CHAIN=1.
+ *
+ * Intermediate clipping safety: by default, chained execution runs only when
+ * O(K) Holder/L2/L1 norm bounds prove zero intermediate gate/up/mul INT8
+ * clipping; unproven slices route directly to the hardware-checked M7A TPU
+ * fallback with zero host projection recomputation. Set
+ * OPENBUENOS_SWIGLU_FAST_CHAIN=1 to enable statistical 3.65-sigma chained LLM
+ * decode (guarded by O(K) crest/RMS/DC screening and down-output saturation
+ * retries) without host-side gate/up projection recomputation.
+ */
+typedef struct ob_gemm_swiglu_quant_desc {
+  const void* w_gate_hk;    /* [h_dim, k_dim] contiguous quantized weight blocks */
+  const void* w_up_hk;      /* [h_dim, k_dim] contiguous quantized weight blocks */
+  const void* w_down_nh;    /* [n_dim, h_dim] contiguous quantized weight blocks */
+  uint32_t    m_dim;        /* arbitrary M (handles M=1, M=64, M=128, M=512, etc.) */
+  uint32_t    k_dim;        /* multiple of gate/up block size (32 or 256) */
+  uint32_t    h_dim;        /* multiple of down block size (32 or 256) */
+  uint32_t    n_dim;
+  uint8_t     gate_is_q4_0; /* ob_quant_type_t: 0=Q8_0, 1=Q4_0, 2=Q4_K, 3=Q6_K, 4=IQ4_NL, 5=IQ4_XS */
+  uint8_t     up_is_q4_0;   /* ob_quant_type_t */
+  uint8_t     down_is_q4_0; /* ob_quant_type_t */
+  uint8_t     reserved;
+} ob_gemm_swiglu_quant_desc_t;
+
+OB_STATIC_INLINE void ob_gemm_swiglu_quant_desc_set_types(ob_gemm_swiglu_quant_desc_t* desc,
+                                                          ob_quant_type_t              gate_type,
+                                                          ob_quant_type_t              up_type,
+                                                          ob_quant_type_t              down_type) {
+  if (desc) {
+    desc->gate_is_q4_0 = (uint8_t)gate_type;
+    desc->up_is_q4_0   = (uint8_t)up_type;
+    desc->down_is_q4_0 = (uint8_t)down_type;
+  }
+}
+
+/* Quantized weight format metadata & reference FP32 row dequantizer */
+uint32_t    ob_quant_block_elements(ob_quant_type_t type);
+size_t      ob_quant_block_bytes(ob_quant_type_t type);
+const char* ob_quant_type_name(ob_quant_type_t type);
+ob_status_t ob_quant_dequantize_row_f32(ob_quant_type_t type,
+                                        const void*     src_blocks,
+                                        uint32_t        k_dim,
+                                        float*          dst_f32);
+
+ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t*                      ctx,
+                                     const float*                       a_mk,
+                                     const ob_gemm_swiglu_quant_desc_t* desc,
+                                     float*                             c_mn,
+                                     ob_invoke_stats_t*                 out_stats);
+
+/*
+ * Exact INT8 single-VII chained SwiGLU descriptor (for selftest & bit-exact silicon proof):
+ *   gate  = clip_i8(rne((X @ Wg^T + Bg) * (s_in * s_wg / s_gate)))
+ *   up    = clip_i8(rne((X @ Wu^T + Bu) * (s_in * s_wu / s_up)))
+ *   silu  = clip_i8(rne(Horner_SiLU(gate * s_gate) / s_silu))
+ *   prod  = clip_i8(rne((silu * up) * (s_silu * s_up / s_prod)))
+ *   out   = clip_i8(rne((prod @ Wd^T + Bd) * (s_prod * s_wd / s_out)))
+ *
+ * Supported exact single-VII shapes:
+ *   M=1 : (576, 512, 576), (576, 1536, 576), (1536, 512, 1536), (1536, 1024, 1536)
+ *   M=64: (576, 512, 576), (1536, 512, 1536)
+ */
+typedef struct ob_swiglu_int8_desc {
+  uint32_t       m_dim;
+  uint32_t       k_dim;
+  uint32_t       h_dim;
+  uint32_t       n_dim;
+  const int8_t*  wg_hk;  /* [h_dim, k_dim] row-major int8 */
+  const int32_t* bg_h;   /* optional [h_dim] int32 (may be NULL -> 0) */
+  const int8_t*  wu_hk;  /* [h_dim, k_dim] row-major int8 */
+  const int32_t* bu_h;   /* optional [h_dim] int32 (may be NULL -> 0) */
+  const int8_t*  wd_nh;  /* [n_dim, h_dim] row-major int8 */
+  const int32_t* bd_n;   /* optional [n_dim] int32 (may be NULL -> 0) */
+  float          s_in;
+  float          s_wg;
+  float          s_gate;
+  float          s_wu;
+  float          s_up;
+  float          s_silu;
+  float          s_prod;
+  float          s_wd;
+  float          s_out;
+} ob_swiglu_int8_desc_t;
+
+#define OB_GEMM_WEIGHT_FLAG_IMMUTABLE 1u
+
+ob_status_t ob_gemm_register_immutable_weights(ob_context_t* ctx,
+                                               const void*   base,
+                                               size_t        size,
+                                               uint64_t      version);
+
+ob_status_t ob_gemm_unregister_immutable_weights(ob_context_t* ctx,
+                                                 const void*   base,
+                                                 size_t        size);
+
+typedef struct ob_prepack_stats {
+  uint32_t tiles_checked;
+  uint32_t tiles_prepacked;
+  uint32_t tiles_already_cached;
+  uint32_t tiles_skipped_budget;
+  uint32_t graphs_precompiled;
+  uint64_t bytes_resident;
+} ob_prepack_stats_t;
+
+/*
+ * Pre-packs a batched group of static quantized weights (e.g. Q+K+V or single projection)
+ * into ext[2] DMA-BUFs and pre-compiles their DIVE shape executables ONCE at model load
+ * time, eliminating runtime cache misses, weight packing, and first-token graph compile
+ * stalls. Stops cleanly without evicting resident entries if the weight-cache budget is full.
+ * Note: jobs[j].c_mn may be NULL during prepack.
+ */
+ob_status_t ob_gemm_prepack_quant_batch(ob_context_t*                  ctx,
+                                        uint32_t                       m_hint,
+                                        uint32_t                       k_dim,
+                                        const ob_gemm_f32_quant_job_t* jobs,
+                                        uint32_t                       num_jobs,
+                                        ob_prepack_stats_t*            out_stats);
+
+ob_status_t ob_gemm_swiglu_int8(ob_context_t*                ctx,
+                                const int8_t*                x_mk,
+                                const ob_swiglu_int8_desc_t* desc,
+                                int8_t*                      y_mn,
+                                ob_invoke_stats_t*           out_stats);
+
+/*
+ * Native 7-chunk per-tensor W8A16(FP16) single-tile GEMM with full FP32 accumulator
+ * and NEON per-channel scale epilogue (zero activation quantization, zero outlier peel):
+ *   C[n] = (sum_{k=0..K-1} FP16(A[k]) * int8(W[n, k])) * sb_n[n]
+ *
+ * Supported 16-core M=1 shapes: K, N in {512, 1024, 1536, 2048}.
+ * Automatically applies a power-of-2 row prescale guard when max(|A|) > 32768.0f
+ * to prevent IEEE FP16 input saturation (max finite 65504.0f).
+ */
+ob_status_t ob_gemm_matmul_f32_w8a16_tile(ob_context_t*      ctx,
+                                          const float*       a_k,
+                                          const int8_t*      w_nk,
+                                          const float*       sb_n,
+                                          uint32_t           k_dim,
+                                          uint32_t           n_dim,
+                                          float*             c_n,
+                                          ob_invoke_stats_t* out_stats);
 
 #ifdef __cplusplus
 } /* extern "C" */
