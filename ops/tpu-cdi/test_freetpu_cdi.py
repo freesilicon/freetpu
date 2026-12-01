@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import io
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -5592,35 +5594,36 @@ class FreeTpuCdiTests(unittest.TestCase):
                     create_vfio_nodes=[str(i) for i in range(8)],
                 )
                 pci_loss_spec = root / "cdi" / "pci_loss_freetpu.json"
-                ok_p1, msg_p1 = freetpu_cdi.reconcile_cdi_spec(
-                    pci_loss_spec,
-                    sysfs_root=pci_loss_sys,
-                    dev_root=pci_loss_dev,
-                    single_host_env=True,
-                )
-                self.assertTrue(ok_p1, msg_p1)
-                for idx in range(4, 8):
-                    shutil.rmtree(
-                        pci_loss_sys / "bus" / "pci" / "devices" / f"0000:00:{4 + idx:02x}.0"
-                    )
-                    (pci_loss_dev / "vfio" / str(idx)).unlink()
-
-                for tick_label in ("tick2", "tick3"):
-                    ok_pt, msg_pt = freetpu_cdi.reconcile_cdi_spec(
+                with mock.patch.object(freetpu_cdi, "_read_host_boot_id", return_value="boot-pci-loss"):
+                    ok_p1, msg_p1 = freetpu_cdi.reconcile_cdi_spec(
                         pci_loss_spec,
                         sysfs_root=pci_loss_sys,
                         dev_root=pci_loss_dev,
                         single_host_env=True,
                     )
-                    self.assertTrue(ok_pt, f"{tick_label}: {msg_pt}")
-                    pt_spec = json.loads(pci_loss_spec.read_text(encoding="utf-8"))
-                    pt_names = {d["name"] for d in pt_spec["devices"]}
-                    self.assertNotIn("pcie-0000-00-4", pt_names, tick_label)
-                    self.assertNotIn("0-3", pt_names, tick_label)
-                    for dev_entry in pt_spec["devices"]:
-                        env_list = dev_entry.get("containerEdits", {}).get("env", [])
-                        self.assertNotIn("TPU_CHIPS_PER_HOST_BOUNDS=2,2,1", env_list, tick_label)
-                        self.assertNotIn("TPU_ACCELERATOR_TYPE=v6e-4", env_list, tick_label)
+                    self.assertTrue(ok_p1, msg_p1)
+                    for idx in range(4, 8):
+                        shutil.rmtree(
+                            pci_loss_sys / "bus" / "pci" / "devices" / f"0000:00:{4 + idx:02x}.0"
+                        )
+                        (pci_loss_dev / "vfio" / str(idx)).unlink()
+
+                    for tick_label in ("tick2", "tick3"):
+                        ok_pt, msg_pt = freetpu_cdi.reconcile_cdi_spec(
+                            pci_loss_spec,
+                            sysfs_root=pci_loss_sys,
+                            dev_root=pci_loss_dev,
+                            single_host_env=True,
+                        )
+                        self.assertTrue(ok_pt, f"{tick_label}: {msg_pt}")
+                        pt_spec = json.loads(pci_loss_spec.read_text(encoding="utf-8"))
+                        pt_names = {d["name"] for d in pt_spec["devices"]}
+                        self.assertNotIn("pcie-0000-00-4", pt_names, tick_label)
+                        self.assertNotIn("0-3", pt_names, tick_label)
+                        for dev_entry in pt_spec["devices"]:
+                            env_list = dev_entry.get("containerEdits", {}).get("env", [])
+                            self.assertNotIn("TPU_CHIPS_PER_HOST_BOUNDS=2,2,1", env_list, tick_label)
+                            self.assertNotIn("TPU_ACCELERATOR_TYPE=v6e-4", env_list, tick_label)
 
                 # Even on a fresh scan with no prior spec, 4 surviving chips with
                 # non-contiguous sysfs `chip_id`s (`0, 2, 5, 7`) MUST NOT emit `pcie-0000-00-4`
@@ -5669,39 +5672,40 @@ class FreeTpuCdiTests(unittest.TestCase):
                     create_vfio_nodes=[str(i) for i in range(8)],
                 )
                 gen_loss_spec_path = root / "cdi" / "gen_loss_freetpu.json"
-                rc_g1, _o1, err_g1 = _run_cli_inproc(
-                    [
-                        "generate",
-                        "--output",
-                        str(gen_loss_spec_path),
-                        "--validate",
-                        "--single-host-env",
-                        "--sysfs-root",
-                        str(gen_loss_sys),
-                        "--dev-root",
-                        str(gen_loss_dev),
-                    ]
-                )
-                self.assertEqual(rc_g1, 0, err_g1)
-                for idx in range(4, 8):
-                    shutil.rmtree(
-                        gen_loss_sys / "bus" / "pci" / "devices" / f"0000:00:{4 + idx:02x}.0"
+                with mock.patch.object(freetpu_cdi, "_read_host_boot_id", return_value="boot-gen-loss"):
+                    rc_g1, _o1, err_g1 = _run_cli_inproc(
+                        [
+                            "generate",
+                            "--output",
+                            str(gen_loss_spec_path),
+                            "--validate",
+                            "--single-host-env",
+                            "--sysfs-root",
+                            str(gen_loss_sys),
+                            "--dev-root",
+                            str(gen_loss_dev),
+                        ]
                     )
-                    (gen_loss_dev / "vfio" / str(idx)).unlink()
-                rc_g2, _o2, err_g2 = _run_cli_inproc(
-                    [
-                        "generate",
-                        "--output",
-                        str(gen_loss_spec_path),
-                        "--validate",
-                        "--single-host-env",
-                        "--sysfs-root",
-                        str(gen_loss_sys),
-                        "--dev-root",
-                        str(gen_loss_dev),
-                    ]
-                )
-                self.assertEqual(rc_g2, 0, err_g2)
+                    self.assertEqual(rc_g1, 0, err_g1)
+                    for idx in range(4, 8):
+                        shutil.rmtree(
+                            gen_loss_sys / "bus" / "pci" / "devices" / f"0000:00:{4 + idx:02x}.0"
+                        )
+                        (gen_loss_dev / "vfio" / str(idx)).unlink()
+                    rc_g2, _o2, err_g2 = _run_cli_inproc(
+                        [
+                            "generate",
+                            "--output",
+                            str(gen_loss_spec_path),
+                            "--validate",
+                            "--single-host-env",
+                            "--sysfs-root",
+                            str(gen_loss_sys),
+                            "--dev-root",
+                            str(gen_loss_dev),
+                        ]
+                    )
+                    self.assertEqual(rc_g2, 0, err_g2)
                 g2_spec = json.loads(gen_loss_spec_path.read_text(encoding="utf-8"))
                 g2_names = {d["name"] for d in g2_spec["devices"]}
                 self.assertNotIn("pcie-0000-00-4", g2_names)
@@ -5816,36 +5820,37 @@ class FreeTpuCdiTests(unittest.TestCase):
                 )
                 sr2_map = {shared_root_2numa_devs[i]["bdf"]: i for i in range(8)}
                 sr2_spec_path = root / "cdi" / "sr2_freetpu.json"
-                ok_sr1, msg_sr1 = freetpu_cdi.reconcile_cdi_spec(
-                    sr2_spec_path,
-                    sysfs_root=sr2_sys,
-                    dev_root=sr2_dev,
-                    single_host_env=True,
-                    chip_id_map=sr2_map,
-                )
-                self.assertTrue(ok_sr1, msg_sr1)
-                sr1_names = {
-                    d["name"] for d in json.loads(sr2_spec_path.read_text(encoding="utf-8"))["devices"]
-                }
-                self.assertIn("numa0-pcie-0000-00-4", sr1_names)
-                self.assertIn("numa1-pcie-0000-00-4", sr1_names)
+                with mock.patch.object(freetpu_cdi, "_read_host_boot_id", return_value="boot-sr2"):
+                    ok_sr1, msg_sr1 = freetpu_cdi.reconcile_cdi_spec(
+                        sr2_spec_path,
+                        sysfs_root=sr2_sys,
+                        dev_root=sr2_dev,
+                        single_host_env=True,
+                        chip_id_map=sr2_map,
+                    )
+                    self.assertTrue(ok_sr1, msg_sr1)
+                    sr1_names = {
+                        d["name"] for d in json.loads(sr2_spec_path.read_text(encoding="utf-8"))["devices"]
+                    }
+                    self.assertIn("numa0-pcie-0000-00-4", sr1_names)
+                    self.assertIn("numa1-pcie-0000-00-4", sr1_names)
 
-                # Remove 1 TPU from `numa1` (`0000:00:0b.0`) from sysfs while keeping it in `sr2_map`.
-                shutil.rmtree(sr2_sys / "bus" / "pci" / "devices" / "0000:00:0b.0")
-                (sr2_dev / "vfio" / "7").unlink()
-                ok_sr2, msg_sr2 = freetpu_cdi.reconcile_cdi_spec(
-                    sr2_spec_path,
-                    sysfs_root=sr2_sys,
-                    dev_root=sr2_dev,
-                    single_host_env=True,
-                    chip_id_map=sr2_map,
-                )
-                self.assertTrue(ok_sr2, msg_sr2)
-                sr2_names = {
-                    d["name"] for d in json.loads(sr2_spec_path.read_text(encoding="utf-8"))["devices"]
-                }
-                self.assertIn("numa0-pcie-0000-00-4", sr2_names)
-                self.assertNotIn("numa1-pcie-0000-00-4", sr2_names)
+                    # Remove 1 TPU from `numa1` (`0000:00:0b.0`) from sysfs while keeping it in `sr2_map`.
+                    shutil.rmtree(sr2_sys / "bus" / "pci" / "devices" / "0000:00:0b.0")
+                    (sr2_dev / "vfio" / "7").unlink()
+                    ok_sr2, msg_sr2 = freetpu_cdi.reconcile_cdi_spec(
+                        sr2_spec_path,
+                        sysfs_root=sr2_sys,
+                        dev_root=sr2_dev,
+                        single_host_env=True,
+                        chip_id_map=sr2_map,
+                    )
+                    self.assertTrue(ok_sr2, msg_sr2)
+                    sr2_names = {
+                        d["name"] for d in json.loads(sr2_spec_path.read_text(encoding="utf-8"))["devices"]
+                    }
+                    self.assertIn("numa0-pcie-0000-00-4", sr2_names)
+                    self.assertNotIn("numa1-pcie-0000-00-4", sr2_names)
 
                 # Bridged single-root v6e-8 (root `0000:00`, bridged endpoints on buses
                 # `0000:04..0b`): on a FRESH scan where 4 endpoints disappeared while a
@@ -6348,7 +6353,10 @@ class FreeTpuCdiTests(unittest.TestCase):
             legacy_spec = {
                 "cdiVersion": "0.6.0",
                 "kind": "freetpu.dev/tpu",
-                "annotations": {"freetpu.dev/generated-by": "freetpu-cdi"},
+                "annotations": {
+                    "freetpu.dev/generated-by": "freetpu-cdi",
+                    "freetpu.dev/boot-id": "boot-legacy-upgrade",
+                },
                 "containerEdits": {"deviceNodes": [{"path": "/dev/vfio/vfio"}]},
                 "devices": [
                     {
@@ -6378,7 +6386,10 @@ class FreeTpuCdiTests(unittest.TestCase):
                 shutil.rmtree(bridge_dir / bdf)
                 (dev_root / "vfio" / str(idx)).unlink()
 
-            with _mock_vfio_char_devices():
+            with (
+                _mock_vfio_char_devices(),
+                mock.patch.object(freetpu_cdi, "_read_host_boot_id", return_value="boot-legacy-upgrade"),
+            ):
                 for _pass in range(2):
                     rc_up, _ou, err_up = _run_cli_inproc(
                         [
@@ -6431,7 +6442,10 @@ class FreeTpuCdiTests(unittest.TestCase):
             legacy_dual_spec = {
                 "cdiVersion": "0.6.0",
                 "kind": "freetpu.dev/tpu",
-                "annotations": {"freetpu.dev/generated-by": "freetpu-cdi"},
+                "annotations": {
+                    "freetpu.dev/generated-by": "freetpu-cdi",
+                    "freetpu.dev/boot-id": "boot-legacy-upgrade",
+                },
                 "containerEdits": {"deviceNodes": [{"path": "/dev/vfio/vfio"}]},
                 "devices": [
                     {
@@ -6443,7 +6457,10 @@ class FreeTpuCdiTests(unittest.TestCase):
                 ],
             }
             spec_path2.write_text(json.dumps(legacy_dual_spec, indent=2) + "\n", encoding="utf-8")
-            with _mock_vfio_char_devices():
+            with (
+                _mock_vfio_char_devices(),
+                mock.patch.object(freetpu_cdi, "_read_host_boot_id", return_value="boot-legacy-upgrade"),
+            ):
                 rc_dr2, _odr2, err_dr2 = _run_cli_inproc(
                     [
                         "generate",
@@ -6461,6 +6478,9 @@ class FreeTpuCdiTests(unittest.TestCase):
                 upgraded2 = json.loads(spec_path2.read_text(encoding="utf-8"))
                 dev_names2 = {d["name"] for d in upgraded2["devices"]}
                 self.assertIn("numa0-pcie-0000-00-4", dev_names2)
+                obs_ann2 = upgraded2["annotations"].get("freetpu.dev/observed-domain-bdfs", "")
+                for gone_dual in dual_root_legacy_bdfs[4:]:
+                    self.assertIn(gone_dual, obs_ann2)
 
     def test_sync_restart_retains_observed_inventory_when_first_tick_fails_and_deletes_spec(self) -> None:
         import shutil
@@ -6485,7 +6505,10 @@ class FreeTpuCdiTests(unittest.TestCase):
             )
             spec_path = root / "cdi" / "v6e8_sync.json"
 
-            with _mock_vfio_char_devices():
+            with (
+                _mock_vfio_char_devices(),
+                mock.patch.object(freetpu_cdi, "_read_host_boot_id", return_value="boot-sync-restart"),
+            ):
                 # Publish healthy initial v6e-8 spec recording all 8 BDFs.
                 rc_init, _oi, err_init = _run_cli_inproc(
                     [
@@ -6579,6 +6602,3636 @@ class FreeTpuCdiTests(unittest.TestCase):
                 obs_ann = rep_spec["annotations"].get("freetpu.dev/observed-domain-bdfs", "")
                 for d_rec in all_devs:
                     self.assertIn(d_rec["bdf"], obs_ann)
+
+    def test_tpu7x_dual_chiplet_topology_metadata(self) -> None:
+        # Issue #21: tpu7x Ironwood exposes 8 logical devices (2 chiplets per
+        # 192 GiB package) x 96 GiB HBM3e each. 0x1ae0:0x0075 is provisional
+        # pending Day-1 `lspci -nn` capture.
+        self.assertEqual(freetpu_cdi.TPU_PCI_DEVICES["0x0075"][0], "tpu7x")
+        self.assertEqual(freetpu_cdi.TPU_PCI_DEVICES["0x0076"][0], "tpu7x")
+        self.assertEqual(freetpu_cdi.TPU_CHIPLETS_PER_PKG["tpu7x"], 2)
+        self.assertEqual(freetpu_cdi.TPU_HBM_GIB_PER_LOGICAL_DEVICE["tpu7x"], 96)
+        self.assertEqual(
+            freetpu_cdi.tpu_topology_metadata("tpu7x"),
+            {"chiplets_per_pkg": 2, "hbm_gib_per_logical_device": 96},
+        )
+        # Single-chiplet generations default to 1; non-str fails closed.
+        self.assertEqual(freetpu_cdi.tpu_topology_metadata("v6e")["chiplets_per_pkg"], 1)
+        self.assertEqual(
+            freetpu_cdi.tpu_topology_metadata(None),
+            {"chiplets_per_pkg": 1, "hbm_gib_per_logical_device": None},
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. 4-package (4 x 1-fn dual-chiplet) 0x0075 layout across 2 NUMA roots:
+            #    must yield 4 complete chips, 0 incomplete functions, tpu7x-8, and
+            #    8 logical visible devices (0..7) across 4 physical chips (0..3).
+            pf4_devices = [
+                {
+                    "bdf": "0000:00:04.0",
+                    "vendor": "0x1ae0",
+                    "device": "0x0075",
+                    "driver": "vfio-pci",
+                    "iommu_group": "0",
+                    "numa_node": "0",
+                    "chip_id": "0",
+                },
+                {
+                    "bdf": "0000:00:05.0",
+                    "vendor": "0x1ae0",
+                    "device": "0x0075",
+                    "driver": "vfio-pci",
+                    "iommu_group": "1",
+                    "numa_node": "0",
+                    "chip_id": "1",
+                },
+                {
+                    "bdf": "0000:80:00.0",
+                    "vendor": "0x1ae0",
+                    "device": "0x0075",
+                    "driver": "vfio-pci",
+                    "iommu_group": "2",
+                    "numa_node": "1",
+                    "chip_id": "2",
+                },
+                {
+                    "bdf": "0000:80:01.0",
+                    "vendor": "0x1ae0",
+                    "device": "0x0075",
+                    "driver": "vfio-pci",
+                    "iommu_group": "3",
+                    "numa_node": "1",
+                    "chip_id": "3",
+                },
+            ]
+            pf4_sys, pf4_dev = _make_mock_pci_vfio(
+                root / "pf4",
+                devices=pf4_devices,
+                create_vfio_nodes=[str(i) for i in range(4)],
+            )
+            with _mock_vfio_char_devices():
+                pf4_chips, pf4_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=pf4_sys, dev_root=pf4_dev
+                )
+                self.assertEqual(len(pf4_chips), 4)
+                pf4_phys = freetpu_cdi._map_physical_chip_indices(pf4_chips)
+                self.assertEqual(
+                    freetpu_cdi._count_complete_chips(pf4_chips, pf4_phys), (4, 0)
+                )
+                pf4_spec = freetpu_cdi.build_cdi_spec(
+                    pf4_chips, pf4_ctrl, single_host_env=True
+                )
+                self.assertEqual(freetpu_cdi.validate_cdi_spec(pf4_spec), [])
+                self.assertEqual(
+                    freetpu_cdi._verify_spec_against_host_detailed(
+                        pf4_spec, sysfs_root=pf4_sys, dev_root=pf4_dev
+                    ),
+                    ([], []),
+                )
+                pf4_by_name = {d["name"]: d for d in pf4_spec["devices"]}
+                pf4_pci = pf4_by_name["pci-0000-00-04-0"]
+                self.assertEqual(
+                    pf4_pci["annotations"]["freetpu.dev/allocation-unit"], "single-chip"
+                )
+                self.assertEqual(
+                    pf4_pci["annotations"]["freetpu.dev/chiplets-per-pkg"], "2"
+                )
+                self.assertEqual(
+                    pf4_pci["annotations"]["freetpu.dev/hbm-gib-per-logical-device"],
+                    "96",
+                )
+                pf4_all = pf4_by_name["all"]
+                self.assertEqual(pf4_all["annotations"]["freetpu.dev/chip-count"], "4")
+                self.assertNotIn("freetpu.dev/pci-function-count", pf4_all["annotations"])
+                self.assertNotIn("freetpu.dev/capacity-complete", pf4_all["annotations"])
+                self.assertNotIn(
+                    "freetpu.dev/incomplete-pci-functions", pf4_all["annotations"]
+                )
+                self.assertEqual(
+                    pf4_all["annotations"]["freetpu.dev/chiplets-per-pkg"], "2"
+                )
+                self.assertEqual(
+                    pf4_all["annotations"]["freetpu.dev/hbm-gib-per-logical-device"],
+                    "96",
+                )
+                pf4_env = dict(
+                    kv.split("=", 1) for kv in pf4_all["containerEdits"]["env"]
+                )
+                self.assertEqual(pf4_env["TPU_CHIPS_PER_HOST_BOUNDS"], "2,2,1")
+                self.assertEqual(pf4_env["TPU_ACCELERATOR_TYPE"], "tpu7x-8")
+                self.assertEqual(pf4_env["TPU_VISIBLE_CHIPS"], "0,1,2,3")
+                self.assertEqual(pf4_env["TPU_VISIBLE_DEVICES"], "0,1,2,3,4,5,6,7")
+                self.assertEqual(pf4_env["TPU_SKIP_MDS_QUERY"], "true")
+
+            # 2. Single-root 4 x 1-fn 0x0075 layout emits contiguous slice + 0-3 alias
+            #    with 8 logical devices and dual-chiplet metadata.
+            pf4_single_root = [
+                {
+                    "bdf": f"0000:00:0{4 + i:x}.0",
+                    "vendor": "0x1ae0",
+                    "device": "0x0075",
+                    "driver": "vfio-pci",
+                    "iommu_group": str(i),
+                    "numa_node": "0",
+                    "chip_id": str(i),
+                }
+                for i in range(4)
+            ]
+            pf4s_sys, pf4s_dev = _make_mock_pci_vfio(
+                root / "pf4_single_root",
+                devices=pf4_single_root,
+                create_vfio_nodes=[str(i) for i in range(4)],
+            )
+            with _mock_vfio_char_devices():
+                pf4s_chips, pf4s_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=pf4s_sys, dev_root=pf4s_dev
+                )
+                pf4s_spec = freetpu_cdi.build_cdi_spec(
+                    pf4s_chips, pf4s_ctrl, single_host_env=True
+                )
+                self.assertEqual(freetpu_cdi.validate_cdi_spec(pf4s_spec), [])
+                self.assertEqual(
+                    freetpu_cdi._verify_spec_against_host_detailed(
+                        pf4s_spec, sysfs_root=pf4s_sys, dev_root=pf4s_dev
+                    ),
+                    ([], []),
+                )
+                pf4s_by_name = {d["name"]: d for d in pf4s_spec["devices"]}
+                self.assertIn("numa0-pcie-0000-00-4", pf4s_by_name)
+                self.assertIn("0-3", pf4s_by_name)
+                slice_env = dict(
+                    kv.split("=", 1)
+                    for kv in pf4s_by_name["numa0-pcie-0000-00-4"]["containerEdits"]["env"]
+                )
+                self.assertEqual(slice_env["TPU_ACCELERATOR_TYPE"], "tpu7x-8")
+                self.assertEqual(slice_env["TPU_VISIBLE_CHIPS"], "0,1,2,3")
+                self.assertEqual(slice_env["TPU_VISIBLE_DEVICES"], "0,1,2,3,4,5,6,7")
+
+            # 3. 4-package (4 x 2-fn, 8 functions) 0x0075 multifunction layout also
+            #    maps cleanly to 4 complete chips, 0 incomplete functions, tpu7x-8.
+            pf8_devices = [
+                {
+                    "bdf": f"0000:00:0{4 + (i // 2):x}.{i % 2}",
+                    "vendor": "0x1ae0",
+                    "device": "0x0075",
+                    "driver": "vfio-pci",
+                    "iommu_group": str(i),
+                    "numa_node": "0",
+                }
+                for i in range(4)
+            ] + [
+                {
+                    "bdf": f"0000:80:0{i // 2:x}.{i % 2}",
+                    "vendor": "0x1ae0",
+                    "device": "0x0075",
+                    "driver": "vfio-pci",
+                    "iommu_group": str(4 + i),
+                    "numa_node": "1",
+                }
+                for i in range(4)
+            ]
+            pf8_sys, pf8_dev = _make_mock_pci_vfio(
+                root / "pf8",
+                devices=pf8_devices,
+                create_vfio_nodes=[str(i) for i in range(8)],
+            )
+            with _mock_vfio_char_devices():
+                pf8_chips, pf8_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=pf8_sys, dev_root=pf8_dev
+                )
+                self.assertEqual(len(pf8_chips), 8)
+                pf8_phys = freetpu_cdi._map_physical_chip_indices(pf8_chips)
+                self.assertEqual(
+                    freetpu_cdi._count_complete_chips(pf8_chips, pf8_phys), (4, 0)
+                )
+                pf8_spec = freetpu_cdi.build_cdi_spec(
+                    pf8_chips, pf8_ctrl, single_host_env=True
+                )
+                self.assertEqual(freetpu_cdi.validate_cdi_spec(pf8_spec), [])
+                pf8_by_name = {d["name"]: d for d in pf8_spec["devices"]}
+                self.assertEqual(
+                    pf8_by_name["pci-0000-00-04-0"]["annotations"][
+                        "freetpu.dev/allocation-unit"
+                    ],
+                    "single-chiplet",
+                )
+                self.assertEqual(
+                    pf8_by_name["all"]["annotations"]["freetpu.dev/chip-count"], "4"
+                )
+                self.assertEqual(
+                    pf8_by_name["all"]["annotations"]["freetpu.dev/pci-function-count"],
+                    "8",
+                )
+                pf8_env = dict(
+                    kv.split("=", 1) for kv in pf8_by_name["all"]["containerEdits"]["env"]
+                )
+                self.assertEqual(pf8_env["TPU_ACCELERATOR_TYPE"], "tpu7x-8")
+                self.assertEqual(pf8_env["TPU_CHIPS_PER_HOST_BOUNDS"], "2,2,1")
+
+            # 4. Degraded 2-fn 0x0075 (1 multifunction pair + 1 orphan) still detects
+            #    the 2-fn layout and reports the unpaired function as incomplete.
+            deg_0075_sys, deg_0075_dev = _make_mock_pci_vfio(
+                root / "pf_deg_2fn",
+                devices=pf8_devices[:3],
+                create_vfio_nodes=["0", "1", "2"],
+            )
+            with _mock_vfio_char_devices():
+                deg_chips, _deg_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=deg_0075_sys, dev_root=deg_0075_dev
+                )
+                deg_phys = freetpu_cdi._map_physical_chip_indices(deg_chips)
+                self.assertEqual(
+                    freetpu_cdi._count_complete_chips(deg_chips, deg_phys), (1, 1)
+                )
+
+            # 5. `.1`-only 0x0075 orphans (all non-.0 functions) resolve as 2-fn -> (0, 4).
+            dot1_sys, dot1_dev = _make_mock_pci_vfio(
+                root / "pf_dot1_orphans",
+                devices=[
+                    {
+                        "bdf": bdf,
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": str(idx),
+                        "numa_node": "0" if idx < 2 else "1",
+                        "chip_id": str(idx),
+                    }
+                    for idx, bdf in enumerate(
+                        (
+                            "0000:00:04.1",
+                            "0000:00:05.1",
+                            "0000:80:00.1",
+                            "0000:80:01.1",
+                        )
+                    )
+                ],
+                create_vfio_nodes=[str(i) for i in range(4)],
+            )
+            with _mock_vfio_char_devices():
+                dot1_chips, _dot1_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=dot1_sys, dev_root=dot1_dev
+                )
+                dot1_phys = freetpu_cdi._map_physical_chip_indices(dot1_chips)
+                self.assertEqual(
+                    freetpu_cdi._count_complete_chips(dot1_chips, dot1_phys), (0, 4)
+                )
+
+            # 6. Cross-root repeated sysfs chip_id (`0,1` on bus 00 and `0,1` on bus 80)
+            #    still yields (4, 0) on 4 x 1-fn 0x0075 (domain/root-bus scoped).
+            xroot_sys, xroot_dev = _make_mock_pci_vfio(
+                root / "pf_xroot",
+                devices=[
+                    {
+                        "bdf": bdf,
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": str(idx),
+                        "numa_node": "0" if idx < 2 else "1",
+                        "chip_id": str(idx % 2),
+                    }
+                    for idx, bdf in enumerate(
+                        (
+                            "0000:00:04.0",
+                            "0000:00:05.0",
+                            "0000:80:00.0",
+                            "0000:80:01.0",
+                        )
+                    )
+                ],
+                create_vfio_nodes=[str(i) for i in range(4)],
+            )
+            with _mock_vfio_char_devices():
+                xroot_chips, _xroot_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=xroot_sys, dev_root=xroot_dev
+                )
+                xroot_phys = freetpu_cdi._map_physical_chip_indices(xroot_chips)
+                self.assertEqual(
+                    freetpu_cdi._count_complete_chips(xroot_chips, xroot_phys), (4, 0)
+                )
+
+            # 7. Map-paired 4-fn 0x0075 (`chip_id_map` pairs same-domain .0 functions
+            #    sharing an IOMMU group into 2 physical packages) records
+            #    `chip-id-source`, verifies cleanly with `chip_id_map`, becomes
+            #    unverifiable without `chip_id_map`, and rejects bogus `chip-count`
+            #    / `chiplets-per-pkg` annotations.
+            pair4_sys, pair4_dev = _make_mock_pci_vfio(
+                root / "pf_map_paired",
+                devices=[
+                    {
+                        "bdf": f"0000:00:0{4 + i:x}.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": "0",
+                        "numa_node": "0",
+                    }
+                    for i in range(4)
+                ],
+                create_vfio_nodes=["0"],
+            )
+            pair4_map = {
+                "0000:00:04.0": 0,
+                "0000:00:05.0": 0,
+                "0000:00:06.0": 1,
+                "0000:00:07.0": 1,
+            }
+            with _mock_vfio_char_devices():
+                pair4_chips, pair4_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=pair4_sys, dev_root=pair4_dev
+                )
+                pair4_spec = freetpu_cdi.build_cdi_spec(
+                    pair4_chips, pair4_ctrl, single_host_env=True, chip_id_map=pair4_map
+                )
+                pair4_by_name = {d["name"]: d for d in pair4_spec["devices"]}
+                group_names = [
+                    n for n in pair4_by_name if n.startswith("group-pci-")
+                ]
+                self.assertEqual(len(group_names), 1)
+                self.assertIn(
+                    "freetpu.dev/chip-id-source",
+                    pair4_by_name[group_names[0]]["annotations"],
+                )
+                self.assertEqual(
+                    freetpu_cdi._verify_spec_against_host_detailed(
+                        pair4_spec,
+                        sysfs_root=pair4_sys,
+                        dev_root=pair4_dev,
+                        chip_id_map=pair4_map,
+                    ),
+                    ([], []),
+                )
+                no_map_errs, no_map_unver = (
+                    freetpu_cdi._verify_spec_against_host_detailed(
+                        pair4_spec, sysfs_root=pair4_sys, dev_root=pair4_dev
+                    )
+                )
+                self.assertEqual(no_map_errs, [])
+                self.assertGreater(len(no_map_unver), 0)
+
+                bad_ann_spec = copy.deepcopy(pf4s_spec)
+                bad_ann_all = next(
+                    d for d in bad_ann_spec["devices"] if d["name"] == "all"
+                )
+                bad_ann_all["annotations"]["freetpu.dev/chip-count"] = "99"
+                bad_ann_all["annotations"]["freetpu.dev/chiplets-per-pkg"] = "-1"
+                bad_errs, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    bad_ann_spec, sysfs_root=pf4s_sys, dev_root=pf4s_dev
+                )
+                self.assertGreaterEqual(len(bad_errs), 2)
+
+            # 8. Missing sibling fails stale `TPU_VISIBLE_DEVICES` and scrambled
+            #    chiplet pairing `(0,2)` fails per-package visibility check.
+            deg3_sys, deg3_dev = _make_mock_pci_vfio(
+                root / "pf_deg3",
+                devices=pf4_single_root[:3],
+                create_vfio_nodes=["0", "1", "2"],
+            )
+            with _mock_vfio_char_devices():
+                deg3_errs, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    pf4s_spec, sysfs_root=deg3_sys, dev_root=deg3_dev
+                )
+                self.assertGreater(len(deg3_errs), 0)
+
+                pf4s_phys = freetpu_cdi._map_physical_chip_indices(pf4s_chips)
+                self.assertEqual(
+                    freetpu_cdi._resolve_verified_visibility_ordinals(
+                        [pf4s_chips[0]], pf4s_chips, pf4s_phys
+                    ),
+                    ([0], [0, 1]),
+                )
+                self.assertEqual(
+                    freetpu_cdi._resolve_verified_visibility_ordinals(
+                        [pf4s_chips[2]], pf4s_chips, pf4s_phys
+                    ),
+                    ([2], [4, 5]),
+                )
+
+                scrambled_spec = copy.deepcopy(pf4s_spec)
+                scrambled_dev = next(
+                    d
+                    for d in scrambled_spec["devices"]
+                    if d["name"] == "0-3"
+                )
+                scrambled_dev["containerEdits"]["env"] = [
+                    "TPU_VISIBLE_DEVICES=0,2,1,3,4,5,6,7"
+                    if kv.startswith("TPU_VISIBLE_DEVICES=")
+                    else kv
+                    for kv in scrambled_dev["containerEdits"]["env"]
+                ]
+                scr_errs, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    scrambled_spec, sysfs_root=pf4s_sys, dev_root=pf4s_dev
+                )
+                self.assertGreater(len(scr_errs), 0)
+
+            # 9. Three separate .0 functions mapped (0,0,1) verify cleanly with map
+            #    and return unverifiable (never confirmed errors) without map; two
+            #    shared IOMMU groups with only group 0 mapped also mark group 1 map-dependent.
+            p3_sys, p3_dev = _make_mock_pci_vfio(
+                root / "pf3_map",
+                devices=[
+                    {
+                        "bdf": f"0000:00:0{4 + i:x}.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": str(i),
+                        "numa_node": "0",
+                    }
+                    for i in range(3)
+                ],
+                create_vfio_nodes=["0", "1", "2"],
+            )
+            p3_map = {
+                "0000:00:04.0": 0,
+                "0000:00:05.0": 0,
+                "0000:00:06.0": 1,
+            }
+            with _mock_vfio_char_devices():
+                p3_chips, p3_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=p3_sys, dev_root=p3_dev
+                )
+                p3_spec = freetpu_cdi.build_cdi_spec(
+                    p3_chips, p3_ctrl, single_host_env=True, chip_id_map=p3_map
+                )
+                self.assertEqual(
+                    freetpu_cdi._verify_spec_against_host_detailed(
+                        p3_spec, sysfs_root=p3_sys, dev_root=p3_dev, chip_id_map=p3_map
+                    ),
+                    ([], []),
+                )
+                p3_errs, p3_unver = freetpu_cdi._verify_spec_against_host_detailed(
+                    p3_spec, sysfs_root=p3_sys, dev_root=p3_dev
+                )
+                self.assertEqual(p3_errs, [])
+                self.assertGreater(len(p3_unver), 0)
+
+            two_grp_sys, two_grp_dev = _make_mock_pci_vfio(
+                root / "two_grp_one_mapped",
+                devices=[
+                    {
+                        "bdf": f"0000:00:0{4 + i:x}.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": str(i // 2),
+                        "numa_node": "0",
+                    }
+                    for i in range(4)
+                ],
+                create_vfio_nodes=["0", "1"],
+            )
+            with _mock_vfio_char_devices():
+                tg_chips, tg_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=two_grp_sys, dev_root=two_grp_dev
+                )
+                tg_spec = freetpu_cdi.build_cdi_spec(
+                    tg_chips,
+                    tg_ctrl,
+                    single_host_env=True,
+                    chip_id_map={"0000:00:04.0": 0, "0000:00:05.0": 0},
+                )
+                tg_by_name = {d["name"]: d for d in tg_spec["devices"]}
+                self.assertEqual(
+                    tg_by_name["group-pci-0000-00-06-0_0000-00-07-0"]["annotations"].get(
+                        "freetpu.dev/chip-id-source"
+                    ),
+                    "chip-id-map",
+                )
+
+            # 10. Structural bounds / tampered capacity annotations & singleton
+            #     allocation-unit and broken TPU_VISIBLE_* pairs MUST fail with errors
+            #     even when --chip-id-map is omitted.
+            with _mock_vfio_char_devices():
+                bad_meta = copy.deepcopy(pf4s_spec)
+                bad_all = next(d for d in bad_meta["devices"] if d["name"] == "all")
+                bad_all["annotations"]["freetpu.dev/pci-function-count"] = "99"
+                bad_all["annotations"]["freetpu.dev/incomplete-pci-functions"] = "99"
+                bad_all["annotations"]["freetpu.dev/capacity-complete"] = "false"
+                bad_sgl = next(
+                    d for d in bad_meta["devices"] if d["name"] == "pci-0000-00-04-0"
+                )
+                bad_sgl["annotations"]["freetpu.dev/allocation-unit"] = "single-chiplet"
+                meta_errs, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    bad_meta, sysfs_root=pf4s_sys, dev_root=pf4s_dev
+                )
+                self.assertGreaterEqual(len(meta_errs), 4)
+
+                bad_vis = copy.deepcopy(pf4s_spec)
+                bad_vis_all = next(d for d in bad_vis["devices"] if d["name"] == "all")
+                bad_vis_all["annotations"]["freetpu.dev/chip-id-source"] = "chip-id-map"
+                bad_vis_all["containerEdits"]["env"] = [
+                    "TPU_VISIBLE_CHIPS=0,1"
+                    if kv.startswith("TPU_VISIBLE_CHIPS=")
+                    else (
+                        "TPU_VISIBLE_DEVICES=99"
+                        if kv.startswith("TPU_VISIBLE_DEVICES=")
+                        else kv
+                    )
+                    for kv in bad_vis_all["containerEdits"]["env"]
+                ]
+                vis_errs, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    bad_vis, sysfs_root=pf4s_sys, dev_root=pf4s_dev
+                )
+                self.assertGreater(len(vis_errs), 0)
+
+            # 11. Domain-scoped physical pairing, 3-fn slot inventory guard, subset
+            #     _count_complete_chips, and generation-scoped historical BDF tracking.
+            dom_pair_sys, dom_pair_dev = _make_mock_pci_vfio(
+                root / "dom_pair_local0",
+                devices=[
+                    {
+                        "bdf": "0000:00:04.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": "0",
+                        "numa_node": "0",
+                        "chip_id": "0",
+                    },
+                    {
+                        "bdf": "0000:00:05.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": "1",
+                        "numa_node": "0",
+                        "chip_id": "0",
+                    },
+                    {
+                        "bdf": "0000:80:00.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": "2",
+                        "numa_node": "1",
+                        "chip_id": "0",
+                    },
+                    {
+                        "bdf": "0000:80:01.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": "3",
+                        "numa_node": "1",
+                        "chip_id": "0",
+                    },
+                ],
+                create_vfio_nodes=["0", "1", "2", "3"],
+            )
+            with _mock_vfio_char_devices():
+                dp_chips, _ = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=dom_pair_sys, dev_root=dom_pair_dev
+                )
+                dp_phys = freetpu_cdi._map_physical_chip_indices(dp_chips)
+                self.assertEqual(
+                    freetpu_cdi._count_complete_chips(dp_chips, dp_phys), (2, 0)
+                )
+                self.assertEqual(
+                    freetpu_cdi._count_complete_chips([dp_chips[0]], dp_phys), (0, 1)
+                )
+
+            slot3_sys, slot3_dev = _make_mock_pci_vfio(
+                root / "slot3_inv",
+                devices=[
+                    {
+                        "bdf": "0000:00:04.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": "0",
+                    },
+                    {
+                        "bdf": "0000:00:04.1",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": "1",
+                    },
+                    {
+                        "bdf": "0000:00:04.2",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": "2",
+                    },
+                ],
+                create_vfio_nodes=["0", "1"],
+            )
+            with _mock_vfio_char_devices():
+                s3_chips, _, s3_inv = freetpu_cdi._discover_tpu_chips_with_inventory(
+                    sysfs_root=slot3_sys, dev_root=slot3_dev
+                )
+                s3_phys = freetpu_cdi._map_physical_chip_indices(
+                    s3_chips, host_pci_inventory=s3_inv
+                )
+                self.assertEqual(
+                    freetpu_cdi._count_complete_chips(
+                        s3_chips, s3_phys, host_pci_inventory=s3_inv
+                    ),
+                    (0, 2),
+                )
+
+            with _mock_vfio_char_devices():
+                # Absent historical v5e does not turn 4 healthy 1-fn tpu7x into orphans;
+                # live v5e alongside 4 surviving .0 tpu7x with absent .1 sibling still flags (1, 4).
+                v5e_per = freetpu_cdi._resolve_pci_functions_per_chip(
+                    pf4s_chips,
+                    observed_domain_bdfs={("numa", 0, "0000:00"): {"0000:00:08.0"}},
+                    observed_bdf_generations={"0000:00:08.0": "v5e"},
+                )
+                self.assertEqual(v5e_per["0000:00:04.0"], 1)
+
+                mix_sys, mix_dev = _make_mock_pci_vfio(
+                    root / "mix_v5e_tpu7x",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                        }
+                        for i in range(4)
+                    ]
+                    + [
+                        {
+                            "bdf": "0000:80:00.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0063",
+                            "driver": "vfio-pci",
+                            "iommu_group": "4",
+                            "numa_node": "1",
+                        }
+                    ],
+                    create_vfio_nodes=[str(i) for i in range(5)],
+                )
+                mix_chips, _, mix_inv = freetpu_cdi._discover_tpu_chips_with_inventory(
+                    sysfs_root=mix_sys, dev_root=mix_dev
+                )
+                obs_mix = {("numa", 0, "0000:00"): {"0000:00:04.1"}}
+                obs_mix_gens = {"0000:00:04.1": "tpu7x"}
+                mix_per = freetpu_cdi._resolve_pci_functions_per_chip(
+                    mix_chips,
+                    host_pci_inventory=mix_inv,
+                    observed_domain_bdfs=obs_mix,
+                    observed_bdf_generations=obs_mix_gens,
+                )
+                mix_phys = freetpu_cdi._map_physical_chip_indices(
+                    mix_chips,
+                    host_pci_inventory=mix_inv,
+                    observed_domain_bdfs=obs_mix,
+                    expected_fns_by_bdf=mix_per,
+                )
+                self.assertEqual(
+                    freetpu_cdi._count_complete_chips(
+                        mix_chips, mix_phys, expected_fns_by_bdf=mix_per
+                    ),
+                    (1, 4),
+                )
+
+            # 12. Round-3 regressions:
+            #     (a) Single surviving .0 with absent .1 in map preserves without map;
+            #     (b) 3 Ironwood (0,0,1) + 1 live or absent v5e preserves without map;
+            #     (c) Two NUMA nodes sharing 1 root keep (4, 0) and unrelated absent key
+            #         does not flip layout;
+            #     (d) Forced 0x0076 pair relabeling, slice count tampering, banana bool,
+            #         shortened masks, and unicode superscript `²` all fail closed while
+            #         accurate explicit `pci-function-count="4"` on `all` passes;
+            #     (e) Overfull 3-fn slot rejects ID/map pairing, legacy group recovery
+            #         extracts homogeneous generation, and orphan subset returns (0, 1).
+            one_sys, one_dev = _make_mock_pci_vfio(
+                root / "one_surviving_0075",
+                devices=[
+                    {
+                        "bdf": "0000:00:04.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": "0",
+                        "numa_node": "0",
+                    }
+                ],
+                create_vfio_nodes=["0"],
+            )
+            with _mock_vfio_char_devices():
+                one_c, one_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=one_sys, dev_root=one_dev
+                )
+                one_spec = freetpu_cdi.build_cdi_spec(
+                    one_c,
+                    one_ctrl,
+                    single_host_env=True,
+                    chip_id_map={"0000:00:04.1": 0},
+                )
+                one_all = next(d for d in one_spec["devices"] if d["name"] == "all")
+                self.assertEqual(
+                    one_all["annotations"].get("freetpu.dev/chip-id-source"),
+                    "chip-id-map",
+                )
+                self.assertEqual(
+                    freetpu_cdi._verify_spec_against_host_detailed(
+                        one_spec,
+                        sysfs_root=one_sys,
+                        dev_root=one_dev,
+                        chip_id_map={"0000:00:04.1": 0},
+                    ),
+                    ([], []),
+                )
+                one_e, one_u = freetpu_cdi._verify_spec_against_host_detailed(
+                    one_spec, sysfs_root=one_sys, dev_root=one_dev
+                )
+                self.assertEqual(one_e, [])
+                self.assertGreater(len(one_u), 0)
+
+                mix3_sys, mix3_dev = _make_mock_pci_vfio(
+                    root / "mix3_iw_v5e",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                        }
+                        for i in range(3)
+                    ]
+                    + [
+                        {
+                            "bdf": "0000:80:00.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0063",
+                            "driver": "vfio-pci",
+                            "iommu_group": "3",
+                            "numa_node": "1",
+                        }
+                    ],
+                    create_vfio_nodes=["0", "1", "2", "3"],
+                )
+                mix3_c, mix3_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=mix3_sys, dev_root=mix3_dev
+                )
+                mix3_spec = freetpu_cdi.build_cdi_spec(
+                    mix3_c, mix3_ctrl, single_host_env=True, chip_id_map=p3_map
+                )
+                m3_e, m3_u = freetpu_cdi._verify_spec_against_host_detailed(
+                    mix3_spec, sysfs_root=mix3_sys, dev_root=mix3_dev
+                )
+                self.assertEqual(m3_e, [])
+                self.assertGreater(len(m3_u), 0)
+
+                p3_hist_spec = freetpu_cdi.build_cdi_spec(
+                    p3_chips,
+                    p3_ctrl,
+                    single_host_env=True,
+                    chip_id_map=p3_map,
+                    observed_domain_bdfs={("numa", 1, "0000:80"): {"0000:80:00.0"}},
+                    observed_bdf_generations={"0000:80:00.0": "v5e"},
+                )
+                ph_e, ph_u = freetpu_cdi._verify_spec_against_host_detailed(
+                    p3_hist_spec, sysfs_root=p3_sys, dev_root=p3_dev
+                )
+                self.assertEqual(ph_e, [])
+                self.assertGreater(len(ph_u), 0)
+
+            same_root_2numa_sys, same_root_2numa_dev = _make_mock_pci_vfio(
+                root / "one_root_two_numa",
+                devices=[
+                    {
+                        "bdf": f"0000:00:0{4 + i:x}.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": str(i),
+                        "numa_node": "0" if i < 2 else "1",
+                    }
+                    for i in range(4)
+                ],
+                create_vfio_nodes=["0", "1", "2", "3"],
+            )
+            with _mock_vfio_char_devices():
+                sr_c, _ = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=same_root_2numa_sys, dev_root=same_root_2numa_dev
+                )
+                sr_per = freetpu_cdi._resolve_pci_functions_per_chip(
+                    sr_c,
+                    chip_id_map={
+                        "0000:00:04.0": 0,
+                        "0000:00:05.0": 1,
+                        "0000:00:06.0": 0,
+                        "0000:00:07.0": 1,
+                    },
+                )
+                self.assertEqual(sr_per["0000:00:04.0"], 1)
+                unrel_per = freetpu_cdi._resolve_pci_functions_per_chip(
+                    pf4s_chips, chip_id_map={"0000:c0:00.0": 9}
+                )
+                self.assertEqual(unrel_per["0000:00:04.0"], 1)
+
+            f76_sys, f76_dev = _make_mock_pci_vfio(
+                root / "forced_0076_pairs",
+                devices=[
+                    {
+                        "bdf": bdf,
+                        "vendor": "0x1ae0",
+                        "device": "0x0076",
+                        "driver": "vfio-pci",
+                        "iommu_group": str(idx),
+                        "numa_node": "0",
+                    }
+                    for idx, bdf in enumerate(
+                        ("0000:00:04.0", "0000:00:04.1", "0000:00:05.0", "0000:00:05.1")
+                    )
+                ],
+                create_vfio_nodes=["0", "1", "2", "3"],
+            )
+            with _mock_vfio_char_devices():
+                f76_c, f76_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=f76_sys, dev_root=f76_dev
+                )
+                f76_spec = freetpu_cdi.build_cdi_spec(
+                    f76_c, f76_ctrl, single_host_env=True
+                )
+                bad76 = copy.deepcopy(f76_spec)
+                b76_all = next(d for d in bad76["devices"] if d["name"] == "all")
+                b76_all["annotations"]["freetpu.dev/chip-id-source"] = "chip-id-map"
+                b76_all["annotations"]["freetpu.dev/chip-count"] = "1"
+                b76_all["annotations"]["freetpu.dev/incomplete-pci-functions"] = "2"
+                b76_all["annotations"]["freetpu.dev/capacity-complete"] = "false"
+                b76_sgl = next(
+                    d for d in bad76["devices"] if d["name"] == "pci-0000-00-04-0"
+                )
+                b76_sgl["annotations"]["freetpu.dev/chip-id-source"] = "chip-id-map"
+                b76_sgl["annotations"]["freetpu.dev/allocation-unit"] = "single-chip"
+                b76_errs, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    bad76, sysfs_root=f76_sys, dev_root=f76_dev
+                )
+                self.assertGreaterEqual(len(b76_errs), 2)
+
+                tamper_spec = copy.deepcopy(pf4s_spec)
+                t_sl = next(d for d in tamper_spec["devices"] if d["name"] == "0-3")
+                t_sl["annotations"]["freetpu.dev/pci-function-count"] = "99"
+                t_all = next(d for d in tamper_spec["devices"] if d["name"] == "all")
+                t_all["annotations"]["freetpu.dev/capacity-complete"] = "banana"
+                t_all["annotations"]["freetpu.dev/chip-id-source"] = "chip-id-map"
+                t_all["containerEdits"]["env"] = [
+                    "TPU_VISIBLE_CHIPS=²"
+                    if kv.startswith("TPU_VISIBLE_CHIPS=")
+                    else kv
+                    for kv in t_all["containerEdits"]["env"]
+                ]
+                t_errs, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    tamper_spec, sysfs_root=pf4s_sys, dev_root=pf4s_dev
+                )
+                self.assertGreaterEqual(len(t_errs), 3)
+
+                acc_fn_spec = copy.deepcopy(pf4s_spec)
+                acc_all = next(d for d in acc_fn_spec["devices"] if d["name"] == "all")
+                acc_all["annotations"]["freetpu.dev/pci-function-count"] = "4"
+                self.assertEqual(
+                    freetpu_cdi._verify_spec_against_host_detailed(
+                        acc_fn_spec, sysfs_root=pf4s_sys, dev_root=pf4s_dev
+                    ),
+                    ([], []),
+                )
+
+                short_mask = copy.deepcopy(pf4s_spec)
+                sm_all = next(d for d in short_mask["devices"] if d["name"] == "all")
+                sm_all["annotations"]["freetpu.dev/chip-id-source"] = "chip-id-map"
+                sm_all["containerEdits"]["env"] = [
+                    "TPU_VISIBLE_CHIPS=0"
+                    if kv.startswith("TPU_VISIBLE_CHIPS=")
+                    else (
+                        "TPU_VISIBLE_DEVICES=0,1"
+                        if kv.startswith("TPU_VISIBLE_DEVICES=")
+                        else kv
+                    )
+                    for kv in sm_all["containerEdits"]["env"]
+                ]
+                sm_errs, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    short_mask, sysfs_root=pf4s_sys, dev_root=pf4s_dev
+                )
+                self.assertGreater(len(sm_errs), 0)
+
+            slot3_id_sys, slot3_id_dev = _make_mock_pci_vfio(
+                root / "slot3_shared_ids",
+                devices=[
+                    {
+                        "bdf": f"0000:00:04.{fn_i}",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": str(fn_i),
+                        **({"chip_id": "0"} if fn_i < 2 else {}),
+                    }
+                    for fn_i in range(3)
+                ],
+                create_vfio_nodes=["0", "1"],
+            )
+            with _mock_vfio_char_devices():
+                s3i_c, _, s3i_inv = freetpu_cdi._discover_tpu_chips_with_inventory(
+                    sysfs_root=slot3_id_sys, dev_root=slot3_id_dev
+                )
+                s3i_phys = freetpu_cdi._map_physical_chip_indices(
+                    s3i_c,
+                    chip_id_map={"0000:00:04.0": 0, "0000:00:04.1": 0},
+                    host_pci_inventory=s3i_inv,
+                )
+                self.assertEqual(
+                    freetpu_cdi._count_complete_chips(
+                        s3i_c, s3i_phys, host_pci_inventory=s3i_inv
+                    ),
+                    (0, 2),
+                )
+
+                legacy_grp_spec = {
+                    "cdiVersion": "0.6.0",
+                    "kind": "freetpu.dev/tpu",
+                    "devices": [
+                        {
+                            "name": "group-pci-0000-80-00-0_0000-80-01-0",
+                            "annotations": {
+                                "freetpu.dev/pci-bdfs": "0000:80:00.0,0000:80:01.0",
+                                "freetpu.dev/generations": "v5e,v5e",
+                            },
+                            "containerEdits": {},
+                        }
+                    ],
+                }
+                self.assertEqual(
+                    freetpu_cdi._extract_observed_bdf_generations_from_spec(
+                        legacy_grp_spec
+                    ),
+                    {"0000:80:00.0": "v5e", "0000:80:01.0": "v5e"},
+                )
+
+                p3_full_phys = freetpu_cdi._map_physical_chip_indices(
+                    p3_chips, chip_id_map=p3_map
+                )
+                self.assertEqual(
+                    freetpu_cdi._count_complete_chips([p3_chips[2]], p3_full_phys),
+                    (0, 1),
+                )
+
+                # 13. Round-4 regressions:
+                #     (a) 4 x 1-fn Ironwood + 2 separate-slot v2-v3 mapped to 1 legacy chip -> chip-count=5 preserved without map;
+                #     (b) Surviving .0 with absent .1 recording single-chiplet + chip-count=0 preserved without map;
+                #     (c) Same-boot 2-fn sysfs history (0,0,1,1 -> 2 survivors) retains single-chiplet (0,2);
+                #     (d) Same-bus / bridged absent mapped partner keeps 2-fn while unrelated BDF stays excluded;
+                #     (e) Overfull .0/.1/.2, lone 0x0076 chip-count=0 with masks, and cross-selector 4-chip vs single-chiplet reject cleanly;
+                #     (f) Custom alias capacity annotations, 5000-digit decimal string, high map 32765..32768, and mixed iw+v2 _count_complete_chips.
+                mix_v2_sys, mix_v2_dev = _make_mock_pci_vfio(
+                    root / "mix_iw_v2",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                        }
+                        for i in range(4)
+                    ]
+                    + [
+                        {
+                            "bdf": f"0000:80:0{i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0027",
+                            "subsystem_device": "0x004e",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(10 + i),
+                            "numa_node": "1",
+                        }
+                        for i in range(2)
+                    ],
+                    create_vfio_nodes=["0", "1", "2", "3", "10", "11"],
+                )
+                mix_v2_chips, mix_v2_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=mix_v2_sys, dev_root=mix_v2_dev
+                )
+                mix_v2_map = {"0000:80:00.0": 4, "0000:80:01.0": 4}
+                mix_v2_spec = freetpu_cdi.build_cdi_spec(
+                    mix_v2_chips,
+                    mix_v2_ctrl,
+                    single_host_env=True,
+                    chip_id_map=mix_v2_map,
+                )
+                mix_v2_all = next(d for d in mix_v2_spec["devices"] if d["name"] == "all")
+                self.assertEqual(mix_v2_all["annotations"]["freetpu.dev/chip-count"], "5")
+                mix_v2_spec_path = root / "mix_v2_spec.json"
+                mix_v2_spec_path.write_text(json.dumps(mix_v2_spec), encoding="utf-8")
+                mv2_e, mv2_u = freetpu_cdi._verify_spec_against_host_detailed(
+                    mix_v2_spec, sysfs_root=mix_v2_sys, dev_root=mix_v2_dev
+                )
+                self.assertEqual(mv2_e, [])
+                self.assertGreater(len(mv2_u), 0)
+                self.assertEqual(
+                    freetpu_cdi.main(
+                        [
+                            "validate",
+                            str(mix_v2_spec_path),
+                            "--sysfs-root",
+                            str(mix_v2_sys),
+                            "--dev-root",
+                            str(mix_v2_dev),
+                            "--check-host",
+                            "--remove-if-stale",
+                        ]
+                    ),
+                    1,
+                )
+                self.assertTrue(mix_v2_spec_path.exists())
+
+                sgl_zero_spec = json.loads(json.dumps(one_spec))
+                sgl_p0 = next(
+                    d for d in sgl_zero_spec["devices"] if d["name"] == "pci-0000-00-04-0"
+                )
+                sgl_p0["annotations"]["freetpu.dev/chip-count"] = "0"
+                sgl_p0["annotations"]["freetpu.dev/incomplete-pci-functions"] = "1"
+                sgl_p0["annotations"]["freetpu.dev/capacity-complete"] = "false"
+                sz_e, sz_u = freetpu_cdi._verify_spec_against_host_detailed(
+                    sgl_zero_spec, sysfs_root=one_sys, dev_root=one_dev
+                )
+                self.assertEqual(sz_e, [])
+                self.assertGreater(len(sz_u), 0)
+                sgl_zero_bad = json.loads(json.dumps(sgl_zero_spec))
+                next(
+                    d for d in sgl_zero_bad["devices"] if d["name"] == "pci-0000-00-04-0"
+                )["annotations"]["freetpu.dev/allocation-unit"] = "single-chip"
+                szb_e, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    sgl_zero_bad, sysfs_root=one_sys, dev_root=one_dev
+                )
+                self.assertTrue(any("chip-count" in err or "allocation-unit" in err for err in szb_e))
+
+                boot4_sys, boot4_dev = _make_mock_pci_vfio(
+                    root / "boot4_sysfs_drop",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                            "chip_id": str(i // 2),
+                        }
+                        for i in range(4)
+                    ],
+                    create_vfio_nodes=["0", "1", "2", "3"],
+                )
+                boot4_spec_path = root / "boot4_sync.json"
+                with mock.patch.object(
+                    freetpu_cdi, "_read_host_boot_id", return_value="boot-4"
+                ):
+                    ok_sync1, _ = freetpu_cdi.reconcile_cdi_spec(
+                        boot4_spec_path,
+                        sysfs_root=boot4_sys,
+                        dev_root=boot4_dev,
+                        single_host_env=True,
+                    )
+                    self.assertTrue(ok_sync1)
+                    spec_boot1 = json.loads(boot4_spec_path.read_text(encoding="utf-8"))
+                    self.assertEqual(
+                        spec_boot1["annotations"].get("freetpu.dev/tpu7x-pci-functions-per-chip"),
+                        "2",
+                    )
+                    for drop_bdf in ("0000:00:05.0", "0000:00:07.0"):
+                        dev_p = boot4_sys / "bus" / "pci" / "devices" / drop_bdf
+                        if dev_p.is_dir() and not dev_p.is_symlink():
+                            shutil.rmtree(dev_p)
+                        elif dev_p.is_symlink() or dev_p.exists():
+                            dev_p.unlink()
+                    (boot4_dev / "vfio" / "1").unlink()
+                    (boot4_dev / "vfio" / "3").unlink()
+                    ok_sync2, _ = freetpu_cdi.reconcile_cdi_spec(
+                        boot4_spec_path,
+                        sysfs_root=boot4_sys,
+                        dev_root=boot4_dev,
+                        single_host_env=True,
+                    )
+                    self.assertTrue(ok_sync2)
+                spec_boot2 = json.loads(boot4_spec_path.read_text(encoding="utf-8"))
+                sb2_by_name = {d["name"]: d for d in spec_boot2["devices"]}
+                self.assertEqual(
+                    sb2_by_name["pci-0000-00-04-0"]["annotations"]["freetpu.dev/allocation-unit"],
+                    "single-chiplet",
+                )
+                self.assertEqual(sb2_by_name["all"]["annotations"]["freetpu.dev/chip-count"], "0")
+                self.assertEqual(
+                    sb2_by_name["all"]["annotations"]["freetpu.dev/incomplete-pci-functions"],
+                    "2",
+                )
+                # Direct in-memory regeneration using extracted observed domains also preserves 2-fn.
+                surv_chips, surv_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=boot4_sys, dev_root=boot4_dev
+                )
+                surv_spec_mem = freetpu_cdi.build_cdi_spec(
+                    surv_chips,
+                    surv_ctrl,
+                    observed_domain_bdfs=freetpu_cdi._extract_observed_domain_bdfs_from_spec(
+                        spec_boot1
+                    ),
+                    observed_bdf_generations=freetpu_cdi._extract_observed_bdf_generations_from_spec(
+                        spec_boot1
+                    ),
+                )
+                self.assertEqual(
+                    next(d for d in surv_spec_mem["devices"] if d["name"] == "all")[
+                        "annotations"
+                    ]["freetpu.dev/chip-count"],
+                    "0",
+                )
+
+                # Same-bus absent sibling (0000:00:05.0 on bus 0000:00 with live 0000:00:04.0 numa=0)
+                samebus_phys = freetpu_cdi._map_physical_chip_indices(
+                    one_c, chip_id_map={"0000:00:04.0": 0, "0000:00:05.0": 0}
+                )
+                self.assertEqual(freetpu_cdi._count_complete_chips(one_c, samebus_phys), (0, 1))
+                # Bridged absent sibling placed onto live root via secondary/subordinate bridge scan
+                br_sys, br_dev = _make_mock_pci_vfio(
+                    root / "bridged_absent",
+                    devices=[
+                        {
+                            "bdf": "0000:04:00.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": "0",
+                            "numa_node": "0",
+                        }
+                    ],
+                    create_vfio_nodes=["0"],
+                )
+                br_rp = br_sys / "devices" / "pci0000:00" / "0000:00:01.0"
+                br_rp.mkdir(parents=True, exist_ok=True)
+                (br_rp / "secondary_bus_number").write_text("0x04\n", encoding="utf-8")
+                (br_rp / "subordinate_bus_number").write_text("0x04\n", encoding="utf-8")
+                src_ep = br_sys / "bus" / "pci" / "devices" / "0000:04:00.0"
+                dst_ep = br_rp / "0000:04:00.0"
+                shutil.move(str(src_ep), str(dst_ep))
+                src_ep.symlink_to(dst_ep)
+                igrp_ep = br_sys / "kernel" / "iommu_groups" / "0" / "devices" / "0000:04:00.0"
+                igrp_ep.unlink()
+                igrp_ep.symlink_to(dst_ep)
+                (br_sys / "bus" / "pci" / "devices" / "0000:00:01.0").symlink_to(br_rp)
+                br_dir = br_sys / "devices" / "pci0000:00" / "0000:00:02.0"
+                br_dir.mkdir(parents=True, exist_ok=True)
+                (br_dir / "secondary_bus_number").write_text("0x05\n", encoding="utf-8")
+                (br_dir / "subordinate_bus_number").write_text("0x05\n", encoding="utf-8")
+                (br_sys / "bus" / "pci" / "devices" / "0000:00:02.0").symlink_to(br_dir)
+                br_chips, _ = freetpu_cdi.discover_tpu_chips(sysfs_root=br_sys, dev_root=br_dev)
+                self.assertEqual(br_chips[0].pcie_root, "0000:00")
+                br_phys = freetpu_cdi._map_physical_chip_indices(
+                    br_chips,
+                    chip_id_map={"0000:04:00.0": 0, "0000:05:00.0": 0},
+                    bridge_bus_to_roots=freetpu_cdi._scan_pcie_bridge_roots(br_sys),
+                )
+                self.assertEqual(freetpu_cdi._count_complete_chips(br_chips, br_phys), (0, 1))
+
+                # Reject provable contradictions even with chip-id-source=chip-id-map:
+                # 1) overfull .0/.1/.2 slot claiming chip-count=1
+                ovf_spec = freetpu_cdi.build_cdi_spec(s3i_c, one_ctrl)
+                ovf_all = next(d for d in ovf_spec["devices"] if d["name"] == "all")
+                ovf_all["annotations"]["freetpu.dev/chip-id-source"] = "chip-id-map"
+                ovf_all["annotations"]["freetpu.dev/chip-count"] = "1"
+                ovf_all["annotations"]["freetpu.dev/incomplete-pci-functions"] = "1"
+                ovf_e, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    ovf_spec, sysfs_root=slot3_sys, dev_root=slot3_dev
+                )
+                self.assertTrue(len(ovf_e) > 0)
+
+                # 2) lone 0x0076 with chip-count=0 + injected TPU_VISIBLE_CHIPS / DEVICES
+                lone76_sys, lone76_dev = _make_mock_pci_vfio(
+                    root / "lone_0076_vis",
+                    devices=[
+                        {
+                            "bdf": "0000:00:04.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0076",
+                            "driver": "vfio-pci",
+                            "iommu_group": "0",
+                            "numa_node": "0",
+                        }
+                    ],
+                    create_vfio_nodes=["0"],
+                )
+                lone76_c, lone76_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=lone76_sys, dev_root=lone76_dev
+                )
+                lone76_spec = freetpu_cdi.build_cdi_spec(lone76_c, lone76_ctrl)
+                l76_all = next(d for d in lone76_spec["devices"] if d["name"] == "all")
+                l76_all["containerEdits"]["env"] = [
+                    "TPU_VISIBLE_CHIPS=0",
+                    "TPU_VISIBLE_DEVICES=0,1",
+                ]
+                l76_e, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    lone76_spec, sysfs_root=lone76_sys, dev_root=lone76_dev
+                )
+                self.assertTrue(any("TPU_VISIBLE" in err for err in l76_e))
+
+                # 3) 4-fn spec claiming chip-count=4 on 'all' + single-chiplet on pci-0000-00-04-0
+                cross_spec = freetpu_cdi.build_cdi_spec(pf4_chips, pf4_ctrl, single_host_env=True)
+                cross_spec["annotations"].pop("freetpu.dev/tpu7x-pci-functions-per-chip", None)
+                c_p0 = next(d for d in cross_spec["devices"] if d["name"] == "pci-0000-00-04-0")
+                c_p0["annotations"]["freetpu.dev/allocation-unit"] = "single-chiplet"
+                c_p0["annotations"]["freetpu.dev/chip-id-source"] = "chip-id-map"
+                c_all = next(d for d in cross_spec["devices"] if d["name"] == "all")
+                c_all["annotations"]["freetpu.dev/chip-id-source"] = "chip-id-map"
+                cross_e, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    cross_spec, sysfs_root=pf4_sys, dev_root=pf4_dev
+                )
+                self.assertTrue(len(cross_e) > 0)
+
+                # 4) Custom alias 'worker-a' checks capacity annotations, and 5000-digit integer never throws ValueError.
+                cust_spec = freetpu_cdi.build_cdi_spec(pf4_chips, pf4_ctrl, single_host_env=True)
+                cust_slice = json.loads(
+                    json.dumps(next(d for d in cust_spec["devices"] if d["name"] == "all"))
+                )
+                cust_slice["name"] = "worker-a"
+                cust_slice["annotations"]["freetpu.dev/pci-function-count"] = "99"
+                cust_slice["annotations"]["freetpu.dev/capacity-complete"] = "banana"
+                cust_slice["annotations"]["freetpu.dev/chip-count"] = "9" * 5000
+                cust_spec["devices"].append(cust_slice)
+                cust_e, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    cust_spec, sysfs_root=pf4_sys, dev_root=pf4_dev
+                )
+                self.assertTrue(any("worker-a" in err and "pci-function-count" in err for err in cust_e))
+                self.assertTrue(any("worker-a" in err and "capacity-complete" in err for err in cust_e))
+                self.assertTrue(any("worker-a" in err and "chip-count" in err for err in cust_e))
+
+                # 5) High physical IDs 32765..32768 never emit >65535 masks and pass same-map validation.
+                high_map = {f"0000:00:0{4 + i:x}.0": 32765 + i for i in range(4)}
+                high_spec = freetpu_cdi.build_cdi_spec(
+                    pf4_chips, pf4_ctrl, single_host_env=True, chip_id_map=high_map
+                )
+                self.assertEqual(
+                    freetpu_cdi._verify_spec_against_host_detailed(
+                        high_spec, sysfs_root=pf4_sys, dev_root=pf4_dev, chip_id_map=high_map
+                    ),
+                    ([], []),
+                )
+
+                # 6) Mixed 1-fn Ironwood + paired v2-v3 _count_complete_chips without expected_fns_by_bdf -> (1, 0).
+                mixed_iw_v2 = [
+                    pf4_chips[0],
+                    freetpu_cdi.DiscoveredChip(
+                        index=1,
+                        pci_bdf="0000:80:00.0",
+                        vendor_id="0x1ae0",
+                        device_id="0x0027",
+                        generation="v2-v3",
+                        model_name="TPU v2/v3",
+                        driver="vfio-pci",
+                        iommu_group="10",
+                        vfio_mode="vfio-group",
+                        vfio_container_path="/dev/vfio/10",
+                        vfio_host_path=Path("/dev/vfio/10"),
+                    ),
+                    freetpu_cdi.DiscoveredChip(
+                        index=2,
+                        pci_bdf="0000:80:00.1",
+                        vendor_id="0x1ae0",
+                        device_id="0x0027",
+                        generation="v2-v3",
+                        model_name="TPU v2/v3",
+                        driver="vfio-pci",
+                        iommu_group="11",
+                        vfio_mode="vfio-group",
+                        vfio_container_path="/dev/vfio/11",
+                        vfio_host_path=Path("/dev/vfio/11"),
+                    ),
+                ]
+                mixed_phys = freetpu_cdi._map_physical_chip_indices(mixed_iw_v2)
+                self.assertEqual(
+                    freetpu_cdi._count_complete_chips([mixed_iw_v2[0]], mixed_phys),
+                    (1, 0),
+                )
+
+                # Round 5 regressions:
+                # 7) Standalone `validate --check-host --remove-if-stale` preserves hardware 2-fn spec after drop.
+                with mock.patch.object(
+                    freetpu_cdi, "_read_host_boot_id", return_value="boot-4"
+                ):
+                    self.assertEqual(
+                        freetpu_cdi.main(
+                            [
+                                "validate",
+                                str(boot4_spec_path),
+                                "--sysfs-root",
+                                str(boot4_sys),
+                                "--dev-root",
+                                str(boot4_dev),
+                                "--check-host",
+                                "--remove-if-stale",
+                            ]
+                        ),
+                        0,
+                    )
+                self.assertTrue(boot4_spec_path.exists())
+
+                # 8) 3-tick `sync` loop: tick 1 discovers 0,0,1,1; tick 2 loses all VFIO & unlinks spec;
+                #    tick 3 restores surviving 04.0+06.0 (chip_id=0,1) -> STILL retains 2-fn mode!
+                loop_sys, loop_dev = _make_mock_pci_vfio(
+                    root / "loop_tpu7x_sync",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                            "chip_id": str(i // 2),
+                        }
+                        for i in range(4)
+                    ],
+                    create_vfio_nodes=["0", "1", "2", "3"],
+                )
+                loop_spec_path = root / "loop_sync_spec.json"
+                loop_sigs: dict[int, object] = {}
+                loop_sleeps = [0]
+                loop_mono = [0.0]
+
+                def _loop_sig(signum: int, handler: object) -> None:
+                    loop_sigs[signum] = handler
+
+                def _loop_sleep(_secs: float) -> None:
+                    loop_sleeps[0] += 1
+                    loop_mono[0] += 2.0
+                    if loop_sleeps[0] == 1:
+                        for drop_b in ("0000:00:05.0", "0000:00:07.0"):
+                            dp = loop_sys / "bus" / "pci" / "devices" / drop_b
+                            if dp.is_dir() and not dp.is_symlink():
+                                shutil.rmtree(dp)
+                            elif dp.exists() or dp.is_symlink():
+                                dp.unlink()
+                        for g_rm in ("0", "1", "2", "3"):
+                            (loop_dev / "vfio" / g_rm).unlink()
+                    elif loop_sleeps[0] == 2:
+                        for g_add in ("0", "2"):
+                            (loop_dev / "vfio" / g_add).touch()
+                    elif loop_sleeps[0] >= 3:
+                        h = loop_sigs.get(freetpu_cdi.signal.SIGTERM)
+                        if callable(h):
+                            h(freetpu_cdi.signal.SIGTERM, None)
+
+                with (
+                    mock.patch.object(freetpu_cdi.signal, "signal", side_effect=_loop_sig),
+                    mock.patch.object(freetpu_cdi.time, "sleep", side_effect=_loop_sleep),
+                    mock.patch.object(
+                        freetpu_cdi.time, "monotonic", side_effect=lambda: loop_mono[0]
+                    ),
+                ):
+                    rc_loop, _ol, err_loop = _run_cli_inproc(
+                        [
+                            "sync",
+                            "--interval",
+                            "1",
+                            "--output",
+                            str(loop_spec_path),
+                            "--single-host-env",
+                            "--sysfs-root",
+                            str(loop_sys),
+                            "--dev-root",
+                            str(loop_dev),
+                        ]
+                    )
+                self.assertEqual(rc_loop, 0, msg=err_loop)
+                loop_spec_final = json.loads(loop_spec_path.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    next(d for d in loop_spec_final["devices"] if d["name"] == "all")[
+                        "annotations"
+                    ]["freetpu.dev/chip-count"],
+                    "0",
+                )
+
+                # 9) Overlapping Ironwood logical IDs (0,1 -> 0..3) + v5e IDs (2,3 -> 2,3) withheld by unified table.
+                ov_iw_v5e_sys, ov_iw_v5e_dev = _make_mock_pci_vfio(
+                    root / "overlap_iw_v5e_vis",
+                    devices=[
+                        {
+                            "bdf": "0000:00:04.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": "0",
+                            "numa_node": "0",
+                            "chip_id": "0",
+                        },
+                        {
+                            "bdf": "0000:00:05.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": "1",
+                            "numa_node": "0",
+                            "chip_id": "1",
+                        },
+                        {
+                            "bdf": "0000:80:00.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0063",
+                            "driver": "vfio-pci",
+                            "iommu_group": "2",
+                            "numa_node": "1",
+                            "chip_id": "2",
+                        },
+                        {
+                            "bdf": "0000:80:01.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0063",
+                            "driver": "vfio-pci",
+                            "iommu_group": "3",
+                            "numa_node": "1",
+                            "chip_id": "3",
+                        },
+                    ],
+                    create_vfio_nodes=["0", "1", "2", "3"],
+                )
+                ov_chips, _ = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=ov_iw_v5e_sys, dev_root=ov_iw_v5e_dev
+                )
+                ov_phys = freetpu_cdi._map_physical_chip_indices(ov_chips)
+                self.assertIsNone(
+                    freetpu_cdi._resolve_verified_visibility_ordinals(
+                        ov_chips[2:], ov_chips, ov_phys
+                    )
+                )
+
+                # 10) Unannotated legacy mixed-gen device history does NOT taint tpu7x into 2-fn mode.
+                leg_tpu7x_chips = [
+                    freetpu_cdi.DiscoveredChip(
+                        index=i,
+                        pci_bdf=f"0000:00:0{4 + i:x}.0",
+                        vendor_id="0x1ae0",
+                        device_id="0x0075",
+                        generation="tpu7x",
+                        model_name="TPU 7x",
+                        driver="vfio-pci",
+                        iommu_group=str(i),
+                        vfio_mode="vfio-group",
+                        vfio_container_path=f"/dev/vfio/{i}",
+                        vfio_host_path=Path(f"/dev/vfio/{i}"),
+                        pcie_root="0000:00",
+                        numa_node=0,
+                    )
+                    for i in range(2)
+                ] + [
+                    freetpu_cdi.DiscoveredChip(
+                        index=2 + j,
+                        pci_bdf=f"0000:80:0{j}.0",
+                        vendor_id="0x1ae0",
+                        device_id="0x0063",
+                        generation="v5e",
+                        model_name="TPU v5e",
+                        driver="vfio-pci",
+                        iommu_group=str(2 + j),
+                        vfio_mode="vfio-group",
+                        vfio_container_path=f"/dev/vfio/{2 + j}",
+                        vfio_host_path=Path(f"/dev/vfio/{2 + j}"),
+                        pcie_root="0000:80",
+                        numa_node=1,
+                    )
+                    for j in range(2)
+                ]
+                legacy_mix_spec = freetpu_cdi.build_cdi_spec(
+                    leg_tpu7x_chips, one_dev / "vfio" / "vfio"
+                )
+                legacy_mix_spec["annotations"].pop("freetpu.dev/observed-bdf-generations", None)
+                legacy_mix_spec["annotations"]["freetpu.dev/observed-domain-bdfs"] = (
+                    "numa|0|0000:00=0000:00:04.0,0000:00:05.0;unplaced||=0000:80:00.0"
+                )
+                self.assertFalse(
+                    freetpu_cdi._extract_observed_tpu7x_two_fn_from_spec(legacy_mix_spec)
+                )
+                self.assertEqual(
+                    freetpu_cdi._resolve_tpu7x_pci_functions_per_chip(
+                        leg_tpu7x_chips,
+                        observed_domain_bdfs={
+                            ("numa", 0, "0000:00"): {"0000:00:04.0", "0000:00:05.0"},
+                            ("numa", 1, "0000:80"): {"0000:80:00.0", "0000:80:01.0"},
+                            freetpu_cdi._UNPLACED_OBSERVED_DOMAIN_KEY: {"0000:80:00.0"},
+                        },
+                        observed_bdf_generations={"0000:80:00.0": "v5e"},
+                    ),
+                    1,
+                )
+
+                # 11) Global CSP + bounds + forced-partner + Unicode/5000-digit + TPU_VISIBLE_CHIPS=32768 regressions:
+                # 11a) Overlapping selectors on {04.0, 05.0} claiming 1 complete vs 0 complete/2 incomplete -> rejected.
+                ovl_spec = freetpu_cdi.build_cdi_spec(one_c, one_ctrl)
+                base_node = json.loads(
+                    json.dumps(
+                        next(
+                            d for d in ovl_spec["devices"] if d["name"] == "pci-0000-00-04-0"
+                        )
+                    )
+                )
+                g_nodes = [
+                    {"path": f"/dev/vfio/{i}", "hostPath": str(one_dev / "vfio" / str(i))}
+                    for i in range(2)
+                ]
+                sel_a = json.loads(json.dumps(base_node))
+                sel_a["name"] = "slice-a"
+                sel_a["containerEdits"]["deviceNodes"] = list(g_nodes)
+                sel_a["annotations"].pop("freetpu.dev/allocation-unit", None)
+                sel_a["annotations"].pop("freetpu.dev/pci-bdf", None)
+                sel_a["annotations"]["freetpu.dev/pci-bdfs"] = "0000:00:04.0,0000:00:05.0"
+                sel_a["annotations"]["freetpu.dev/chip-id-source"] = "chip-id-map"
+                sel_a["annotations"]["freetpu.dev/chip-count"] = "1"
+                sel_a["annotations"]["freetpu.dev/capacity-complete"] = "true"
+                sel_a["annotations"]["freetpu.dev/incomplete-pci-functions"] = "0"
+                sel_b = json.loads(json.dumps(sel_a))
+                sel_b["name"] = "slice-b"
+                sel_b["annotations"]["freetpu.dev/chip-count"] = "0"
+                sel_b["annotations"]["freetpu.dev/capacity-complete"] = "false"
+                sel_b["annotations"]["freetpu.dev/incomplete-pci-functions"] = "2"
+                for d_item in ovl_spec["devices"]:
+                    d_item["annotations"]["freetpu.dev/chip-id-source"] = "chip-id-map"
+                ovl_spec["devices"].extend([sel_a, sel_b])
+                ovl_e, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    ovl_spec, sysfs_root=one_sys, dev_root=one_dev
+                )
+                self.assertTrue(len(ovl_e) > 0)
+
+                # 11b) Forced slot pair split: {04.0, 05.0} over 0x0076 (.0/.1 on 04 and 05) claiming chip-count=1 -> rejected.
+                f76_split_spec = freetpu_cdi.build_cdi_spec(f76_c, f76_ctrl)
+                f76_split_sel = json.loads(json.dumps(sel_a))
+                f76_split_sel["containerEdits"]["deviceNodes"] = [
+                    {"path": "/dev/vfio/0", "hostPath": str(f76_dev / "vfio" / "0")},
+                    {"path": "/dev/vfio/2", "hostPath": str(f76_dev / "vfio" / "2")},
+                ]
+                f76_split_sel["annotations"].pop("freetpu.dev/observed-domain-bdfs", None)
+                f76_split_spec["devices"].append(f76_split_sel)
+                f76_sp_e, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    f76_split_spec, sysfs_root=f76_sys, dev_root=f76_dev
+                )
+                self.assertTrue(len(f76_sp_e) > 0)
+
+                # 11c) Cross-root 3+1 split on 4x 1-fn 0x0075 claiming tpu7x-8 bounds -> rejected by _is_supported_all_domain_counts.
+                split31_sys, split31_dev = _make_mock_pci_vfio(
+                    root / "split_3_1_tpu7x",
+                    devices=[
+                        {
+                            "bdf": f"0000:{'00' if i < 3 else '80'}:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0" if i < 3 else "1",
+                        }
+                        for i in range(4)
+                    ],
+                    create_vfio_nodes=["0", "1", "2", "3"],
+                )
+                s31_c, s31_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=split31_sys, dev_root=split31_dev
+                )
+                s31_spec = freetpu_cdi.build_cdi_spec(s31_c, s31_ctrl, single_host_env=True)
+                s31_all = next(d for d in s31_spec["devices"] if d["name"] == "all")
+                s31_all["annotations"]["freetpu.dev/chip-id-source"] = "chip-id-map"
+                s31_all["containerEdits"]["env"] = [
+                    "TPU_ACCELERATOR_TYPE=tpu7x-8",
+                    "TPU_CHIPS_PER_HOST_BOUNDS=2,2,1",
+                    "TPU_SKIP_MDS_QUERY=true",
+                ]
+                s31_e, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    s31_spec, sysfs_root=split31_sys, dev_root=split31_dev
+                )
+                self.assertTrue(any("tpu7x-8" in err or "BOUNDS" in err for err in s31_e))
+
+                # 11d) 5000-digit range endpoint + Unicode '²' numa-node + TPU_VISIBLE_CHIPS=32768 -> clean error, no exception.
+                dos_spec = json.loads(json.dumps(one_spec))
+                dos_spec["annotations"]["freetpu.dev/observed-domain-bdfs"] = "numa|²|0000:00=0000:00:04.0"
+                dos_slice = json.loads(json.dumps(next(d for d in dos_spec["devices"] if d["name"] == "all")))
+                dos_slice["name"] = "0-" + ("9" * 5000)
+                dos_slice["annotations"]["freetpu.dev/numa-node"] = "²"
+                dos_slice["annotations"]["freetpu.dev/chip-id-source"] = "chip-id-map"
+                dos_spec["devices"].append(dos_slice)
+                dos_e, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    dos_spec, sysfs_root=one_sys, dev_root=one_dev
+                )
+                self.assertTrue(len(dos_e) > 0)
+
+                hi_vis_spec = freetpu_cdi.build_cdi_spec(one_c, one_ctrl)
+                hv_all = next(d for d in hi_vis_spec["devices"] if d["name"] == "all")
+                hv_all["annotations"]["freetpu.dev/chip-id-source"] = "chip-id-map"
+                hv_all["annotations"]["freetpu.dev/chip-count"] = "1"
+                hv_all["containerEdits"]["env"] = ["TPU_VISIBLE_CHIPS=32768"]
+                hv_e, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    hi_vis_spec, sysfs_root=one_sys, dev_root=one_dev
+                )
+                self.assertTrue(any("65535" in err for err in hv_e))
+
+                # Round 6 regressions:
+                # R6-3: Sync must NOT promote chip-id-map 2-fn pairing into permanent hardware history.
+                r6_sys, r6_dev = _make_mock_pci_vfio(
+                    root / "r6_sync_no_promote",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                        }
+                        for i in range(2)
+                    ],
+                    create_vfio_nodes=["0", "1"],
+                )
+                r6_spec_p = root / "r6_sync.json"
+                r6_obs = freetpu_cdi._ObservedDomainBdfs()
+                ok1, _ = freetpu_cdi.reconcile_cdi_spec(
+                    r6_spec_p,
+                    sysfs_root=r6_sys,
+                    dev_root=r6_dev,
+                    chip_id_map={"0000:00:04.0": 0, "0000:00:05.0": 0},
+                    observed_domain_bdfs=r6_obs,
+                )
+                self.assertTrue(ok1)
+                self.assertFalse(r6_obs.tpu7x_two_fn)
+                ok2, _ = freetpu_cdi.reconcile_cdi_spec(
+                    r6_spec_p,
+                    sysfs_root=r6_sys,
+                    dev_root=r6_dev,
+                    chip_id_map={"0000:00:04.0": 0, "0000:00:05.0": 0},
+                    observed_domain_bdfs=r6_obs,
+                )
+                self.assertTrue(ok2)
+                s2_ann = json.loads(r6_spec_p.read_text(encoding="utf-8"))["annotations"]
+                self.assertEqual(s2_ann.get("freetpu.dev/tpu7x-layout-source"), "chip-id-map")
+                ok3, _ = freetpu_cdi.reconcile_cdi_spec(
+                    r6_spec_p,
+                    sysfs_root=r6_sys,
+                    dev_root=r6_dev,
+                    chip_id_map={"0000:00:04.0": 0, "0000:00:05.0": 1},
+                    observed_domain_bdfs=r6_obs,
+                )
+                self.assertTrue(ok3)
+                s3_all = next(
+                    d
+                    for d in json.loads(r6_spec_p.read_text(encoding="utf-8"))["devices"]
+                    if d["name"] == "all"
+                )
+                self.assertEqual(s3_all["annotations"]["freetpu.dev/chip-count"], "2")
+
+                # R6-4: Cross-boot or stripped-boot-id 2-fn history cannot validate stale single-chiplet on new boot.
+                one1_sys, one1_dev = _make_mock_pci_vfio(
+                    root / "r6_one_0075",
+                    devices=[
+                        {
+                            "bdf": "0000:00:04.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": "0",
+                            "numa_node": "0",
+                        }
+                    ],
+                    create_vfio_nodes=["0"],
+                )
+                one1_c, one1_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=one1_sys, dev_root=one1_dev
+                )
+                stale_twofn_spec = freetpu_cdi.build_cdi_spec(one1_c, one1_ctrl)
+                stale_twofn_spec["annotations"]["freetpu.dev/tpu7x-pci-functions-per-chip"] = "2"
+                stale_twofn_spec["annotations"]["freetpu.dev/tpu7x-layout-source"] = "hardware"
+                stale_twofn_spec["annotations"]["freetpu.dev/observed-domain-bdfs"] = (
+                    "numa|0|0000:00=0000:00:04.0,0000:00:04.1"
+                )
+                stale_twofn_spec["annotations"]["freetpu.dev/observed-bdf-generations"] = (
+                    "0000:00:04.0=tpu7x;0000:00:04.1=tpu7x"
+                )
+                stale_p0 = next(
+                    d for d in stale_twofn_spec["devices"] if d["name"] == "pci-0000-00-04-0"
+                )
+                stale_p0["annotations"]["freetpu.dev/allocation-unit"] = "single-chiplet"
+                with mock.patch.object(
+                    freetpu_cdi, "_read_host_boot_id", return_value="boot-new"
+                ):
+                    old_boot_s = json.loads(json.dumps(stale_twofn_spec))
+                    old_boot_s["annotations"]["freetpu.dev/boot-id"] = "boot-old"
+                    ob_e, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                        old_boot_s, sysfs_root=one1_sys, dev_root=one1_dev
+                    )
+                    self.assertTrue(len(ob_e) > 0)
+                    nob_s = json.loads(json.dumps(stale_twofn_spec))
+                    nob_s["annotations"].pop("freetpu.dev/boot-id", None)
+                    self.assertFalse(
+                        freetpu_cdi._spec_has_same_boot_hw_tpu7x_two_fn(
+                            nob_s, one1_c, {("numa", 0, "0000:00"): {"0000:00:04.0", "0000:00:04.1"}}
+                        )
+                    )
+                    nb_e, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                        nob_s, sysfs_root=one1_sys, dev_root=one1_dev
+                    )
+                    self.assertTrue(len(nb_e) > 0)
+
+                # R6-5: Surviving single v5e with missing historical endpoint preserves single-chip bounds.
+                v5e1_sys, v5e1_dev = _make_mock_pci_vfio(
+                    root / "r6_v5e_deg1",
+                    devices=[
+                        {
+                            "bdf": "0000:00:04.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0063",
+                            "driver": "vfio-pci",
+                            "iommu_group": "0",
+                            "numa_node": "0",
+                        }
+                    ],
+                    create_vfio_nodes=["0"],
+                )
+                v5e1_c, v5e1_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=v5e1_sys, dev_root=v5e1_dev
+                )
+                v5e1_spec = freetpu_cdi.build_cdi_spec(
+                    v5e1_c,
+                    v5e1_ctrl,
+                    single_host_env=True,
+                    observed_domain_bdfs={("numa", 0, "0000:00"): {"0000:00:04.0", "0000:00:05.0"}},
+                )
+                self.assertEqual(
+                    freetpu_cdi._verify_spec_against_host_detailed(
+                        v5e1_spec, sysfs_root=v5e1_sys, dev_root=v5e1_dev
+                    ),
+                    ([], []),
+                )
+
+                # R6-6: Bucket factorization & >4096 symmetry solver catch overlapping {A,B} vs {A,C} conflicts.
+                mix8_sys, mix8_dev = _make_mock_pci_vfio(
+                    root / "r6_mix8_iw_v2",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                        }
+                        for i in range(8)
+                    ]
+                    + [
+                        {
+                            "bdf": f"0000:80:0{j:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0027",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(8 + j),
+                            "numa_node": "1",
+                        }
+                        for j in range(4)
+                    ],
+                    create_vfio_nodes=[str(k) for k in range(12)],
+                )
+                m8_c, m8_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=mix8_sys, dev_root=mix8_dev
+                )
+                m8_map = {f"0000:00:0{4 + i:x}.0": i // 2 for i in range(8)}
+                m8_map.update({f"0000:80:0{j:x}.0": 4 + (j // 2) for j in range(4)})
+                m8_spec = freetpu_cdi.build_cdi_spec(m8_c, m8_ctrl, chip_id_map=m8_map)
+                s_ab = {
+                    "name": "pair-ab",
+                    "annotations": {
+                        "freetpu.dev/pci-bdfs": "0000:00:04.0,0000:00:05.0",
+                        "freetpu.dev/chip-id-source": "chip-id-map",
+                        "freetpu.dev/chip-count": "1",
+                        "freetpu.dev/capacity-complete": "true",
+                        "freetpu.dev/incomplete-pci-functions": "0",
+                    },
+                    "containerEdits": {
+                        "deviceNodes": [
+                            {"path": f"/dev/vfio/{g}", "hostPath": str(mix8_dev / "vfio" / str(g))}
+                            for g in (0, 1)
+                        ]
+                    },
+                }
+                s_ac = {
+                    "name": "pair-ac",
+                    "annotations": {
+                        "freetpu.dev/pci-bdfs": "0000:00:04.0,0000:00:06.0",
+                        "freetpu.dev/chip-id-source": "chip-id-map",
+                        "freetpu.dev/chip-count": "1",
+                        "freetpu.dev/capacity-complete": "true",
+                        "freetpu.dev/incomplete-pci-functions": "0",
+                    },
+                    "containerEdits": {
+                        "deviceNodes": [
+                            {"path": f"/dev/vfio/{g}", "hostPath": str(mix8_dev / "vfio" / str(g))}
+                            for g in (0, 2)
+                        ]
+                    },
+                }
+                m8_spec["devices"].extend([s_ab, s_ac])
+                m8_e, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    m8_spec, sysfs_root=mix8_sys, dev_root=mix8_dev
+                )
+                self.assertTrue(any("conflicting chip-pairing" in err for err in m8_e))
+
+                # 10 free functions in a SINGLE bucket (> 4096 matchings) also solved symmetrically.
+                ten_sys, ten_dev = _make_mock_pci_vfio(
+                    root / "r6_ten_iw_bucket",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:{4 + i:02x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                        }
+                        for i in range(10)
+                    ],
+                    create_vfio_nodes=[str(k) for k in range(10)],
+                )
+                t10_c, t10_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=ten_sys, dev_root=ten_dev
+                )
+                t10_spec = freetpu_cdi.build_cdi_spec(t10_c, t10_ctrl)
+                for sel in (s_ab, s_ac):
+                    sel_c = json.loads(json.dumps(sel))
+                    for dn in sel_c["containerEdits"]["deviceNodes"]:
+                        dn["hostPath"] = str(ten_dev / "vfio" / Path(dn["path"]).name)
+                    t10_spec["devices"].append(sel_c)
+                t10_e, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    t10_spec, sysfs_root=ten_sys, dev_root=ten_dev
+                )
+                self.assertTrue(any("conflicting chip-pairing" in err for err in t10_e))
+
+                # R6-7: Cross-selector visible ordinal disagreement (4-7 vs 8-11) on same BDFs -> rejected.
+                r67_sys, r67_dev = _make_mock_pci_vfio(
+                    root / "r6_ord_conflict",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                            "chip_id": str(4 + i),
+                        }
+                        for i in range(4)
+                    ],
+                    create_vfio_nodes=["0", "1", "2", "3"],
+                )
+                r67_c, r67_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=r67_sys, dev_root=r67_dev
+                )
+                r67_spec = freetpu_cdi.build_cdi_spec(r67_c, r67_ctrl, single_host_env=True)
+                d47 = next(d for d in r67_spec["devices"] if d["name"] == "4-7")
+                d47["annotations"]["freetpu.dev/chip-id-source"] = "chip-id-map"
+                d47["containerEdits"]["env"] = [
+                    "TPU_VISIBLE_CHIPS=8,9,10,11",
+                    "TPU_VISIBLE_DEVICES=16,17,18,19,20,21,22,23",
+                ]
+                r67_e, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    r67_spec, sysfs_root=r67_sys, dev_root=r67_dev
+                )
+                self.assertTrue(len(r67_e) > 0)
+
+                # R6-8: Orphaned 0x0076 chip_id=1 protects BOTH {0,1} and {2,3} from colliding v6e masks.
+                orph_mix_sys, orph_mix_dev = _make_mock_pci_vfio(
+                    root / "r6_orph_0076_vis",
+                    devices=[
+                        {
+                            "bdf": "0000:00:04.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0076",
+                            "driver": "vfio-pci",
+                            "iommu_group": "0",
+                            "numa_node": "0",
+                            "chip_id": "1",
+                        },
+                        {
+                            "bdf": "0000:80:00.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x006f",
+                            "driver": "vfio-pci",
+                            "iommu_group": "1",
+                            "numa_node": "1",
+                            "chip_id": "2",
+                        },
+                        {
+                            "bdf": "0000:80:01.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x006f",
+                            "driver": "vfio-pci",
+                            "iommu_group": "2",
+                            "numa_node": "1",
+                            "chip_id": "3",
+                        },
+                    ],
+                    create_vfio_nodes=["0", "1", "2"],
+                )
+                om_c, _ = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=orph_mix_sys, dev_root=orph_mix_dev
+                )
+                om_phys = freetpu_cdi._map_physical_chip_indices(om_c)
+                self.assertIsNone(
+                    freetpu_cdi._resolve_verified_visibility_ordinals(om_c[1:], om_c, om_phys)
+                )
+
+                # R6-9: Legacy mixed-gen spec listing 'tpu7x,v5e' with departed v5e preserves 4x1-fn Ironwood.
+                lmix_sys, lmix_dev = _make_mock_pci_vfio(
+                    root / "r6_leg_mixed_tpu7x_v5e",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                        }
+                        for i in range(4)
+                    ],
+                    create_vfio_nodes=["0", "1", "2", "3"],
+                )
+                lmix_c, lmix_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=lmix_sys, dev_root=lmix_dev
+                )
+                self.assertEqual(
+                    freetpu_cdi._resolve_tpu7x_pci_functions_per_chip(
+                        lmix_c,
+                        observed_domain_bdfs={
+                            ("numa", 0, "0000:00"): {
+                                "0000:00:04.0",
+                                "0000:00:05.0",
+                                "0000:00:06.0",
+                                "0000:00:07.0",
+                                "0000:00:08.0",
+                            }
+                        },
+                        observed_bdf_generations={},
+                        spec_generations=["tpu7x", "v5e"],
+                    ),
+                    1,
+                )
+
+                # R6-10: CDI rejects out-of-range and non-ASCII chip IDs symmetrically with exporter.
+                bad_id_sys, bad_id_dev = _make_mock_pci_vfio(
+                    root / "r6_bad_id_sys",
+                    devices=[
+                        {
+                            "bdf": "0000:00:04.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": "0",
+                            "chip_id": "65536",
+                        }
+                    ],
+                    create_vfio_nodes=["0"],
+                )
+                bi_c, _ = freetpu_cdi.discover_tpu_chips(sysfs_root=bad_id_sys, dev_root=bad_id_dev)
+                self.assertIsNone(bi_c[0].runtime_chip_id)
+                for bad_map in ('{"0000:00:04.0": "１２"}', '{"0000:00:04.0": 65536}'):
+                    with self.assertRaises(ValueError):
+                        freetpu_cdi._load_chip_id_map(bad_map)
+
+                # R7-1: Upgrading legacy `origin/main` 4 x 1-fn 0x0075 spec promotes to 1-fn (chip-count=4).
+                upg_sys, upg_dev = _make_mock_pci_vfio(
+                    root / "r7_upgrade_legacy_4x1fn",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                        }
+                        for i in range(4)
+                    ],
+                    create_vfio_nodes=["0", "1", "2", "3"],
+                )
+                upg_spec_path = root / "r7_upgrade_legacy.json"
+                legacy_1fn_spec = {
+                    "cdiVersion": "0.6.0",
+                    "kind": "freetpu.dev/tpu",
+                    "annotations": {"freetpu.dev/generated-by": "freetpu-cdi"},
+                    "containerEdits": {},
+                    "devices": [
+                        {
+                            "name": f"pci-0000-00-0{4 + i:x}-0",
+                            "annotations": {
+                                "freetpu.dev/allocation-unit": "single-chiplet",
+                                "freetpu.dev/pci-bdf": f"0000:00:0{4 + i:x}.0",
+                                "freetpu.dev/generation": "tpu7x",
+                            },
+                            "containerEdits": {},
+                        }
+                        for i in range(4)
+                    ]
+                    + [
+                        {
+                            "name": "all",
+                            "annotations": {
+                                "freetpu.dev/allocation-unit": "all-devices",
+                                "freetpu.dev/chip-count": "0",
+                                "freetpu.dev/pci-function-count": "4",
+                                "freetpu.dev/incomplete-pci-functions": "4",
+                                "freetpu.dev/pci-bdfs": "0000:00:04.0,0000:00:05.0,0000:00:06.0,0000:00:07.0",
+                                "freetpu.dev/generations": "tpu7x",
+                            },
+                            "containerEdits": {},
+                        }
+                    ],
+                }
+                upg_spec_path.write_text(json.dumps(legacy_1fn_spec), encoding="utf-8")
+                self.assertEqual(
+                    freetpu_cdi.main(
+                        [
+                            "generate",
+                            "--output",
+                            str(upg_spec_path),
+                            "--sysfs-root",
+                            str(upg_sys),
+                            "--dev-root",
+                            str(upg_dev),
+                        ]
+                    ),
+                    0,
+                )
+                upgraded = json.loads(upg_spec_path.read_text(encoding="utf-8"))
+                self.assertEqual(upgraded["annotations"]["freetpu.dev/tpu7x-pci-functions-per-chip"], "1")
+                self.assertEqual(
+                    next(d for d in upgraded["devices"] if d["name"] == "all")["annotations"][
+                        "freetpu.dev/chip-count"
+                    ],
+                    "4",
+                )
+
+                # R7-2: 0x0076 slot [8, missing] reserves {8, 9, 16, 17} so colocated v6e 9 withholds visibility.
+                miss_sib_sys, miss_sib_dev = _make_mock_pci_vfio(
+                    root / "r7_missing_sib_id",
+                    devices=[
+                        {
+                            "bdf": "0000:00:04.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0076",
+                            "driver": "vfio-pci",
+                            "iommu_group": "0",
+                            "chip_id": "8",
+                        },
+                        {
+                            "bdf": "0000:00:04.1",
+                            "vendor": "0x1ae0",
+                            "device": "0x0076",
+                            "driver": "vfio-pci",
+                            "iommu_group": "1",
+                        },
+                        {
+                            "bdf": "0000:80:00.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x006f",
+                            "driver": "vfio-pci",
+                            "iommu_group": "2",
+                            "chip_id": "9",
+                        },
+                    ],
+                    create_vfio_nodes=["0", "1", "2"],
+                )
+                ms_c, ms_ctrl = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=miss_sib_sys, dev_root=miss_sib_dev
+                )
+                ms_phys = freetpu_cdi._map_physical_chip_indices(ms_c)
+                self.assertIsNone(
+                    freetpu_cdi._resolve_verified_visibility_ordinals([ms_c[2]], ms_c, ms_phys)
+                )
+
+                # R7-3: Partially overlapping selectors ({A,B} vs {B,C}) with disjoint chip masks fail confirmed verification.
+                ov_sys, ov_dev = _make_mock_pci_vfio(
+                    root / "r7_partial_overlap_sel",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x006f",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                        }
+                        for i in range(3)
+                    ],
+                    create_vfio_nodes=["0", "1", "2"],
+                )
+                ov_c, ov_ctrl = freetpu_cdi.discover_tpu_chips(sysfs_root=ov_sys, dev_root=ov_dev)
+                ov_spec = freetpu_cdi.build_cdi_spec(ov_c, ov_ctrl)
+                ov_spec["devices"].extend(
+                    [
+                        {
+                            "name": "sel-ab",
+                            "annotations": {
+                                "freetpu.dev/allocation-unit": "slice",
+                                "freetpu.dev/chip-count": "2",
+                                "freetpu.dev/chip-id-source": "chip-id-map",
+                                "freetpu.dev/pci-bdfs": "0000:00:04.0,0000:00:05.0",
+                                "freetpu.dev/generations": "v6e",
+                            },
+                            "containerEdits": {
+                                "deviceNodes": [
+                                    {"path": ov_c[0].vfio_container_path, "hostPath": str(ov_c[0].vfio_host_path)},
+                                    {"path": ov_c[1].vfio_container_path, "hostPath": str(ov_c[1].vfio_host_path)},
+                                ],
+                                "env": ["TPU_VISIBLE_CHIPS=0,1", "TPU_VISIBLE_DEVICES=0,1"],
+                            },
+                        },
+                        {
+                            "name": "sel-bc",
+                            "annotations": {
+                                "freetpu.dev/allocation-unit": "slice",
+                                "freetpu.dev/chip-count": "2",
+                                "freetpu.dev/chip-id-source": "chip-id-map",
+                                "freetpu.dev/pci-bdfs": "0000:00:05.0,0000:00:06.0",
+                                "freetpu.dev/generations": "v6e",
+                            },
+                            "containerEdits": {
+                                "deviceNodes": [
+                                    {"path": ov_c[1].vfio_container_path, "hostPath": str(ov_c[1].vfio_host_path)},
+                                    {"path": ov_c[2].vfio_container_path, "hostPath": str(ov_c[2].vfio_host_path)},
+                                ],
+                                "env": ["TPU_VISIBLE_CHIPS=2,3", "TPU_VISIBLE_DEVICES=2,3"],
+                            },
+                        },
+                    ]
+                )
+                ov_conf, _ov_unv = freetpu_cdi._verify_spec_against_host_detailed(
+                    ov_spec, sysfs_root=ov_sys, dev_root=ov_dev
+                )
+                self.assertTrue(any("conflicting visible ordinal assumptions" in e for e in ov_conf))
+
+                # R7-4: Legacy mixed-gen aggregate annotation ("tpu7x,v5e") survives generate & sync on same boot when v5e departs.
+                lmg_spec_path = root / "r7_legacy_mixed_gen.json"
+                lmg_spec_path.write_text(
+                    json.dumps(
+                        {
+                            "cdiVersion": "0.6.0",
+                            "kind": "freetpu.dev/tpu",
+                            "annotations": {
+                                "freetpu.dev/generated-by": "freetpu-cdi",
+                                "freetpu.dev/boot-id": "boot-r7-4",
+                            },
+                            "containerEdits": {},
+                            "devices": [
+                                {
+                                    "name": "all",
+                                    "annotations": {
+                                        "freetpu.dev/allocation-unit": "all-devices",
+                                        "freetpu.dev/pci-bdfs": "0000:00:04.0,0000:00:05.0,0000:00:06.0,0000:00:07.0,0000:00:08.0",
+                                        "freetpu.dev/generations": "tpu7x,v5e",
+                                    },
+                                    "containerEdits": {},
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(freetpu_cdi, "_read_host_boot_id", return_value="boot-r7-4"):
+                    self.assertEqual(
+                        freetpu_cdi.main(
+                            [
+                                "generate",
+                                "--output",
+                                str(lmg_spec_path),
+                                "--sysfs-root",
+                                str(lmix_sys),
+                                "--dev-root",
+                                str(lmix_dev),
+                            ]
+                        ),
+                        0,
+                    )
+                    lmg_out1 = json.loads(lmg_spec_path.read_text(encoding="utf-8"))
+                    self.assertEqual(lmg_out1["annotations"]["freetpu.dev/tpu7x-pci-functions-per-chip"], "1")
+                    self.assertEqual(
+                        next(d for d in lmg_out1["devices"] if d["name"] == "all")["annotations"][
+                            "freetpu.dev/chip-count"
+                        ],
+                        "4",
+                    )
+                    self.assertEqual(lmg_out1["annotations"].get("freetpu.dev/observed-generations"), "tpu7x,v5e")
+                    ok_lmg_sync, _ = freetpu_cdi.reconcile_cdi_spec(
+                        lmg_spec_path, sysfs_root=lmix_sys, dev_root=lmix_dev
+                    )
+                    self.assertTrue(ok_lmg_sync)
+                    lmg_out2 = json.loads(lmg_spec_path.read_text(encoding="utf-8"))
+                    self.assertEqual(lmg_out2["annotations"]["freetpu.dev/tpu7x-pci-functions-per-chip"], "1")
+                    self.assertEqual(
+                        next(d for d in lmg_out2["devices"] if d["name"] == "all")["annotations"][
+                            "freetpu.dev/chip-count"
+                        ],
+                        "4",
+                    )
+
+                # R7-5: Unreadable host boot_id rejects stale spec carrying explicit old boot-id.
+                stale_hw_spec = {
+                    "annotations": {
+                        "freetpu.dev/tpu7x-pci-functions-per-chip": "2",
+                        "freetpu.dev/tpu7x-layout-source": "hardware",
+                        "freetpu.dev/boot-id": "boot-old",
+                    }
+                }
+                with mock.patch.object(freetpu_cdi, "_read_host_boot_id", return_value=None):
+                    self.assertFalse(
+                        freetpu_cdi._spec_has_same_boot_hw_tpu7x_two_fn(
+                            stale_hw_spec,
+                            surv_chips,
+                            {("pcie", None, "0000:00"): {"0000:00:04.0", "0000:00:05.0"}},
+                        )
+                    )
+                    self.assertFalse(
+                        freetpu_cdi._spec_matches_current_boot(
+                            stale_hw_spec, require_explicit_when_available=True
+                        )
+                    )
+
+                # R7-6: Host validation accepts valid legacy v2-v3 (0x0027) mask CHIPS=4 DEVICES=8,9.
+                v2_sys, v2_dev = _make_mock_pci_vfio(
+                    root / "r7_v2_mask_valid",
+                    devices=[
+                        {
+                            "bdf": "0000:00:04.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0027",
+                            "driver": "vfio-pci",
+                            "iommu_group": "0",
+                            "chip_id": "4",
+                        },
+                        {
+                            "bdf": "0000:00:04.1",
+                            "vendor": "0x1ae0",
+                            "device": "0x0027",
+                            "driver": "vfio-pci",
+                            "iommu_group": "1",
+                            "chip_id": "4",
+                        },
+                    ],
+                    create_vfio_nodes=["0", "1"],
+                )
+                v2_c, v2_ctrl = freetpu_cdi.discover_tpu_chips(sysfs_root=v2_sys, dev_root=v2_dev)
+                v2_phys = freetpu_cdi._map_physical_chip_indices(v2_c)
+                v2_vis = freetpu_cdi._resolve_verified_visibility_ordinals(v2_c, v2_c, v2_phys)
+                self.assertEqual(v2_vis, ([4], [8, 9]))
+                v2_spec = freetpu_cdi.build_cdi_spec(v2_c, v2_ctrl, single_host_env=False)
+                v2_all_ann = next(d for d in v2_spec["devices"] if d["name"] == "all")["annotations"]
+                v2_spec["devices"].append(
+                    {
+                        "name": "sel-v2",
+                        "annotations": {
+                            "freetpu.dev/allocation-unit": "slice",
+                            "freetpu.dev/chip-count": "1",
+                            "freetpu.dev/pci-bdfs": "0000:00:04.0,0000:00:04.1",
+                            "freetpu.dev/generations": "v2-v3",
+                            "freetpu.dev/vfio-devnums": v2_all_ann["freetpu.dev/vfio-devnums"],
+                        },
+                        "containerEdits": {
+                            "deviceNodes": [
+                                {"path": v2_c[0].vfio_container_path, "hostPath": str(v2_c[0].vfio_host_path)},
+                                {"path": v2_c[1].vfio_container_path, "hostPath": str(v2_c[1].vfio_host_path)},
+                            ],
+                            "env": ["TPU_VISIBLE_CHIPS=4", "TPU_VISIBLE_DEVICES=8,9"],
+                        },
+                    }
+                )
+                self.assertEqual(
+                    freetpu_cdi.verify_spec_against_host(v2_spec, sysfs_root=v2_sys, dev_root=v2_dev),
+                    [],
+                )
+
+                # R7-7: 10 x 0x0075 + custom slice + pci-* singletons collapses cleanly under symmetry + bounded DFS.
+                ten_sys, ten_dev = _make_mock_pci_vfio(
+                    root / "r7_ten_0075",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:{0x10 + i:02x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                        }
+                        for i in range(10)
+                    ],
+                    create_vfio_nodes=[str(i) for i in range(10)],
+                )
+                ten_c, ten_ctrl = freetpu_cdi.discover_tpu_chips(sysfs_root=ten_sys, dev_root=ten_dev)
+                ten_map = {c.pci_bdf: idx // 2 for idx, c in enumerate(ten_c)}
+                ten_spec = freetpu_cdi.build_cdi_spec(ten_c, ten_ctrl, chip_id_map=ten_map)
+                # Inject a partial-bucket 4-fn (2-chip) selector + keep all 10 pci-* singletons so >4096 _bt runs.
+                ten_root_dn = freetpu_cdi._parse_vfio_devnums_annotation(
+                    next(d for d in ten_spec["devices"] if d["name"] == "all")["annotations"][
+                        "freetpu.dev/vfio-devnums"
+                    ]
+                )
+                ten_spec["devices"].append(
+                    {
+                        "name": "sel-ten-4",
+                        "annotations": {
+                            "freetpu.dev/allocation-unit": "slice",
+                            "freetpu.dev/chip-count": "2",
+                            "freetpu.dev/chip-id-source": "chip-id-map",
+                            "freetpu.dev/pci-bdfs": ",".join(c.pci_bdf for c in ten_c[:4]),
+                            "freetpu.dev/generations": "tpu7x",
+                            "freetpu.dev/vfio-devnums": freetpu_cdi._format_vfio_devnums(
+                                [(c.vfio_container_path, ten_root_dn[c.vfio_container_path]) for c in ten_c[:4]]
+                            ),
+                        },
+                        "containerEdits": {
+                            "deviceNodes": [
+                                {"path": c.vfio_container_path, "hostPath": str(c.vfio_host_path)}
+                                for c in ten_c[:4]
+                            ]
+                        },
+                    }
+                )
+                ten_conf, _ten_unv = freetpu_cdi._verify_spec_against_host_detailed(
+                    ten_spec, sysfs_root=ten_sys, dev_root=ten_dev
+                )
+                self.assertEqual(ten_conf, [])
+                # Multi-component host (6 NUMA domains x 2 0x0075 + partial slices + 'all') avoids Cartesian blowup.
+                mc_sys, mc_dev = _make_mock_pci_vfio(
+                    root / "r7_multi_comp_dfs",
+                    devices=[
+                        {
+                            "bdf": f"0000:{0x10 * d:02x}:0{f + 4:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(d * 2 + f),
+                            "numa_node": str(d),
+                        }
+                        for d in range(6)
+                        for f in range(2)
+                    ],
+                    create_vfio_nodes=[str(i) for i in range(12)],
+                )
+                mc_c, mc_ctrl = freetpu_cdi.discover_tpu_chips(sysfs_root=mc_sys, dev_root=mc_dev)
+                mc_map = {c.pci_bdf: idx // 2 for idx, c in enumerate(mc_c)}
+                mc_spec = freetpu_cdi.build_cdi_spec(mc_c, mc_ctrl, chip_id_map=mc_map)
+                mc_conf, _mc_unv = freetpu_cdi._verify_spec_against_host_detailed(
+                    mc_spec, sysfs_root=mc_sys, dev_root=mc_dev
+                )
+                self.assertEqual(mc_conf, [])
+
+                # R8-3: Over-overlapping partial selectors ({A,B} {0,1} vs {B,C} {0,1}) fail confirmed check.
+                over_ov_spec = freetpu_cdi.build_cdi_spec(ov_c, ov_ctrl)
+                over_ov_spec["devices"].extend(
+                    [
+                        {
+                            "name": "over-ab",
+                            "annotations": {
+                                "freetpu.dev/allocation-unit": "slice",
+                                "freetpu.dev/chip-count": "2",
+                                "freetpu.dev/chip-id-source": "chip-id-map",
+                                "freetpu.dev/pci-bdfs": "0000:00:04.0,0000:00:05.0",
+                                "freetpu.dev/generations": "v6e",
+                            },
+                            "containerEdits": {
+                                "deviceNodes": [
+                                    {"path": ov_c[0].vfio_container_path, "hostPath": str(ov_c[0].vfio_host_path)},
+                                    {"path": ov_c[1].vfio_container_path, "hostPath": str(ov_c[1].vfio_host_path)},
+                                ],
+                                "env": ["TPU_VISIBLE_CHIPS=0,1", "TPU_VISIBLE_DEVICES=0,1"],
+                            },
+                        },
+                        {
+                            "name": "over-bc",
+                            "annotations": {
+                                "freetpu.dev/allocation-unit": "slice",
+                                "freetpu.dev/chip-count": "2",
+                                "freetpu.dev/chip-id-source": "chip-id-map",
+                                "freetpu.dev/pci-bdfs": "0000:00:05.0,0000:00:06.0",
+                                "freetpu.dev/generations": "v6e",
+                            },
+                            "containerEdits": {
+                                "deviceNodes": [
+                                    {"path": ov_c[1].vfio_container_path, "hostPath": str(ov_c[1].vfio_host_path)},
+                                    {"path": ov_c[2].vfio_container_path, "hostPath": str(ov_c[2].vfio_host_path)},
+                                ],
+                                "env": ["TPU_VISIBLE_CHIPS=0,1", "TPU_VISIBLE_DEVICES=0,1"],
+                            },
+                        },
+                    ]
+                )
+                over_conf, _over_unv = freetpu_cdi._verify_spec_against_host_detailed(
+                    over_ov_spec, sysfs_root=ov_sys, dev_root=ov_dev
+                )
+                self.assertTrue(any("conflicting visible ordinal assumptions" in e for e in over_conf))
+
+                # R8-5: `validate --check-host` fails non-zero when spec carries explicit boot-id and host boot_id is unreadable.
+                unr_boot_spec = freetpu_cdi.build_cdi_spec(ov_c, ov_ctrl)
+                unr_boot_spec["annotations"]["freetpu.dev/boot-id"] = "boot-old"
+                unr_boot_path = root / "r8_unr_boot.json"
+                unr_boot_path.write_text(json.dumps(unr_boot_spec), encoding="utf-8")
+                with mock.patch.object(freetpu_cdi, "_read_host_boot_id", return_value=None):
+                    rc_unr, _out_u, err_u = _run_cli_inproc(
+                        [
+                            "validate",
+                            str(unr_boot_path),
+                            "--sysfs-root",
+                            str(ov_sys),
+                            "--dev-root",
+                            str(ov_dev),
+                            "--check-host",
+                        ]
+                    )
+                    self.assertNotEqual(rc_unr, 0)
+                    self.assertIn("boot-old", err_u)
+
+                # R8-7: CSP budget exhaustion (15 domains x 2 fns = 32768 global states > 20000) reports unverifiable, not confirmed.
+                exh_sys, exh_dev = _make_mock_pci_vfio(
+                    root / "r8_csp_budget_15d",
+                    devices=[
+                        {
+                            "bdf": f"0000:{0x10 + d:02x}:0{f + 4:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(d * 2 + f),
+                            "numa_node": str(d),
+                        }
+                        for d in range(15)
+                        for f in range(2)
+                    ],
+                    create_vfio_nodes=[str(i) for i in range(30)],
+                )
+                exh_c, exh_ctrl = freetpu_cdi.discover_tpu_chips(sysfs_root=exh_sys, dev_root=exh_dev)
+                exh_map = {c.pci_bdf: idx // 2 for idx, c in enumerate(exh_c)}
+                exh_spec = freetpu_cdi.build_cdi_spec(exh_c, exh_ctrl, chip_id_map=exh_map)
+                # Keep `all` and `pci-*` (removing per-domain slices so global product = 2^15 > 20000).
+                exh_spec["devices"] = [
+                    d
+                    for d in exh_spec["devices"]
+                    if d["name"].startswith("pci-") or d["name"] == "all"
+                ]
+                self.assertEqual(
+                    freetpu_cdi.verify_spec_against_host(
+                        exh_spec, sysfs_root=exh_sys, dev_root=exh_dev, chip_id_map=exh_map
+                    ),
+                    [],
+                )
+                exh_conf, exh_unv = freetpu_cdi._verify_spec_against_host_detailed(
+                    exh_spec, sysfs_root=exh_sys, dev_root=exh_dev
+                )
+                self.assertEqual(exh_conf, [])
+                self.assertTrue(any("exceeded search budget" in u for u in exh_unv))
+
+                # R8-sameboot: 4 separate-slot 0x0075 functions (0,0,1,1) -> sync -> strip chip_ids -> standalone validate passes.
+                sb4_sys, sb4_dev = _make_mock_pci_vfio(
+                    root / "r8_sameboot_strip_cids",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                            "chip_id": str(i // 2),
+                        }
+                        for i in range(4)
+                    ],
+                    create_vfio_nodes=["0", "1", "2", "3"],
+                )
+                sb4_spec_path = root / "r8_sb4_sync.json"
+                with mock.patch.object(freetpu_cdi, "_read_host_boot_id", return_value="boot-sb4"):
+                    ok_sb1, _ = freetpu_cdi.reconcile_cdi_spec(
+                        sb4_spec_path, sysfs_root=sb4_sys, dev_root=sb4_dev
+                    )
+                    self.assertTrue(ok_sb1)
+                    for i in range(4):
+                        cid_f = sb4_sys / "bus" / "pci" / "devices" / f"0000:00:0{4 + i:x}.0" / "chip_id"
+                        cid_f.unlink()
+                    ok_sb2, _ = freetpu_cdi.reconcile_cdi_spec(
+                        sb4_spec_path, sysfs_root=sb4_sys, dev_root=sb4_dev
+                    )
+                    self.assertTrue(ok_sb2)
+                    sb4_conf, sb4_unv = freetpu_cdi._verify_spec_against_host_detailed(
+                        json.loads(sb4_spec_path.read_text(encoding="utf-8")),
+                        sysfs_root=sb4_sys,
+                        dev_root=sb4_dev,
+                    )
+                    self.assertEqual(sb4_conf, [])
+                    self.assertEqual(sb4_unv, [])
+
+                # R9-1: forged/missing `boot-id` + stripped live sysfs `chip_id`s on 4 separate-slot
+                # `0x0075` functions must NOT pass standalone `validate --check-host` as 2-fn.
+                r9_1_sys, r9_1_dev = _make_mock_pci_vfio(
+                    root / "r9_1_missing_boot_id",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                            "chip_id": str(i // 2),
+                        }
+                        for i in range(4)
+                    ],
+                    create_vfio_nodes=["0", "1", "2", "3"],
+                )
+                with mock.patch.object(freetpu_cdi, "_read_host_boot_id", return_value=None):
+                    r9_1_chips, r9_1_cn = freetpu_cdi.discover_tpu_chips(
+                        sysfs_root=r9_1_sys, dev_root=r9_1_dev
+                    )
+                    r9_1_spec = freetpu_cdi.build_cdi_spec(
+                        r9_1_chips, r9_1_cn, single_host_env=True
+                    )
+                    self.assertEqual(
+                        r9_1_spec["annotations"].get("freetpu.dev/tpu7x-pci-functions-per-chip"),
+                        "2",
+                    )
+                    r9_1_spec["annotations"].pop("freetpu.dev/boot-id", None)
+                    for i in range(4):
+                        (
+                            r9_1_sys / "bus" / "pci" / "devices" / f"0000:00:0{4 + i:x}.0" / "chip_id"
+                        ).unlink()
+                    r9_1_path = root / "r9_1_forged.json"
+                    r9_1_path.write_text(json.dumps(r9_1_spec, indent=2), encoding="utf-8")
+                    self.assertNotEqual(
+                        freetpu_cdi.verify_spec_against_host(
+                            r9_1_spec, sysfs_root=r9_1_sys, dev_root=r9_1_dev
+                        ),
+                        [],
+                    )
+                    self.assertNotEqual(
+                        freetpu_cdi.main(
+                            [
+                                "validate",
+                                str(r9_1_path),
+                                "--sysfs-root",
+                                str(r9_1_sys),
+                                "--dev-root",
+                                str(r9_1_dev),
+                                "--check-host",
+                            ]
+                        ),
+                        0,
+                    )
+
+                # R9-2: 3 proved 2-fn `0x0076` packages A={04.0,04.1}, B={05.0,05.1}, C={06.0,06.1}
+                # with selectors {A,B} and {B,C} both claiming CHIPS=0,1 must fail pairwise
+                # partial-overlap package bounds (B can hold at most 1 complete 2-fn package).
+                r9_2_sys, r9_2_dev = _make_mock_pci_vfio(
+                    root / "r9_2_two_fn_overlap",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + pkg:x}.{fn}",
+                            "vendor": "0x1ae0",
+                            "device": "0x0076",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(pkg * 2 + fn),
+                            "numa_node": "0",
+                            "chip_id": str(pkg),
+                        }
+                        for pkg in range(3)
+                        for fn in range(2)
+                    ],
+                    create_vfio_nodes=[str(i) for i in range(6)],
+                )
+                r9_2_chips, r9_2_cn = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=r9_2_sys, dev_root=r9_2_dev
+                )
+                r9_2_spec = freetpu_cdi.build_cdi_spec(r9_2_chips, r9_2_cn, single_host_env=True)
+                r9_2_by_bdf_nodes = {}
+                for d in r9_2_spec["devices"]:
+                    if d["name"].startswith("pci-"):
+                        r9_2_by_bdf_nodes[d["annotations"]["freetpu.dev/pci-bdf"]] = d[
+                            "containerEdits"
+                        ]["deviceNodes"]
+                for sel_name, bdf_list in (
+                    ("sel-ab", ["0000:00:04.0", "0000:00:04.1", "0000:00:05.0", "0000:00:05.1"]),
+                    ("sel-bc", ["0000:00:05.0", "0000:00:05.1", "0000:00:06.0", "0000:00:06.1"]),
+                ):
+                    r9_2_spec["devices"].append(
+                        {
+                            "name": sel_name,
+                            "annotations": {
+                                "freetpu.dev/chip-count": "2",
+                                "freetpu.dev/pci-bdfs": ",".join(bdf_list),
+                                "freetpu.dev/chiplets-per-pkg": "2",
+                            },
+                            "containerEdits": {
+                                "deviceNodes": [
+                                    node
+                                    for b in bdf_list
+                                    for node in r9_2_by_bdf_nodes[b]
+                                ],
+                                "env": [
+                                    "TPU_VISIBLE_CHIPS=0,1",
+                                    "TPU_VISIBLE_DEVICES=0,1,2,3",
+                                ],
+                            },
+                        }
+                    )
+                r9_2_conf, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    r9_2_spec, sysfs_root=r9_2_sys, dev_root=r9_2_dev
+                )
+                self.assertTrue(
+                    any(
+                        "conflicting visible ordinal assumptions between selectors 'sel-ab' and 'sel-bc'"
+                        in e
+                        for e in r9_2_conf
+                    ),
+                    r9_2_conf,
+                )
+
+                # R9-3: 3 v6e chips A,B,C with multi-selector global impossibilities:
+                # 1) 4 distinct ordinals AB->{0,1}, BC->{0,2}, AC->{0,3} across 3 chips;
+                # 2) 3 ordinals AB->{0,1}, BC->{0,1}, AC->{0,2} (Hall bottleneck on B).
+                r9_3_sys, r9_3_dev = _make_mock_pci_vfio(
+                    root / "r9_3_kuhn_v6e",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x006f",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                        }
+                        for i in range(3)
+                    ],
+                    create_vfio_nodes=["0", "1", "2"],
+                )
+                r9_3_chips, r9_3_cn = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=r9_3_sys, dev_root=r9_3_dev
+                )
+                r9_3_base = freetpu_cdi.build_cdi_spec(r9_3_chips, r9_3_cn, single_host_env=True)
+                r9_3_nodes = {
+                    d["annotations"]["freetpu.dev/pci-bdf"]: d["containerEdits"]["deviceNodes"]
+                    for d in r9_3_base["devices"]
+                    if d["name"].startswith("pci-")
+                }
+                for vis_triples in (
+                    (("sel-ab", ["0000:00:04.0", "0000:00:05.0"], "0,1"), ("sel-bc", ["0000:00:05.0", "0000:00:06.0"], "0,2"), ("sel-ac", ["0000:00:04.0", "0000:00:06.0"], "0,3")),
+                    (("sel-ab", ["0000:00:04.0", "0000:00:05.0"], "0,1"), ("sel-bc", ["0000:00:05.0", "0000:00:06.0"], "0,1"), ("sel-ac", ["0000:00:04.0", "0000:00:06.0"], "0,2")),
+                ):
+                    r9_3_spec = copy.deepcopy(r9_3_base)
+                    for sel_name, bdf_list, vis_str in vis_triples:
+                        r9_3_spec["devices"].append(
+                            {
+                                "name": sel_name,
+                                "annotations": {
+                                    "freetpu.dev/chip-count": "2",
+                                    "freetpu.dev/pci-bdfs": ",".join(bdf_list),
+                                },
+                                "containerEdits": {
+                                    "deviceNodes": [
+                                        node
+                                        for b in bdf_list
+                                        for node in r9_3_nodes[b]
+                                    ],
+                                    "env": [
+                                        f"TPU_VISIBLE_CHIPS={vis_str}",
+                                        f"TPU_VISIBLE_DEVICES={vis_str}",
+                                    ],
+                                },
+                            }
+                        )
+                    r9_3_conf, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                        r9_3_spec, sysfs_root=r9_3_sys, dev_root=r9_3_dev
+                    )
+                    self.assertTrue(
+                        any("valid multi-selector assignment" in e for e in r9_3_conf),
+                        (vis_triples, r9_3_conf),
+                    )
+
+                # R9-7: root `tpu7x-pci-functions-per-chip: "1"` rejected on proved `0x0076` pair,
+                # and mixed-gen `all` selector rejects `chiplets-per-pkg` / `hbm-gib-per-logical-device`.
+                r9_7_root_bad = freetpu_cdi.build_cdi_spec(r9_2_chips[:2], r9_2_cn, single_host_env=True)
+                r9_7_root_bad["annotations"]["freetpu.dev/tpu7x-pci-functions-per-chip"] = "1"
+                r9_7_root_conf, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    r9_7_root_bad, sysfs_root=r9_2_sys, dev_root=r9_2_dev
+                )
+                self.assertTrue(
+                    any("tpu7x-pci-functions-per-chip" in e for e in r9_7_root_conf),
+                    r9_7_root_conf,
+                )
+
+                r9_7_mix_sys, r9_7_mix_dev = _make_mock_pci_vfio(
+                    root / "r9_7_mixed_meta",
+                    devices=[
+                        {
+                            "bdf": "0000:00:04.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x006f",
+                            "driver": "vfio-pci",
+                            "iommu_group": "0",
+                            "numa_node": "0",
+                        },
+                        {
+                            "bdf": "0000:00:05.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0076",
+                            "driver": "vfio-pci",
+                            "iommu_group": "1",
+                            "numa_node": "0",
+                            "chip_id": "0",
+                        },
+                        {
+                            "bdf": "0000:00:05.1",
+                            "vendor": "0x1ae0",
+                            "device": "0x0076",
+                            "driver": "vfio-pci",
+                            "iommu_group": "2",
+                            "numa_node": "0",
+                            "chip_id": "0",
+                        },
+                    ],
+                    create_vfio_nodes=["0", "1", "2"],
+                )
+                r9_7_mix_chips, r9_7_mix_cn = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=r9_7_mix_sys, dev_root=r9_7_mix_dev
+                )
+                r9_7_mix_spec = freetpu_cdi.build_cdi_spec(
+                    r9_7_mix_chips, r9_7_mix_cn, single_host_env=True
+                )
+                r9_7_all = next(d for d in r9_7_mix_spec["devices"] if d["name"] == "all")
+                r9_7_all["annotations"]["freetpu.dev/chiplets-per-pkg"] = "999"
+                r9_7_all["annotations"]["freetpu.dev/hbm-gib-per-logical-device"] = "999"
+                r9_7_mix_conf, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    r9_7_mix_spec, sysfs_root=r9_7_mix_sys, dev_root=r9_7_mix_dev
+                )
+                self.assertTrue(
+                    any("freetpu.dev/chiplets-per-pkg" in e for e in r9_7_mix_conf)
+                    and any("freetpu.dev/hbm-gib-per-logical-device" in e for e in r9_7_mix_conf),
+                    r9_7_mix_conf,
+                )
+
+                # Round-10 regressions:
+                # R10-1: `reconcile_cdi_spec`, `generate`, and `sync` must NOT republish 2-fn disk history
+                # without a matching boot_id when live `chip_id`s are removed and host boot_id is None.
+                r10_1_sys, r10_1_dev = _make_mock_pci_vfio(
+                    root / "r10_1_reconcile_noboot",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                            "chip_id": str(i // 2),
+                        }
+                        for i in range(4)
+                    ],
+                    create_vfio_nodes=["0", "1", "2", "3"],
+                )
+                r10_1_path = root / "r10_1_spec.json"
+                with mock.patch.object(freetpu_cdi, "_read_host_boot_id", return_value=None):
+                    ok_10_1a, msg_10_1a = freetpu_cdi.reconcile_cdi_spec(
+                        r10_1_path, sysfs_root=r10_1_sys, dev_root=r10_1_dev, single_host_env=True
+                    )
+                    self.assertTrue(ok_10_1a, msg_10_1a)
+                    s10_1a = json.loads(r10_1_path.read_text(encoding="utf-8"))
+                    self.assertNotIn("freetpu.dev/boot-id", s10_1a["annotations"])
+                    self.assertEqual(
+                        s10_1a["annotations"].get("freetpu.dev/tpu7x-pci-functions-per-chip"),
+                        "2",
+                    )
+                    for i in range(4):
+                        (
+                            r10_1_sys / "bus" / "pci" / "devices" / f"0000:00:0{4 + i:x}.0" / "chip_id"
+                        ).unlink()
+                    ok_10_1b, msg_10_1b = freetpu_cdi.reconcile_cdi_spec(
+                        r10_1_path, sysfs_root=r10_1_sys, dev_root=r10_1_dev, single_host_env=True
+                    )
+                    self.assertTrue(ok_10_1b, msg_10_1b)
+                    s10_1b = json.loads(r10_1_path.read_text(encoding="utf-8"))
+                    self.assertEqual(
+                        s10_1b["annotations"].get("freetpu.dev/tpu7x-pci-functions-per-chip"),
+                        "1",
+                    )
+                    s10_1b_all = next(d for d in s10_1b["devices"] if d["name"] == "all")
+                    self.assertEqual(s10_1b_all["annotations"].get("freetpu.dev/chip-count"), "4")
+
+                # R10-4: Contradictory disk/spec history (`0000:00:04.1` observed without matching boot_id)
+                # flags unverifiable history on standalone `validate --check-host` (non-zero exit).
+                r10_4_sys, r10_4_dev = _make_mock_pci_vfio(
+                    root / "r10_4_contra_hist",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                            "chip_id": str(i),
+                        }
+                        for i in range(4)
+                    ],
+                    create_vfio_nodes=["0", "1", "2", "3"],
+                )
+                with mock.patch.object(freetpu_cdi, "_read_host_boot_id", return_value=None):
+                    r10_4_c, r10_4_cn = freetpu_cdi.discover_tpu_chips(
+                        sysfs_root=r10_4_sys, dev_root=r10_4_dev
+                    )
+                    r10_4_spec = freetpu_cdi.build_cdi_spec(
+                        r10_4_c, r10_4_cn, single_host_env=True
+                    )
+                    r10_4_spec["annotations"].pop("freetpu.dev/boot-id", None)
+                    r10_4_spec["annotations"]["freetpu.dev/observed-domain-bdfs"] = (
+                        r10_4_spec["annotations"]["freetpu.dev/observed-domain-bdfs"]
+                        + ",0000:00:04.1"
+                    )
+                    r10_4_spec["annotations"]["freetpu.dev/observed-bdf-generations"] = (
+                        r10_4_spec["annotations"]["freetpu.dev/observed-bdf-generations"]
+                        + ";0000:00:04.1=tpu7x"
+                    )
+                    r10_4_conf, r10_4_unv = freetpu_cdi._verify_spec_against_host_detailed(
+                        r10_4_spec, sysfs_root=r10_4_sys, dev_root=r10_4_dev
+                    )
+                    self.assertEqual(r10_4_conf, [])
+                    self.assertTrue(any("boot_id" in u for u in r10_4_unv), r10_4_unv)
+                with mock.patch.object(freetpu_cdi, "_read_host_boot_id", return_value="boot-readable"):
+                    r10_4_conf_r, r10_4_unv_r = freetpu_cdi._verify_spec_against_host_detailed(
+                        r10_4_spec, sysfs_root=r10_4_sys, dev_root=r10_4_dev
+                    )
+                    self.assertEqual(r10_4_conf_r, [])
+                    self.assertTrue(any("boot_id" in u for u in r10_4_unv_r), r10_4_unv_r)
+
+                # R10-5: Root `chip-id-map` + `tpu7x-pci-functions-per-chip="2"` with 1-fn selectors
+                # produces a confirmed contradiction (and unverifiable root warning) when map omitted.
+                r10_5_sys, r10_5_dev = _make_mock_pci_vfio(
+                    root / "r10_5_root_vs_selectors",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                        }
+                        for i in range(4)
+                    ],
+                    create_vfio_nodes=["0", "1", "2", "3"],
+                )
+                r10_5_c, r10_5_cn = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=r10_5_sys, dev_root=r10_5_dev
+                )
+                r10_5_spec = freetpu_cdi.build_cdi_spec(r10_5_c, r10_5_cn, single_host_env=True)
+                r10_5_spec["annotations"]["freetpu.dev/tpu7x-layout-source"] = "chip-id-map"
+                r10_5_spec["annotations"]["freetpu.dev/tpu7x-pci-functions-per-chip"] = "2"
+                r10_5_conf, r10_5_unv = freetpu_cdi._verify_spec_against_host_detailed(
+                    r10_5_spec, sysfs_root=r10_5_sys, dev_root=r10_5_dev
+                )
+                self.assertTrue(len(r10_5_conf) > 0, r10_5_conf)
+                self.assertTrue(len(r10_5_unv) > 0, r10_5_unv)
+
+                # R10-9: Composable `pci-*` / `group-pci-*` reject topology env overrides and
+                # custom selectors validate injected topology env overrides against live scope.
+                r10_9_sys, r10_9_dev = _make_mock_pci_vfio(
+                    root / "r10_9_topo_env_guards",
+                    devices=[
+                        {
+                            "bdf": "0000:00:04.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x006f",
+                            "driver": "vfio-pci",
+                            "iommu_group": "0",
+                            "numa_node": "0",
+                        }
+                    ],
+                    create_vfio_nodes=["0"],
+                )
+                r10_9_c, r10_9_cn = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=r10_9_sys, dev_root=r10_9_dev
+                )
+                r10_9_pci_spec = freetpu_cdi.build_cdi_spec(
+                    r10_9_c, r10_9_cn, single_host_env=True
+                )
+                r10_9_pci = next(d for d in r10_9_pci_spec["devices"] if d["name"].startswith("pci-"))
+                r10_9_pci["containerEdits"]["env"].extend(
+                    ["TPU_CHIPS_PER_HOST_BOUNDS=9,9,9", "TPU_ACCELERATOR_TYPE=tpu7x-4t"]
+                )
+                r10_9_pci_conf, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    r10_9_pci_spec, sysfs_root=r10_9_sys, dev_root=r10_9_dev
+                )
+                self.assertTrue(
+                    any("TPU_CHIPS_PER_HOST_BOUNDS" in e for e in r10_9_pci_conf)
+                    and any("TPU_ACCELERATOR_TYPE" in e for e in r10_9_pci_conf),
+                    r10_9_pci_conf,
+                )
+
+                r10_9_cust_spec = freetpu_cdi.build_cdi_spec(
+                    r10_9_c, r10_9_cn, single_host_env=True
+                )
+                r10_9_cust_spec["devices"].append(
+                    {
+                        "name": "sel-custom",
+                        "annotations": {
+                            "freetpu.dev/chip-count": "1",
+                            "freetpu.dev/pci-bdfs": "0000:00:04.0",
+                        },
+                        "containerEdits": {
+                            "deviceNodes": list(r10_9_pci["containerEdits"]["deviceNodes"]),
+                            "env": [
+                                "TPU_CHIPS_PER_HOST_BOUNDS=9,9,9",
+                                "TPU_ACCELERATOR_TYPE=tpu7x-4t",
+                            ],
+                        },
+                    }
+                )
+                r10_9_cust_conf, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    r10_9_cust_spec, sysfs_root=r10_9_sys, dev_root=r10_9_dev
+                )
+                self.assertTrue(
+                    any("TPU_CHIPS_PER_HOST_BOUNDS" in e for e in r10_9_cust_conf)
+                    and any("TPU_ACCELERATOR_TYPE" in e for e in r10_9_cust_conf),
+                    r10_9_cust_conf,
+                )
+
+                # R10-10: Changing live PCI device ID / generation (v4 0x005e -> v6e 0x006f) at
+                # the same BDF and VFIO group fails host validation cleanly.
+                r10_10_sys, r10_10_dev = _make_mock_pci_vfio(
+                    root / "r10_10_gen_swap",
+                    devices=[
+                        {
+                            "bdf": "0000:00:04.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x005e",
+                            "driver": "vfio-pci",
+                            "iommu_group": "0",
+                            "numa_node": "0",
+                        }
+                    ],
+                    create_vfio_nodes=["0"],
+                )
+                r10_10_c, r10_10_cn = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=r10_10_sys, dev_root=r10_10_dev
+                )
+                r10_10_spec = freetpu_cdi.build_cdi_spec(
+                    r10_10_c, r10_10_cn, single_host_env=True
+                )
+                (r10_10_sys / "bus" / "pci" / "devices" / "0000:00:04.0" / "device").write_text(
+                    "0x006f\n", encoding="utf-8"
+                )
+                r10_10_conf, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    r10_10_spec, sysfs_root=r10_10_sys, dev_root=r10_10_dev
+                )
+                self.assertTrue(
+                    any("device-id" in e for e in r10_10_conf)
+                    and any("generation" in e for e in r10_10_conf)
+                    and any("generations" in e for e in r10_10_conf),
+                    r10_10_conf,
+                )
+
+                # Round-11 regressions:
+                # R11-1: Boot-unverified disk history (`0000:00:04.1` and 5-dev v6e) ignored by `sync` first tick.
+                r11_1_sys, r11_1_dev = _make_mock_pci_vfio(
+                    root / "r11_1_sync_disk_noboot",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                        }
+                        for i in range(4)
+                    ]
+                    + [
+                        {
+                            "bdf": "0000:00:04.1",
+                            "vendor": "0x1ae0",
+                            "device": "0x0075",
+                            "driver": "vfio-pci",
+                            "iommu_group": "4",
+                            "numa_node": "0",
+                        }
+                    ],
+                    create_vfio_nodes=[str(i) for i in range(5)],
+                )
+                r11_1_path = root / "r11_1_sync.json"
+                with mock.patch.object(freetpu_cdi, "_read_host_boot_id", return_value=None):
+                    rc_11_1, _o11, err_11_1 = _run_cli_inproc(
+                        [
+                            "generate",
+                            "--output",
+                            str(r11_1_path),
+                            "--single-host-env",
+                            "--sysfs-root",
+                            str(r11_1_sys),
+                            "--dev-root",
+                            str(r11_1_dev),
+                        ]
+                    )
+                    self.assertEqual(rc_11_1, 0, err_11_1)
+                    shutil.rmtree(r11_1_sys / "bus" / "pci" / "devices" / "0000:00:04.1")
+                    (r11_1_dev / "vfio" / "4").unlink()
+                    r11_sigs: dict[int, object] = {}
+                    r11_sleeps = [0]
+
+                    def _r11_sig(signum: int, handler: object) -> None:
+                        r11_sigs[signum] = handler
+
+                    def _r11_sleep(_secs: float) -> None:
+                        r11_sleeps[0] += 1
+                        h = r11_sigs.get(freetpu_cdi.signal.SIGTERM)
+                        if callable(h):
+                            h(freetpu_cdi.signal.SIGTERM, None)
+
+                    with (
+                        mock.patch.object(freetpu_cdi.signal, "signal", side_effect=_r11_sig),
+                        mock.patch.object(freetpu_cdi.time, "sleep", side_effect=_r11_sleep),
+                    ):
+                        rc_11_s, _os, err_11_s = _run_cli_inproc(
+                            [
+                                "sync",
+                                "--interval",
+                                "1",
+                                "--output",
+                                str(r11_1_path),
+                                "--single-host-env",
+                                "--sysfs-root",
+                                str(r11_1_sys),
+                                "--dev-root",
+                                str(r11_1_dev),
+                            ]
+                        )
+                    self.assertEqual(rc_11_s, 0, err_11_s)
+                    s11_1 = json.loads(r11_1_path.read_text(encoding="utf-8"))
+                    self.assertEqual(
+                        s11_1["annotations"].get("freetpu.dev/tpu7x-pci-functions-per-chip"),
+                        "1",
+                    )
+                    self.assertEqual(
+                        next(d for d in s11_1["devices"] if d["name"] == "all")["annotations"].get(
+                            "freetpu.dev/chip-count"
+                        ),
+                        "4",
+                    )
+
+                r11_v6_sys, r11_v6_dev = _make_mock_pci_vfio(
+                    root / "r11_1_v6e5_noboot",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x006f",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                        }
+                        for i in range(5)
+                    ],
+                    create_vfio_nodes=[str(i) for i in range(5)],
+                )
+                r11_v6_path = root / "r11_1_v6e.json"
+                with mock.patch.object(freetpu_cdi, "_read_host_boot_id", return_value=None):
+                    self.assertEqual(
+                        freetpu_cdi.main(
+                            [
+                                "generate",
+                                "--output",
+                                str(r11_v6_path),
+                                "--single-host-env",
+                                "--sysfs-root",
+                                str(r11_v6_sys),
+                                "--dev-root",
+                                str(r11_v6_dev),
+                            ]
+                        ),
+                        0,
+                    )
+                    shutil.rmtree(r11_v6_sys / "bus" / "pci" / "devices" / "0000:00:08.0")
+                    (r11_v6_dev / "vfio" / "4").unlink()
+                    self.assertEqual(
+                        freetpu_cdi.main(
+                            [
+                                "generate",
+                                "--output",
+                                str(r11_v6_path),
+                                "--single-host-env",
+                                "--sysfs-root",
+                                str(r11_v6_sys),
+                                "--dev-root",
+                                str(r11_v6_dev),
+                            ]
+                        ),
+                        0,
+                    )
+                    s11_v6 = json.loads(r11_v6_path.read_text(encoding="utf-8"))
+                    self.assertIn("numa0-pcie-0000-00-4", {d["name"] for d in s11_v6["devices"]})
+
+                # R11-8: Composable `pci-*` rejects injected TPU_VISIBLE_CHIPS / TPU_VISIBLE_DEVICES.
+                r11_8_spec = copy.deepcopy(r10_9_c)
+                r11_8_cdi = freetpu_cdi.build_cdi_spec(r11_8_spec, r10_9_cn, single_host_env=True)
+                r11_8_pci = next(d for d in r11_8_cdi["devices"] if d["name"].startswith("pci-"))
+                r11_8_pci["containerEdits"]["env"].extend(
+                    ["TPU_VISIBLE_CHIPS=0", "TPU_VISIBLE_DEVICES=0"]
+                )
+                r11_8_conf, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    r11_8_cdi, sysfs_root=r10_9_sys, dev_root=r10_9_dev
+                )
+                self.assertTrue(
+                    any("TPU_VISIBLE_CHIPS" in e for e in r11_8_conf)
+                    and any("TPU_VISIBLE_DEVICES" in e for e in r11_8_conf),
+                    r11_8_conf,
+                )
+
+                # R11-9: Renaming split-NUMA `all` to custom `worker` with `2,2,1` / `v6e-4` rejected.
+                r11_9_sys, r11_9_dev = _make_mock_pci_vfio(
+                    root / "r11_9_worker_split_numa",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:0{4 + i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x006f",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                        }
+                        for i in range(2)
+                    ]
+                    + [
+                        {
+                            "bdf": f"0000:80:0{i:x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x006f",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(2 + i),
+                            "numa_node": "1",
+                        }
+                        for i in range(2)
+                    ],
+                    create_vfio_nodes=[str(i) for i in range(4)],
+                )
+                r11_9_c, r11_9_cn = freetpu_cdi.discover_tpu_chips(
+                    sysfs_root=r11_9_sys, dev_root=r11_9_dev
+                )
+                r11_9_spec = freetpu_cdi.build_cdi_spec(r11_9_c, r11_9_cn, single_host_env=True)
+                r11_9_all = copy.deepcopy(next(d for d in r11_9_spec["devices"] if d["name"] == "all"))
+                r11_9_all["name"] = "worker"
+                r11_9_all["containerEdits"]["env"].extend(
+                    [
+                        "TPU_CHIPS_PER_HOST_BOUNDS=2,2,1",
+                        "TPU_ACCELERATOR_TYPE=v6e-4",
+                        "TPU_SKIP_MDS_QUERY=true",
+                    ]
+                )
+                r11_9_spec["devices"].append(r11_9_all)
+                r11_9_conf, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    r11_9_spec, sysfs_root=r11_9_sys, dev_root=r11_9_dev
+                )
+                self.assertTrue(
+                    any("TPU_CHIPS_PER_HOST_BOUNDS" in e for e in r11_9_conf)
+                    and any("TPU_ACCELERATOR_TYPE" in e for e in r11_9_conf)
+                    and any("TPU_SKIP_MDS_QUERY" in e for e in r11_9_conf),
+                    r11_9_conf,
+                )
+
+                # R11-10: `TPU_SKIP_MDS_QUERY=true` without companion bounds/type rejected on `all`.
+                r11_10_spec = freetpu_cdi.build_cdi_spec(r10_9_c, r10_9_cn, single_host_env=True)
+                r11_10_all = next(d for d in r11_10_spec["devices"] if d["name"] == "all")
+                r11_10_all["containerEdits"]["env"] = [
+                    e
+                    for e in r11_10_all["containerEdits"]["env"]
+                    if not e.startswith(("TPU_CHIPS_PER_HOST_BOUNDS=", "TPU_ACCELERATOR_TYPE="))
+                ]
+                r11_10_conf, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    r11_10_spec, sysfs_root=r10_9_sys, dev_root=r10_9_dev
+                )
+                self.assertTrue(
+                    any("TPU_CHIPS_PER_HOST_BOUNDS" in e for e in r11_10_conf)
+                    and any("TPU_ACCELERATOR_TYPE" in e for e in r11_10_conf),
+                    r11_10_conf,
+                )
+
+                # R11-11: Stale singleton annotations (`iommu-group`, `pcie-root`, `numa-node`, `driver`, `model`) rejected.
+                r11_11_spec = freetpu_cdi.build_cdi_spec(r10_9_c, r10_9_cn, single_host_env=True)
+                r11_11_pci = next(d for d in r11_11_spec["devices"] if d["name"].startswith("pci-"))
+                r11_11_pci["annotations"].update(
+                    {
+                        "freetpu.dev/iommu-group": "99",
+                        "freetpu.dev/pcie-root": "0001:00",
+                        "freetpu.dev/numa-node": "7",
+                        "freetpu.dev/driver": "unbound",
+                        "freetpu.dev/model": "Cloud TPU v4",
+                    }
+                )
+                r11_11_conf, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    r11_11_spec, sysfs_root=r10_9_sys, dev_root=r10_9_dev
+                )
+                for bad_key in ("iommu-group", "pcie-root", "numa-node", "driver", "model"):
+                    self.assertTrue(
+                        any(f"freetpu.dev/{bad_key}" in e for e in r11_11_conf),
+                        (bad_key, r11_11_conf),
+                    )
+
+                # R12-8: Bootless 5-device legacy spec (no root history, no boot-id) NEVER suppresses live 0-3 slice.
+                r12_v6_sys, r12_v6_dev = _make_mock_pci_vfio(
+                    root / "r12_8_v6e4",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:{4 + i:02x}.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x006f",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(i),
+                            "numa_node": "0",
+                        }
+                        for i in range(4)
+                    ],
+                    create_vfio_nodes=[str(i) for i in range(4)],
+                )
+                r12_8_path = root / "r12_8_legacy_bootless.json"
+                r12_8_bdfs = [f"0000:00:{4 + i:02x}.0" for i in range(5)]
+                r12_8_path.write_text(
+                    json.dumps(
+                        {
+                            "cdiVersion": "0.6.0",
+                            "kind": "freetpu.dev/tpu",
+                            "annotations": {"freetpu.dev/generated-by": "freetpu-cdi"},
+                            "containerEdits": {"deviceNodes": [{"path": "/dev/vfio/vfio"}]},
+                            "devices": [
+                                {
+                                    "name": f"pci-{b.replace(':', '-').replace('.', '-')}",
+                                    "annotations": {"freetpu.dev/pci-bdf": b},
+                                    "containerEdits": {"deviceNodes": [{"path": f"/dev/vfio/{idx}"}]},
+                                }
+                                for idx, b in enumerate(r12_8_bdfs)
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(freetpu_cdi, "_read_host_boot_id", return_value="boot-r12-8"):
+                    ok_12_8, msg_12_8 = freetpu_cdi.reconcile_cdi_spec(
+                        r12_8_path, sysfs_root=r12_v6_sys, dev_root=r12_v6_dev, single_host_env=True
+                    )
+                    self.assertTrue(ok_12_8, msg_12_8)
+                    s12_8 = json.loads(r12_8_path.read_text(encoding="utf-8"))
+                    self.assertIn("numa0-pcie-0000-00-4", {d["name"] for d in s12_8["devices"]})
+
+                # R12-9: Same-boot `4+4` NUMA domain loss still caught when `all` is renamed `worker`.
+                r12_9_devs = [
+                    {
+                        "bdf": f"0000:00:{4 + i:02x}.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x006f",
+                        "driver": "vfio-pci",
+                        "iommu_group": str(i),
+                        "numa_node": "0",
+                    }
+                    for i in range(4)
+                ] + [
+                    {
+                        "bdf": f"0000:80:{i:02x}.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x006f",
+                        "driver": "vfio-pci",
+                        "iommu_group": str(4 + i),
+                        "numa_node": "1",
+                    }
+                    for i in range(4)
+                ]
+                r12_9_sys, r12_9_dev = _make_mock_pci_vfio(
+                    root / "r12_9_numa_loss",
+                    devices=r12_9_devs,
+                    create_vfio_nodes=[str(i) for i in range(8)],
+                )
+                r12_9_path = root / "r12_9_spec.json"
+                with mock.patch.object(freetpu_cdi, "_read_host_boot_id", return_value="boot-r12-9"):
+                    ok_9a, msg_9a = freetpu_cdi.reconcile_cdi_spec(
+                        r12_9_path, sysfs_root=r12_9_sys, dev_root=r12_9_dev, single_host_env=True
+                    )
+                    self.assertTrue(ok_9a, msg_9a)
+                    for i in range(4, 8):
+                        shutil.rmtree(r12_9_sys / "bus" / "pci" / "devices" / f"0000:80:{i - 4:02x}.0")
+                        (r12_9_dev / "vfio" / str(i)).unlink()
+                    ok_9b, msg_9b = freetpu_cdi.reconcile_cdi_spec(
+                        r12_9_path, sysfs_root=r12_9_sys, dev_root=r12_9_dev, single_host_env=True
+                    )
+                    self.assertTrue(ok_9b, msg_9b)
+                    s12_9 = json.loads(r12_9_path.read_text(encoding="utf-8"))
+                    s12_9_worker = copy.deepcopy(next(d for d in s12_9["devices"] if d["name"] == "all"))
+                    s12_9_worker["name"] = "worker"
+                    s12_9_worker["containerEdits"]["env"].extend(
+                        [
+                            "TPU_CHIPS_PER_HOST_BOUNDS=2,2,1",
+                            "TPU_ACCELERATOR_TYPE=v6e-4",
+                            "TPU_SKIP_MDS_QUERY=true",
+                        ]
+                    )
+                    s12_9["devices"].append(s12_9_worker)
+                    r12_9_conf, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                        s12_9, sysfs_root=r12_9_sys, dev_root=r12_9_dev
+                    )
+                    self.assertTrue(
+                        any("TPU_CHIPS_PER_HOST_BOUNDS" in e for e in r12_9_conf)
+                        and any("TPU_ACCELERATOR_TYPE" in e for e in r12_9_conf)
+                        and any("TPU_SKIP_MDS_QUERY" in e for e in r12_9_conf),
+                        r12_9_conf,
+                    )
+
+                # R12-10: Plain `validate_cdi_spec()` catches composable `TPU_VISIBLE_*` & orphan `TPU_SKIP_MDS_QUERY`.
+                r12_10_c, r12_10_cn = freetpu_cdi.discover_tpu_chips(sysfs_root=r12_v6_sys, dev_root=r12_v6_dev)
+                r12_10_pci_bad = freetpu_cdi.build_cdi_spec(r12_10_c, r12_10_cn, single_host_env=True)
+                next(d for d in r12_10_pci_bad["devices"] if d["name"].startswith("pci-"))["containerEdits"][
+                    "env"
+                ].append("TPU_VISIBLE_CHIPS=0")
+                self.assertTrue(
+                    any("TPU_VISIBLE_CHIPS" in e for e in freetpu_cdi.validate_cdi_spec(r12_10_pci_bad))
+                )
+                r12_10_mds_bad = freetpu_cdi.build_cdi_spec(r12_10_c, r12_10_cn, single_host_env=True)
+                r12_10_all = next(d for d in r12_10_mds_bad["devices"] if d["name"] == "all")
+                r12_10_all["containerEdits"]["env"] = [
+                    e
+                    for e in r12_10_all["containerEdits"]["env"]
+                    if not e.startswith(("TPU_CHIPS_PER_HOST_BOUNDS=", "TPU_ACCELERATOR_TYPE="))
+                ]
+                self.assertTrue(
+                    any("TPU_ACCELERATOR_TYPE" in e for e in freetpu_cdi.validate_cdi_spec(r12_10_mds_bad))
+                )
+
+                # R12-11: Host validation compares topology env values verbatim (rejects `" v6e-4 "`).
+                r12_11_spec = freetpu_cdi.build_cdi_spec(r12_10_c, r12_10_cn, single_host_env=True)
+                r12_11_all = next(d for d in r12_11_spec["devices"] if d["name"] == "all")
+                r12_11_all["containerEdits"]["env"] = [
+                    "TPU_ACCELERATOR_TYPE= v6e-4 " if e.startswith("TPU_ACCELERATOR_TYPE=") else e
+                    for e in r12_11_all["containerEdits"]["env"]
+                ]
+                r12_11_conf, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    r12_11_spec, sysfs_root=r12_v6_sys, dev_root=r12_v6_dev
+                )
+                self.assertTrue(any("TPU_ACCELERATOR_TYPE=' v6e-4 '" in e for e in r12_11_conf), r12_11_conf)
+
+                # R12-12: Malformed non-ASCII / 0xff sysfs `chip_id` never pairs or raises.
+                r12_12_sys, r12_12_dev = _make_mock_pci_vfio(
+                    root / "r12_12_bad_cid",
+                    devices=[
+                        {
+                            "bdf": "0000:00:04.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0076",
+                            "driver": "vfio-pci",
+                            "iommu_group": "0",
+                        },
+                        {
+                            "bdf": "0000:00:05.0",
+                            "vendor": "0x1ae0",
+                            "device": "0x0076",
+                            "driver": "vfio-pci",
+                            "iommu_group": "1",
+                            "chip_id": "1",
+                        },
+                    ],
+                    create_vfio_nodes=["0", "1"],
+                )
+                (r12_12_sys / "bus" / "pci" / "devices" / "0000:00:04.0" / "chip_id").write_bytes(
+                    b"\xc2\xa01\xc2\xa0"
+                )
+                c12_a, _ = freetpu_cdi.discover_tpu_chips(sysfs_root=r12_12_sys, dev_root=r12_12_dev)
+                self.assertIsNone(c12_a[0].runtime_chip_id)
+                (r12_12_sys / "bus" / "pci" / "devices" / "0000:00:04.0" / "chip_id").write_bytes(b"\xff")
+                c12_b, _ = freetpu_cdi.discover_tpu_chips(sysfs_root=r12_12_sys, dev_root=r12_12_dev)
+                self.assertIsNone(c12_b[0].runtime_chip_id)
+
+                # R12-13: Separate nonzero functions `04.1` and `05.1` sharing sysfs `chip_id` do NOT pair.
+                r12_13_sys, r12_13_dev = _make_mock_pci_vfio(
+                    root / "r12_13_sep_fn1",
+                    devices=[
+                        {
+                            "bdf": "0000:00:04.1",
+                            "vendor": "0x1ae0",
+                            "device": "0x0076",
+                            "driver": "vfio-pci",
+                            "iommu_group": "0",
+                            "chip_id": "1",
+                        },
+                        {
+                            "bdf": "0000:00:05.1",
+                            "vendor": "0x1ae0",
+                            "device": "0x0076",
+                            "driver": "vfio-pci",
+                            "iommu_group": "1",
+                            "chip_id": "1",
+                        },
+                    ],
+                    create_vfio_nodes=["0", "1"],
+                )
+                c12_13, cn12_13 = freetpu_cdi.discover_tpu_chips(sysfs_root=r12_13_sys, dev_root=r12_13_dev)
+                s12_13 = freetpu_cdi.build_cdi_spec(c12_13, cn12_13)
+                all_13 = next(d for d in s12_13["devices"] if d["name"] == "all")
+                self.assertEqual(all_13["annotations"]["freetpu.dev/chip-count"], "0")
+                self.assertEqual(all_13["annotations"]["freetpu.dev/incomplete-pci-functions"], "2")
+
+                # R13-1: Renaming `all` -> `worker` without `all` in spec succeeds on healthy host (no NameError).
+                r13_1_spec = freetpu_cdi.build_cdi_spec(r12_10_c, r12_10_cn, single_host_env=True)
+                for d in r13_1_spec["devices"]:
+                    if d["name"] == "all":
+                        d["name"] = "worker"
+                r13_1_conf, r13_1_unv = freetpu_cdi._verify_spec_against_host_detailed(
+                    r13_1_spec, sysfs_root=r12_v6_sys, dev_root=r12_v6_dev
+                )
+                self.assertEqual(r13_1_conf, [])
+                self.assertEqual(r13_1_unv, [])
+
+                # R13-7: 3rd nonzero claimant (`06.1` sharing `chip_id=1`) blocks `04.0`+`05.0` pairing too.
+                r13_7_sys, r13_7_dev = _make_mock_pci_vfio(
+                    root / "r13_7_three_claimants",
+                    devices=[
+                        {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0", "chip_id": "1"},
+                        {"bdf": "0000:00:05.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1", "chip_id": "1"},
+                        {"bdf": "0000:00:06.1", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "2", "chip_id": "1"},
+                    ],
+                    create_vfio_nodes=["0", "1", "2"],
+                )
+                c13_7, cn13_7 = freetpu_cdi.discover_tpu_chips(sysfs_root=r13_7_sys, dev_root=r13_7_dev)
+                s13_7 = freetpu_cdi.build_cdi_spec(c13_7, cn13_7)
+                all_13_7 = next(d for d in s13_7["devices"] if d["name"] == "all")
+                self.assertEqual(all_13_7["annotations"]["freetpu.dev/chip-count"], "0")
+                self.assertEqual(all_13_7["annotations"]["freetpu.dev/incomplete-pci-functions"], "3")
+
+                # R13-8: Impossible map-derived `04.1`+`05.1` claim (`chip-count=1`, complete) is confirmed error, not recoverable warning.
+                r13_8_spec = copy.deepcopy(s12_13)
+                r13_8_spec["annotations"]["freetpu.dev/tpu7x-layout-source"] = "chip-id-map"
+                r13_8_all = next(d for d in r13_8_spec["devices"] if d["name"] == "all")
+                r13_8_all["annotations"]["freetpu.dev/chip-id-source"] = "chip-id-map"
+                r13_8_all["annotations"]["freetpu.dev/chip-count"] = "1"
+                r13_8_all["annotations"].pop("freetpu.dev/incomplete-pci-functions", None)
+                r13_8_all["annotations"]["freetpu.dev/capacity-complete"] = "true"
+                r13_8_conf, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                    r13_8_spec, sysfs_root=r12_13_sys, dev_root=r12_13_dev
+                )
+                self.assertTrue(any("chip-count" in e for e in r13_8_conf), r13_8_conf)
+
+                # R13-9: Bootless 5-BDF `observed-domain-bdfs` never poisons host validation when boot_id is unreadable.
+                r13_9_spec = freetpu_cdi.build_cdi_spec(r12_10_c, r12_10_cn, single_host_env=True)
+                r13_9_spec["annotations"].pop("freetpu.dev/boot-id", None)
+                r13_9_spec["annotations"]["freetpu.dev/observed-domain-bdfs"] = (
+                    "numa:0:0000:00=0000:00:04.0,0000:00:05.0,0000:00:06.0,0000:00:07.0,0000:00:08.0"
+                )
+                with mock.patch.object(freetpu_cdi, "_read_host_boot_id", return_value=None):
+                    r13_9_conf, _ = freetpu_cdi._verify_spec_against_host_detailed(
+                        r13_9_spec, sysfs_root=r12_v6_sys, dev_root=r12_v6_dev
+                    )
+                self.assertEqual(r13_9_conf, [])
+
+                # R14-8: Ineligible `.1` sibling sharing sysfs `chip_id=1` does NOT block explicit map pairing `04.0`+`06.0`.
+                r14_8_sys, r14_8_dev = _make_mock_pci_vfio(
+                    root / "r14_8_ineligible_sysfs_sib",
+                    devices=[
+                        {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0", "chip_id": "1"},
+                        {"bdf": "0000:00:05.1", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1", "chip_id": "1"},
+                        {"bdf": "0000:00:06.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "2", "chip_id": "2"},
+                    ],
+                    create_vfio_nodes=["0", "1", "2"],
+                )
+                c14_8, cn14_8 = freetpu_cdi.discover_tpu_chips(sysfs_root=r14_8_sys, dev_root=r14_8_dev)
+                s14_8 = freetpu_cdi.build_cdi_spec(
+                    c14_8, cn14_8, chip_id_map={"0000:00:04.0": 0, "0000:00:06.0": 0}
+                )
+                all_14_8 = next(d for d in s14_8["devices"] if d["name"] == "all")
+                self.assertEqual(all_14_8["annotations"]["freetpu.dev/chip-count"], "1")
+                self.assertEqual(all_14_8["annotations"]["freetpu.dev/incomplete-pci-functions"], "1")
+                self.assertIn("pending live hardware confirmation", c14_8[0].model_name)
+
+                # R15-3: Over-claimed package ID `0` across slot `04.0/.1` + `05.0` + `06.0` must NOT
+                # advertise 2 complete packages (`05.0` and `06.0` remain incomplete).
+                r15_3_sys, r15_3_dev = _make_mock_pci_vfio(
+                    root / "r15_3_overclaimed_pkg_id",
+                    devices=[
+                        {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0"},
+                        {"bdf": "0000:00:04.1", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1"},
+                        {"bdf": "0000:00:05.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "2"},
+                        {"bdf": "0000:00:06.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "3"},
+                    ],
+                    create_vfio_nodes=["0", "1", "2", "3"],
+                )
+                c15_3, cn15_3 = freetpu_cdi.discover_tpu_chips(sysfs_root=r15_3_sys, dev_root=r15_3_dev)
+                s15_3 = freetpu_cdi.build_cdi_spec(
+                    c15_3,
+                    cn15_3,
+                    chip_id_map={
+                        "0000:00:04.0": 0,
+                        "0000:00:04.1": 0,
+                        "0000:00:05.0": 0,
+                        "0000:00:06.0": 0,
+                    },
+                )
+                all_15_3 = next(d for d in s15_3["devices"] if d["name"] == "all")
+                self.assertEqual(all_15_3["annotations"]["freetpu.dev/chip-count"], "1")
+                self.assertEqual(all_15_3["annotations"]["freetpu.dev/incomplete-pci-functions"], "2")
+
+                # R16-1: Cross-source package ID `0` conflict (sysfs on 04.0/.1 + explicit map on 05.0/06.0,
+                # and vice versa) must NOT count package `0` twice.
+                r16_1a_sys, r16_1a_dev = _make_mock_pci_vfio(
+                    root / "r16_1a_cross_source",
+                    devices=[
+                        {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0", "chip_id": "0"},
+                        {"bdf": "0000:00:04.1", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1", "chip_id": "0"},
+                        {"bdf": "0000:00:05.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "2"},
+                        {"bdf": "0000:00:06.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "3"},
+                    ],
+                    create_vfio_nodes=["0", "1", "2", "3"],
+                )
+                c16_1a, cn16_1a = freetpu_cdi.discover_tpu_chips(sysfs_root=r16_1a_sys, dev_root=r16_1a_dev)
+                s16_1a = freetpu_cdi.build_cdi_spec(
+                    c16_1a, cn16_1a, chip_id_map={"0000:00:05.0": 0, "0000:00:06.0": 0}
+                )
+                all_16_1a = next(d for d in s16_1a["devices"] if d["name"] == "all")
+                self.assertEqual(all_16_1a["annotations"]["freetpu.dev/chip-count"], "1")
+                self.assertEqual(all_16_1a["annotations"]["freetpu.dev/incomplete-pci-functions"], "2")
+
+                r16_1b_sys, r16_1b_dev = _make_mock_pci_vfio(
+                    root / "r16_1b_cross_source_rev",
+                    devices=[
+                        {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0"},
+                        {"bdf": "0000:00:04.1", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1"},
+                        {"bdf": "0000:00:05.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "2", "chip_id": "0"},
+                        {"bdf": "0000:00:06.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "3", "chip_id": "0"},
+                    ],
+                    create_vfio_nodes=["0", "1", "2", "3"],
+                )
+                c16_1b, cn16_1b = freetpu_cdi.discover_tpu_chips(sysfs_root=r16_1b_sys, dev_root=r16_1b_dev)
+                s16_1b = freetpu_cdi.build_cdi_spec(
+                    c16_1b, cn16_1b, chip_id_map={"0000:00:04.0": 0, "0000:00:04.1": 0}
+                )
+                all_16_1b = next(d for d in s16_1b["devices"] if d["name"] == "all")
+                self.assertEqual(all_16_1b["annotations"]["freetpu.dev/chip-count"], "1")
+                self.assertEqual(all_16_1b["annotations"]["freetpu.dev/incomplete-pci-functions"], "2")
+
+                # R17-2: Mixed full-slot 04.0/04.1 (chip_id=0) + separate .0 slots (chip_id=1..3)
+                # with a valid 1-to-1 logical chip_id_map (0..7) MUST keep all 4 packages complete.
+                r17_2_bdfs = ("04.0", "04.1", "05.0", "06.0", "07.0", "08.0", "09.0", "0a.0")
+                r17_2_sys, r17_2_dev = _make_mock_pci_vfio(
+                    root / "r17_2_mixed_slots_logical_map",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:{bdf}",
+                            "vendor": "0x1ae0",
+                            "device": "0x0076",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(idx),
+                            "numa_node": "0",
+                            "chip_id": str(idx // 2),
+                        }
+                        for idx, bdf in enumerate(r17_2_bdfs)
+                    ],
+                    create_vfio_nodes=[str(i) for i in range(len(r17_2_bdfs))],
+                )
+                c17_2, cn17_2 = freetpu_cdi.discover_tpu_chips(sysfs_root=r17_2_sys, dev_root=r17_2_dev)
+                s17_2 = freetpu_cdi.build_cdi_spec(
+                    c17_2,
+                    cn17_2,
+                    single_host_env=True,
+                    chip_id_map={f"0000:00:{bdf}": idx for idx, bdf in enumerate(r17_2_bdfs)},
+                )
+                all_17_2 = next(d for d in s17_2["devices"] if d["name"] == "all")
+                self.assertEqual(all_17_2["annotations"]["freetpu.dev/chip-count"], "4")
+                self.assertNotIn("freetpu.dev/incomplete-pci-functions", all_17_2["annotations"])
+                all_17_2_env = dict(kv.split("=", 1) for kv in all_17_2["containerEdits"]["env"])
+                self.assertEqual(all_17_2_env["TPU_VISIBLE_DEVICES"], "0,1,2,3,4,5,6,7")
+
+                # R18-1: Full-slot 04.0/04.1 with distinct sysfs logical IDs (0, 1) + separate .0 slots
+                # with sysfs package IDs (1,1,2,2,3,3) + explicit 1-to-1 logical map (0..7) -> 4 complete chips.
+                r18_1_sys, r18_1_dev = _make_mock_pci_vfio(
+                    root / "r18_1_full_logical_plus_pkg",
+                    devices=[
+                        {
+                            "bdf": f"0000:00:{bdf}",
+                            "vendor": "0x1ae0",
+                            "device": "0x0076",
+                            "driver": "vfio-pci",
+                            "iommu_group": str(idx),
+                            "numa_node": "0",
+                            "chip_id": str(idx if idx < 2 else idx // 2),
+                        }
+                        for idx, bdf in enumerate(r17_2_bdfs)
+                    ],
+                    create_vfio_nodes=[str(i) for i in range(len(r17_2_bdfs))],
+                )
+                c18_1, cn18_1 = freetpu_cdi.discover_tpu_chips(sysfs_root=r18_1_sys, dev_root=r18_1_dev)
+                s18_1 = freetpu_cdi.build_cdi_spec(
+                    c18_1,
+                    cn18_1,
+                    single_host_env=True,
+                    chip_id_map={f"0000:00:{bdf}": idx for idx, bdf in enumerate(r17_2_bdfs)},
+                )
+                all_18_1 = next(d for d in s18_1["devices"] if d["name"] == "all")
+                self.assertEqual(all_18_1["annotations"]["freetpu.dev/chip-count"], "4")
+                self.assertNotIn("freetpu.dev/incomplete-pci-functions", all_18_1["annotations"])
+                all_18_1_env = dict(kv.split("=", 1) for kv in all_18_1["containerEdits"]["env"])
+                self.assertEqual(all_18_1_env["TPU_VISIBLE_DEVICES"], "0,1,2,3,4,5,6,7")
 
 
 if __name__ == "__main__":

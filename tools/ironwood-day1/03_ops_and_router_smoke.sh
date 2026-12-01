@@ -181,29 +181,31 @@ misc_vfio.write_text("10:196\n", encoding="utf-8")
 drv = sysfs_root / "bus" / "pci" / "drivers" / "vfio-pci"
 drv.mkdir(parents=True, exist_ok=True)
 
-for idx in range(4):
-    bdf = f"0000:00:0{idx + 4}.0"
-    grp_id = str(idx)
-    (vfio_dir / grp_id).write_text("", encoding="utf-8")
-    grp_dev = sysfs_root / "class" / "vfio" / grp_id / "dev"
-    grp_dev.parent.mkdir(parents=True, exist_ok=True)
-    grp_dev.write_text(f"242:{idx}\n", encoding="utf-8")
+for pkg in range(4):
+    for fn in range(2):
+        bdf = f"0000:00:0{pkg + 4}.{fn}"
+        grp_id = str(pkg * 2 + fn)
+        (vfio_dir / grp_id).write_text("", encoding="utf-8")
+        grp_dev = sysfs_root / "class" / "vfio" / grp_id / "dev"
+        grp_dev.parent.mkdir(parents=True, exist_ok=True)
+        grp_dev.write_text(f"242:{grp_id}\n", encoding="utf-8")
 
-    d = pci_devices / bdf
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "vendor").write_text("0x1ae0\n", encoding="utf-8")
-    (d / "device").write_text("0x0076\n", encoding="utf-8")
-    (d / "class").write_text("0xff0000\n", encoding="utf-8")
-    (d / "numa_node").write_text("0\n", encoding="utf-8")
-    (d / "aer_dev_correctable").write_text("RxErr 0\nBadTLP 0\nTOTAL_ERR_COR 0\n", encoding="utf-8")
-    (d / "aer_dev_fatal").write_text("DLP 0\nTOTAL_ERR_FATAL 0\n", encoding="utf-8")
+        d = pci_devices / bdf
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "vendor").write_text("0x1ae0\n", encoding="utf-8")
+        (d / "device").write_text("0x0076\n", encoding="utf-8")
+        (d / "class").write_text("0xff0000\n", encoding="utf-8")
+        (d / "numa_node").write_text("0\n", encoding="utf-8")
+        (d / "chip_id").write_text(f"{pkg}\n", encoding="utf-8")
+        (d / "aer_dev_correctable").write_text("RxErr 0\nBadTLP 0\nTOTAL_ERR_COR 0\n", encoding="utf-8")
+        (d / "aer_dev_fatal").write_text("DLP 0\nTOTAL_ERR_FATAL 0\n", encoding="utf-8")
 
-    grp_path = iommu_groups / grp_id
-    grp_devs = grp_path / "devices"
-    grp_devs.mkdir(parents=True, exist_ok=True)
-    os.symlink(str(d), grp_devs / bdf)
-    os.symlink(str(grp_path), d / "iommu_group")
-    os.symlink(str(drv), d / "driver")
+        grp_path = iommu_groups / grp_id
+        grp_devs = grp_path / "devices"
+        grp_devs.mkdir(parents=True, exist_ok=True)
+        os.symlink(str(d), grp_devs / bdf)
+        os.symlink(str(grp_path), d / "iommu_group")
+        os.symlink(str(drv), d / "driver")
 
 # Write a clean v1 SeqLock SHM telemetry snapshot for device 0 (0000:00:04.0)
 # Layout matches ops/tpu-exporter/freetpu_metrics_shm.h (56-byte struct freetpu_shm_metrics_v1)
@@ -263,11 +265,11 @@ else
     "${CDI_SPEC}" 2>&1 | tee -a "${LOG}"
 fi
 
-python3 - "${CDI_SPEC}" "${CDI_VERSION}" <<'PYEOF' 2>&1 | tee -a "${LOG}"
+python3 - "${CDI_SPEC}" "${CDI_VERSION}" "${EFFECTIVE_MOCK}" <<'PYEOF' 2>&1 | tee -a "${LOG}"
 import json
 import sys
 
-spec_path, expected_ver = sys.argv[1], sys.argv[2]
+spec_path, expected_ver, is_mock = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
 with open(spec_path, encoding="utf-8") as f:
     spec = json.load(f)
 got_ver = spec.get("cdiVersion")
@@ -276,6 +278,21 @@ if got_ver != expected_ver:
     raise SystemExit(f"CDI version mismatch: expected={expected_ver} got={got_ver}")
 if not devices:
     raise SystemExit("CDI spec contains 0 devices")
+if is_mock:
+    root_ann = spec.get("annotations", {})
+    if root_ann.get("freetpu.dev/tpu7x-pci-functions-per-chip") != "2":
+        raise SystemExit(f"Expected 2-fn Ironwood root metadata, got {root_ann!r}")
+    all_dev = next((d for d in devices if d.get("name") == "all"), None)
+    if all_dev is None:
+        raise SystemExit("Mock CDI spec missing 'all' selector")
+    all_ann = all_dev.get("annotations", {})
+    if (
+        all_ann.get("freetpu.dev/chip-count") != "4"
+        or all_ann.get("freetpu.dev/pci-function-count") != "8"
+        or all_ann.get("freetpu.dev/capacity-complete") == "false"
+        or "freetpu.dev/incomplete-pci-functions" in all_ann
+    ):
+        raise SystemExit(f"Unexpected mock CDI 'all' capacity annotations: {all_ann!r}")
 print(f"CDI_SMOKE_STATUS=PASS cdiVersion={got_ver} devices={len(devices)}")
 PYEOF
 
@@ -354,15 +371,15 @@ aer_status = "PASS" if (aer_corr_samples > 0 and aer_fatal_samples > 0) else "UN
 
 if is_mock:
     errors = []
-    if devices_discovered != 4:
-        errors.append(f"devices_discovered={devices_discovered} (expected 4)")
-    if tpu7x_info_samples < 4:
-        errors.append(f"tpu7x_info_samples={tpu7x_info_samples} (expected >= 4)")
+    if devices_discovered != 8:
+        errors.append(f"devices_discovered={devices_discovered} (expected 8)")
+    if tpu7x_info_samples < 8:
+        errors.append(f"tpu7x_info_samples={tpu7x_info_samples} (expected >= 8)")
     if shm_mxu_samples < 1 or shm_dma_samples < 1 or shm_info_samples < 1:
         errors.append(
             f"shm_samples incomplete (mxu={shm_mxu_samples} dma={shm_dma_samples} info={shm_info_samples})"
         )
-    if aer_corr_samples < 4 or aer_fatal_samples < 4:
+    if aer_corr_samples < 8 or aer_fatal_samples < 8:
         errors.append(f"aer_samples incomplete (correctable={aer_corr_samples} fatal={aer_fatal_samples})")
     if errors:
         raise SystemExit("tpu-exporter mock sample verification failed: " + "; ".join(errors))

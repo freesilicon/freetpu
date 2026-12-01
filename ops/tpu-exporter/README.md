@@ -5,7 +5,7 @@
 ## What It Discovers & Exports
 
 1. **PCI & VFIO Topology (`/sys/bus/pci/devices/*` + `/dev/vfio/*`)**
-   - Filters Google PCI vendor `0x1ae0` and maps known TPU device IDs (`0x0027`, `0x0056`, `0x005e`, `0x0062`, `0x0063`, `0x006e`, `0x006f`, and `0x0076` / `0x0075` for `tpu7x` Ironwood). Note: upstream `tpu-info` CLI discovery omits v6e PF `0x006e` (recognizing v6e VF `0x006f`), while `tpu_exporter.py` maps `0x006e` directly to `TpuChip.V6E` and queries `127.0.0.1:8431` via direct gRPC or `tpu_info.metrics` fallback.
+   - Filters Google PCI vendor `0x1ae0` and maps known TPU device IDs (`0x0027`, `0x0056`, `0x005e`, `0x0062`, `0x0063`, `0x006e`, `0x006f`) plus provisional `0x0075` / `0x0076` candidates for `tpu7x` Ironwood (pending live Day-1 `lspci -nn` confirmation). Note: upstream `tpu-info` CLI discovery omits v6e PF `0x006e` (recognizing v6e VF `0x006f`), while `tpu_exporter.py` maps `0x006e` directly to `TpuChip.V6E` and queries `127.0.0.1:8431` via direct gRPC or `tpu_info.metrics` fallback.
    - Resolves IOMMU group, bound kernel driver (`vfio-pci`), `/dev/vfio/<group>` node, `/dev/vfio/vfio` container readiness, and pure `libtpu`-free sysfs PCIe AER error counters (`aer_dev_correctable` -> `freetpu_pcie_aer_correctable_total`, `aer_dev_fatal` -> `freetpu_pcie_aer_fatal_total`).
 2. **Runtime Telemetry (Direct gRPC + SeqLock SHM + `tpu-info` / `/proc/*/fd` fallback)**
    - **Direct `libtpu` gRPC (`RuntimeMetricService` on `127.0.0.1:8431`):** Queries `GetRuntimeMetric` in-process over a reused channel when `grpcio` and `tpu_metric_service` proto stubs are installed (eliminating `tpu-info` subprocess churn) for HBM usage/total, MXU duty cycle `%`, and HBM bandwidth utilization `%` (`tpu.runtime.hbm.utilization.percent`).

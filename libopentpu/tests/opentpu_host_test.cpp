@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -2378,7 +2379,7 @@ static void test_multigen_hal_geometry_and_rebar() {
     OT_CHECK(g7.mxu_rows == 256u && g7.mxu_cols == 256u);
     OT_CHECK(g7.fp8_inner_rows == 4u && g7.fp8_inner_cols == 1u);
     OT_CHECK(g7.supports_native_fp8 == 1u);
-    OT_CHECK(g7.logical_chiplets_per_pci_func == 2u);
+    OT_CHECK(g7.logical_chiplets_per_pci_func == (did7 == 0x0076u ? 1u : 2u));
     OT_CHECK(g7.num_mxus_per_logical_chiplet == 2u);
     OT_CHECK(g7.hbm_bytes_per_logical_chiplet == (96ULL << 30));
     OT_CHECK(g7.vmem_bytes_per_logical_chiplet == (64ULL << 20));
@@ -2425,7 +2426,7 @@ static void test_multigen_hal_geometry_and_rebar() {
   ot_context_destroy(ctx);
   unsetenv("OPENTPU_MOCK_CHIP");
 
-  // Guest VM VFIO Ironwood PCI Device ID (0x0076) via OPENTPU_MOCK_DEVICE_ID.
+  // Provisional 0x0076 Ironwood PCI Device ID candidate via OPENTPU_MOCK_DEVICE_ID (pending Day-1 lspci).
   setenv("OPENTPU_MOCK_DEVICE_ID", "0x0076", 1);
   ctx = nullptr;
   OT_CHECK(ot_context_create(&cfg, &ctx) == OT_OK && ctx != nullptr);
@@ -2522,6 +2523,267 @@ static void test_pjrt_dual_chiplet_tpu7x_enumeration() {
   unsetenv("OPENTPU_MOCK_CHIP");
   unsetenv("OPENTPU_MOCK");
   printf("[PASS] test_pjrt_dual_chiplet_tpu7x_enumeration\n");
+}
+
+static void test_pjrt_single_chiplet_tpu7x_enumeration() {
+  const PJRT_Api* api = GetPjrtApi();
+  OT_CHECK(api != nullptr);
+
+  // tpu7x-4t-single must align with HAL geometry (2 chiplets per PCI function)
+  // and map 8 logical devices onto 4 serpentine 2x2 packages preserving D2D
+  // pairs (0,1), (2,3), (4,5), (6,7) with valid core_on_chip (0/1).
+  const int64_t expected_coords[8][3] = {
+      {0, 0, 0}, {0, 0, 0}, {1, 0, 0}, {1, 0, 0},
+      {1, 1, 0}, {1, 1, 0}, {0, 1, 0}, {0, 1, 0},
+  };
+
+  const char* expected_bdfs[8] = {
+      "0000:00:04.0", "0000:00:04.0", "0000:00:05.0", "0000:00:05.0",
+      "0000:00:06.0", "0000:00:06.0", "0000:00:07.0", "0000:00:07.0",
+  };
+
+  for (const char* topo_name : {"tpu7x-4t-single", "tpu7x_4t_single"}) {
+    unsetenv("OPENTPU_MOCK_DEVICE_ID");
+    // Unset OPENTPU_MOCK_CHIP so VfioTransport must resolve tpu7x-4t-single directly.
+    unsetenv("OPENTPU_MOCK_CHIP");
+    setenv("OPENTPU_MOCK", "1", 1);
+    setenv("OPENTPU_MOCK_TOPOLOGY", topo_name, 1);
+
+    PJRT_Client_Create_Args c_args = {};
+    c_args.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;
+    OT_CHECK(api->PJRT_Client_Create(&c_args) == nullptr && c_args.client != nullptr);
+
+    PJRT_Client_AddressableDevices_Args d_args = {};
+    d_args.struct_size = PJRT_Client_AddressableDevices_Args_STRUCT_SIZE;
+    d_args.client = c_args.client;
+    OT_CHECK(api->PJRT_Client_AddressableDevices(&d_args) == nullptr);
+    OT_CHECK(d_args.num_addressable_devices == 8u);
+
+    ot_device_geometry_t g7 = {};
+    OT_CHECK(ot_chip_geometry_for_device_id(0x0075u, &g7) == OT_OK);
+    OT_CHECK(g7.chip_gen == OT_CHIP_TPU7X);
+    OT_CHECK(g7.logical_chiplets_per_pci_func == 2u);
+    OT_CHECK(g7.mxu_rows == 256u && g7.mxu_cols == 256u);
+    OT_CHECK(g7.fp8_inner_rows == 4u && g7.fp8_inner_cols == 1u);
+    OT_CHECK(g7.supports_native_fp8 == 1u);
+    OT_CHECK(g7.hbm_bytes_per_logical_chiplet == (96ULL << 30));
+
+    for (size_t i = 0; i < 8u; ++i) {
+      const ot_context_t* dev_ctx = ot::pjrt_device_context_raw(d_args.addressable_devices[i]);
+      OT_CHECK(dev_ctx != nullptr);
+      ot_device_info_t dinfo = {};
+      ot_device_geometry_t dgeom = {};
+      OT_CHECK(ot_device_get_info(dev_ctx, &dinfo) == OT_OK);
+      OT_CHECK(ot_device_get_geometry(dev_ctx, &dgeom) == OT_OK);
+      OT_CHECK(dinfo.chip_gen == OT_CHIP_TPU7X);
+      OT_CHECK(dinfo.device_id == 0x0075u);
+      OT_CHECK(std::strcmp(dinfo.bdf, expected_bdfs[i]) == 0);
+      OT_CHECK(dgeom.logical_chiplets_per_pci_func == 2u);
+      OT_CHECK(dgeom.hbm_bytes_per_logical_chiplet == (96ULL << 30));
+
+      PJRT_Device_GetDescription_Args gd = {};
+      gd.struct_size = PJRT_Device_GetDescription_Args_STRUCT_SIZE;
+      gd.device = d_args.addressable_devices[i];
+      OT_CHECK(api->PJRT_Device_GetDescription(&gd) == nullptr);
+
+      PJRT_DeviceDescription_Id_Args id_args = {};
+      id_args.struct_size = PJRT_DeviceDescription_Id_Args_STRUCT_SIZE;
+      id_args.device_description = gd.device_description;
+      OT_CHECK(api->PJRT_DeviceDescription_Id(&id_args) == nullptr);
+      OT_CHECK(id_args.id == static_cast<int>(i));
+
+      PJRT_DeviceDescription_Kind_Args k_args = {};
+      k_args.struct_size = PJRT_DeviceDescription_Kind_Args_STRUCT_SIZE;
+      k_args.device_description = gd.device_description;
+      OT_CHECK(api->PJRT_DeviceDescription_Kind(&k_args) == nullptr);
+      OT_CHECK(std::string(k_args.device_kind, k_args.device_kind_size) == "TPU v7x");
+
+      PJRT_DeviceDescription_Attributes_Args attr_args = {};
+      attr_args.struct_size = PJRT_DeviceDescription_Attributes_Args_STRUCT_SIZE;
+      attr_args.device_description = gd.device_description;
+      OT_CHECK(api->PJRT_DeviceDescription_Attributes(&attr_args) == nullptr);
+      OT_CHECK(attr_args.num_attributes == 2u);
+      bool saw_coords = false, saw_core = false;
+      for (size_t ai = 0; ai < attr_args.num_attributes; ++ai) {
+        const PJRT_NamedValue& a = attr_args.attributes[ai];
+        std::string aname(a.name, a.name_size);
+        if (aname == "coords") {
+          OT_CHECK(a.type == PJRT_NamedValue_kInt64List && a.value_size == 3u);
+          OT_CHECK(a.int64_array_value[0] == expected_coords[i][0] &&
+                   a.int64_array_value[1] == expected_coords[i][1] &&
+                   a.int64_array_value[2] == expected_coords[i][2]);
+          saw_coords = true;
+        } else if (aname == "core_on_chip") {
+          OT_CHECK(a.type == PJRT_NamedValue_kInt64 &&
+                   a.int64_value == static_cast<int64_t>(i % 2));
+          saw_core = true;
+        }
+      }
+      OT_CHECK(saw_coords && saw_core);
+    }
+
+    std::vector<int> def_assign(8u, -1);
+    PJRT_Client_DefaultDeviceAssignment_Args da_args = {};
+    da_args.struct_size = PJRT_Client_DefaultDeviceAssignment_Args_STRUCT_SIZE;
+    da_args.client = c_args.client;
+    da_args.num_replicas = 8;
+    da_args.num_partitions = 1;
+    da_args.default_assignment = def_assign.data();
+    da_args.default_assignment_size = def_assign.size();
+    OT_CHECK(api->PJRT_Client_DefaultDeviceAssignment(&da_args) == nullptr);
+    for (size_t i = 0; i < 8u; ++i) {
+      OT_CHECK(def_assign[i] == static_cast<int>(i));
+    }
+
+    PJRT_Client_Destroy_Args cd_args = {};
+    cd_args.struct_size = PJRT_Client_Destroy_Args_STRUCT_SIZE;
+    cd_args.client = c_args.client;
+    OT_CHECK(api->PJRT_Client_Destroy(&cd_args) == nullptr);
+  }
+
+  // Reject malformed, whitespace-prefixed signed, or out-of-range OPENTPU_MOCK_DEVICE_ID
+  // consistently across both direct HAL ot_context_create() and PJRT_Client_Create().
+  for (const char* bad_did : {"0x0075junk", "\n-18446744073709551499", "0x10075"}) {
+    unsetenv("OPENTPU_MOCK_TOPOLOGY");
+    unsetenv("OPENTPU_MOCK_CHIP");
+    setenv("OPENTPU_MOCK", "1", 1);
+    setenv("OPENTPU_MOCK_DEVICE_ID", bad_did, 1);
+    ot_config_t bad_hal_cfg = ot_config_default();
+    bad_hal_cfg.mock_mode = 1;
+    ot_context_t* bad_hal_ctx = nullptr;
+    OT_CHECK(ot_context_create(&bad_hal_cfg, &bad_hal_ctx) != OT_OK && bad_hal_ctx == nullptr);
+    PJRT_Client_Create_Args bad_c = {};
+    bad_c.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;
+    PJRT_Error* bad_err = api->PJRT_Client_Create(&bad_c);
+    OT_CHECK(bad_err != nullptr);
+    PJRT_Error_GetCode_Args bad_gc = {};
+    bad_gc.struct_size = PJRT_Error_GetCode_Args_STRUCT_SIZE;
+    bad_gc.error = bad_err;
+    OT_CHECK(api->PJRT_Error_GetCode(&bad_gc) == nullptr);
+    OT_CHECK(bad_gc.code == PJRT_Error_Code_INVALID_ARGUMENT);
+    destroy_pjrt_error(api, bad_err);
+  }
+
+  // Reject tpu7x-4t-single + 0x0076 (2-fn device ID) on both HAL and PJRT, while
+  // tpu7x-4t-2fn (and tpu7x-4t + 0x0076) exposes 8 function BDFs (1 chiplet/fn, 768 GiB).
+  {
+    unsetenv("OPENTPU_MOCK_CHIP");
+    setenv("OPENTPU_MOCK", "1", 1);
+    setenv("OPENTPU_MOCK_TOPOLOGY", "tpu7x-4t-single", 1);
+    setenv("OPENTPU_MOCK_DEVICE_ID", "0x0076", 1);
+    ot_config_t single_cfg = ot_config_default();
+    single_cfg.mock_mode = 1;
+    ot_context_t* single_ctx = nullptr;
+    OT_CHECK(ot_context_create(&single_cfg, &single_ctx) != OT_OK && single_ctx == nullptr);
+    PJRT_Client_Create_Args s_c = {};
+    s_c.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;
+    PJRT_Error* s_err = api->PJRT_Client_Create(&s_c);
+    OT_CHECK(s_err != nullptr);
+    PJRT_Error_GetCode_Args s_gc = {};
+    s_gc.struct_size = PJRT_Error_GetCode_Args_STRUCT_SIZE;
+    s_gc.error = s_err;
+    OT_CHECK(api->PJRT_Error_GetCode(&s_gc) == nullptr);
+    OT_CHECK(s_gc.code == PJRT_Error_Code_INVALID_ARGUMENT);
+    destroy_pjrt_error(api, s_err);
+
+    unsetenv("OPENTPU_MOCK_DEVICE_ID");
+    setenv("OPENTPU_MOCK_TOPOLOGY", "tpu7x-4t-2fn", 1);
+    PJRT_Client_Create_Args f2_c = {};
+    f2_c.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;
+    OT_CHECK(api->PJRT_Client_Create(&f2_c) == nullptr && f2_c.client != nullptr);
+    PJRT_Client_AddressableDevices_Args f2_ad = {};
+    f2_ad.struct_size = PJRT_Client_AddressableDevices_Args_STRUCT_SIZE;
+    f2_ad.client = f2_c.client;
+    OT_CHECK(api->PJRT_Client_AddressableDevices(&f2_ad) == nullptr);
+    OT_CHECK(f2_ad.num_addressable_devices == 8u);
+    const char* two_fn_bdfs[8] = {
+        "0000:00:04.0", "0000:00:04.1", "0000:00:05.0", "0000:00:05.1",
+        "0000:00:06.0", "0000:00:06.1", "0000:00:07.0", "0000:00:07.1",
+    };
+    uint64_t total_two_fn_hbm = 0;
+    for (size_t i = 0; i < 8u; ++i) {
+      const ot_context_t* dctx = ot::pjrt_device_context_raw(f2_ad.addressable_devices[i]);
+      ot_device_info_t dinfo = {};
+      ot_device_geometry_t dgeom = {};
+      OT_CHECK(ot_device_get_info(dctx, &dinfo) == OT_OK);
+      OT_CHECK(ot_device_get_geometry(dctx, &dgeom) == OT_OK);
+      OT_CHECK(std::strcmp(dinfo.bdf, two_fn_bdfs[i]) == 0);
+      OT_CHECK(dinfo.device_id == 0x0076u);
+      OT_CHECK(dgeom.logical_chiplets_per_pci_func == 1u);
+      total_two_fn_hbm += static_cast<uint64_t>(dgeom.logical_chiplets_per_pci_func) *
+                          dgeom.hbm_bytes_per_logical_chiplet;
+    }
+    OT_CHECK(total_two_fn_hbm == (768ULL << 30));
+    PJRT_Client_Destroy_Args f2_cd = {};
+    f2_cd.struct_size = PJRT_Client_Destroy_Args_STRUCT_SIZE;
+    f2_cd.client = f2_c.client;
+    OT_CHECK(api->PJRT_Client_Destroy(&f2_cd) == nullptr);
+
+    // Reject tpu7x-4t-2fn + 0x0063 consistently in BOTH HAL and PJRT.
+    setenv("OPENTPU_MOCK_DEVICE_ID", "0x0063", 1);
+    ot_context_t* bad_m_ctx = nullptr;
+    OT_CHECK(ot_context_create(&single_cfg, &bad_m_ctx) != OT_OK && bad_m_ctx == nullptr);
+    PJRT_Client_Create_Args bad_m_c = {};
+    bad_m_c.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;
+    PJRT_Error* bad_m_err = api->PJRT_Client_Create(&bad_m_c);
+    OT_CHECK(bad_m_err != nullptr);
+    destroy_pjrt_error(api, bad_m_err);
+
+    // Unnamed OPENTPU_MOCK_DEVICE_ID=0x0076 resolves to 2-fn (1 chiplet/fn,
+    // distinct .0/.1 PCI function BDFs on 1 package in PJRT, and 1u on HAL).
+    unsetenv("OPENTPU_MOCK_TOPOLOGY");
+    setenv("OPENTPU_MOCK_DEVICE_ID", "0x0076", 1);
+    ot_context_t* u76_ctx = nullptr;
+    OT_CHECK(ot_context_create(&single_cfg, &u76_ctx) == OT_OK && u76_ctx != nullptr);
+    ot_device_geometry_t u76_geom = {};
+    OT_CHECK(ot_device_get_geometry(u76_ctx, &u76_geom) == OT_OK);
+    OT_CHECK(u76_geom.logical_chiplets_per_pci_func == 1u);
+    ot_context_destroy(u76_ctx);
+
+    PJRT_Client_Create_Args u76_c = {};
+    u76_c.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;
+    OT_CHECK(api->PJRT_Client_Create(&u76_c) == nullptr && u76_c.client != nullptr);
+    PJRT_Client_AddressableDevices_Args u76_ad = {};
+    u76_ad.struct_size = PJRT_Client_AddressableDevices_Args_STRUCT_SIZE;
+    u76_ad.client = u76_c.client;
+    OT_CHECK(api->PJRT_Client_AddressableDevices(&u76_ad) == nullptr);
+    OT_CHECK(u76_ad.num_addressable_devices == 2u);
+    ot_device_info_t u0_info = {};
+    ot_device_info_t u1_info = {};
+    ot_device_geometry_t u0_geom = {};
+    OT_CHECK(ot_device_get_info(ot::pjrt_device_context_raw(u76_ad.addressable_devices[0]), &u0_info) == OT_OK);
+    OT_CHECK(ot_device_get_info(ot::pjrt_device_context_raw(u76_ad.addressable_devices[1]), &u1_info) == OT_OK);
+    OT_CHECK(ot_device_get_geometry(ot::pjrt_device_context_raw(u76_ad.addressable_devices[0]), &u0_geom) == OT_OK);
+    OT_CHECK(std::strcmp(u0_info.bdf, "0000:00:04.0") == 0);
+    OT_CHECK(std::strcmp(u1_info.bdf, "0000:00:04.1") == 0);
+    OT_CHECK(u0_geom.logical_chiplets_per_pci_func == 1u);
+    PJRT_Client_Destroy_Args u76_cd = {};
+    u76_cd.struct_size = PJRT_Client_Destroy_Args_STRUCT_SIZE;
+    u76_cd.client = u76_c.client;
+    OT_CHECK(api->PJRT_Client_Destroy(&u76_cd) == nullptr);
+
+    // Explicit OPENTPU_MOCK_TOPOLOGY=tpu7x-4t-single rejects a non-zero PCI
+    // function BDF (.1) in both direct HAL and PJRT instead of silently
+    // overriding the single-fn profile.
+    unsetenv("OPENTPU_MOCK_DEVICE_ID");
+    setenv("OPENTPU_MOCK_TOPOLOGY", "tpu7x-4t-single", 1);
+    ot_config_t dot1_cfg = single_cfg;
+    dot1_cfg.bdf = "0000:00:04.1";
+    ot_context_t* dot1_ctx = nullptr;
+    OT_CHECK(ot_context_create(&dot1_cfg, &dot1_ctx) != OT_OK && dot1_ctx == nullptr);
+    dot1_cfg.bdf = "0000:00:04.0";
+    OT_CHECK(ot_context_create(&dot1_cfg, &dot1_ctx) == OT_OK && dot1_ctx != nullptr);
+    ot_device_geometry_t dot0_geom = {};
+    OT_CHECK(ot_device_get_geometry(dot1_ctx, &dot0_geom) == OT_OK);
+    OT_CHECK(dot0_geom.logical_chiplets_per_pci_func == 2u);
+    ot_context_destroy(dot1_ctx);
+  }
+
+  unsetenv("OPENTPU_MOCK_DEVICE_ID");
+  unsetenv("OPENTPU_MOCK_TOPOLOGY");
+  unsetenv("OPENTPU_MOCK_CHIP");
+  unsetenv("OPENTPU_MOCK");
+  printf("[PASS] test_pjrt_single_chiplet_tpu7x_enumeration\n");
 }
 
 static void test_pjrt_multidevice_isolation_and_topology() {
@@ -3216,7 +3478,7 @@ static void test_pjrt_multidevice_isolation_and_topology() {
   }
 
   // 8. Conflicting mock topology + device ID / chip selectors must fail with INVALID_ARGUMENT,
-  //    while matching guest Ironwood VFIO ID (0x0076) + tpu7x-4t succeeds consistently.
+  //    while matching provisional 0x0076 2-fn Ironwood candidate + tpu7x-4t succeeds consistently.
   {
     setenv("OPENTPU_MOCK", "1", 1);
     unsetenv("OPENTPU_MOCK_CHIP");
@@ -3252,12 +3514,182 @@ static void test_pjrt_multidevice_isolation_and_topology() {
     ot_device_info_t dinfo = {};
     OT_CHECK(ot_device_get_info(ot::pjrt_device_context_raw(ad.addressable_devices[0]), &dinfo) == OT_OK);
     OT_CHECK(dinfo.chip_gen == OT_CHIP_TPU7X && dinfo.device_id == 0x0076u);
+    const ot_context_t* dev1_ctx = ot::pjrt_device_context_raw(ad.addressable_devices[1]);
+    OT_CHECK(dev1_ctx != nullptr && dev1_ctx->cfg.bdf == dev1_ctx->info.bdf &&
+             std::strcmp(dev1_ctx->cfg.bdf, "0000:00:04.1") == 0);
 
     PJRT_Client_Destroy_Args cd = {};
     cd.struct_size = PJRT_Client_Destroy_Args_STRUCT_SIZE;
     cd.client = cc_ok.client;
     OT_CHECK(api->PJRT_Client_Destroy(&cd) == nullptr);
     unsetenv("OPENTPU_MOCK_DEVICE_ID");
+
+    // Unrecognized OPENTPU_MOCK_TOPOLOGY / OPENTPU_MOCK_CHIP must fail closed (never silently fall back to v5e).
+    unsetenv("OPENTPU_MOCK_CHIP");
+    unsetenv("OPENTPU_MOCK_DEVICE_ID");
+    setenv("OPENTPU_MOCK_TOPOLOGY", "tpu7x-4t-2f", 1);
+    ot_context_t* typo_ctx = nullptr;
+    ot_config_t typo_cfg = ot_config_default();
+    typo_cfg.mock_mode = 1;
+    OT_CHECK(ot_context_create(&typo_cfg, &typo_ctx) == OT_ERR_DEVICE && typo_ctx == nullptr);
+    OT_CHECK(ot_context_last_error(nullptr) != nullptr &&
+             std::strstr(ot_context_last_error(nullptr), "unrecognized OPENTPU_MOCK_TOPOLOGY") != nullptr);
+    PJRT_Client_Create_Args cc_typo_topo = {};
+    cc_typo_topo.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;
+    PJRT_Error* err_typo_topo = api->PJRT_Client_Create(&cc_typo_topo);
+    OT_CHECK(err_typo_topo != nullptr && get_err_code(err_typo_topo) == PJRT_Error_Code_INVALID_ARGUMENT);
+    OT_CHECK(cc_typo_topo.client == nullptr);
+    destroy_pjrt_error(api, err_typo_topo);
+
+    unsetenv("OPENTPU_MOCK_TOPOLOGY");
+    setenv("OPENTPU_MOCK_CHIP", "tpu7xx", 1);
+    OT_CHECK(ot_context_create(&typo_cfg, &typo_ctx) == OT_ERR_DEVICE && typo_ctx == nullptr);
+    OT_CHECK(ot_context_last_error(nullptr) != nullptr &&
+             std::strstr(ot_context_last_error(nullptr), "unrecognized OPENTPU_MOCK_CHIP") != nullptr);
+    PJRT_Client_Create_Args cc_typo_chip = {};
+    cc_typo_chip.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;
+    PJRT_Error* err_typo_chip = api->PJRT_Client_Create(&cc_typo_chip);
+    OT_CHECK(err_typo_chip != nullptr && get_err_code(err_typo_chip) == PJRT_Error_Code_INVALID_ARGUMENT);
+    OT_CHECK(cc_typo_chip.client == nullptr);
+    destroy_pjrt_error(api, err_typo_chip);
+    unsetenv("OPENTPU_MOCK_CHIP");
+
+    // R13-17: Unsupported numeric OPENTPU_MOCK_DEVICE_ID must fail closed.
+    setenv("OPENTPU_MOCK_DEVICE_ID", "0x0077", 1);
+    OT_CHECK(ot_context_create(&typo_cfg, &typo_ctx) == OT_ERR_DEVICE && typo_ctx == nullptr);
+    PJRT_Client_Create_Args cc_bad_did2 = {};
+    cc_bad_did2.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;
+    PJRT_Error* err_bad_did2 = api->PJRT_Client_Create(&cc_bad_did2);
+    OT_CHECK(err_bad_did2 != nullptr && get_err_code(err_bad_did2) == PJRT_Error_Code_INVALID_ARGUMENT);
+    OT_CHECK(cc_bad_did2.client == nullptr);
+    destroy_pjrt_error(api, err_bad_did2);
+    unsetenv("OPENTPU_MOCK_DEVICE_ID");
+
+    // R13-18: Conflicting duplicate visible_devices / allowed_devices options must fail closed.
+    int64_t vis_neg = -1;
+    int64_t vis_ok = 0;
+    PJRT_NamedValue vis_pair[2] = {};
+    vis_pair[0].struct_size = PJRT_NamedValue_STRUCT_SIZE;
+    vis_pair[0].name = "visible_devices";
+    vis_pair[0].name_size = std::strlen(vis_pair[0].name);
+    vis_pair[0].type = PJRT_NamedValue_kInt64List;
+    vis_pair[0].int64_array_value = &vis_neg;
+    vis_pair[0].value_size = 1;
+    vis_pair[1].struct_size = PJRT_NamedValue_STRUCT_SIZE;
+    vis_pair[1].name = "allowed_devices";
+    vis_pair[1].name_size = std::strlen(vis_pair[1].name);
+    vis_pair[1].type = PJRT_NamedValue_kInt64List;
+    vis_pair[1].int64_array_value = &vis_ok;
+    vis_pair[1].value_size = 1;
+    PJRT_Client_Create_Args cc_dup_vis = {};
+    cc_dup_vis.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;
+    cc_dup_vis.create_options = vis_pair;
+    cc_dup_vis.num_options = 2;
+    PJRT_Error* err_dup_vis = api->PJRT_Client_Create(&cc_dup_vis);
+    OT_CHECK(err_dup_vis != nullptr && get_err_code(err_dup_vis) == PJRT_Error_Code_INVALID_ARGUMENT);
+    OT_CHECK(cc_dup_vis.client == nullptr);
+    destroy_pjrt_error(api, err_dup_vis);
+
+    // Reject oversized visible_devices list (> 64) before copying or quadratic dedupe.
+    std::vector<int64_t> oversized_vis(65, 0);
+    for (size_t i = 0; i < oversized_vis.size(); ++i) oversized_vis[i] = static_cast<int64_t>(i);
+    PJRT_NamedValue vis_opt = {};
+    vis_opt.struct_size = PJRT_NamedValue_STRUCT_SIZE;
+    vis_opt.name = "visible_devices";
+    vis_opt.name_size = std::strlen(vis_opt.name);
+    vis_opt.type = PJRT_NamedValue_kInt64List;
+    vis_opt.int64_array_value = oversized_vis.data();
+    vis_opt.value_size = oversized_vis.size();
+    PJRT_Client_Create_Args cc_big = {};
+    cc_big.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;
+    cc_big.create_options = &vis_opt;
+    cc_big.num_options = 1;
+    PJRT_Error* err_big = api->PJRT_Client_Create(&cc_big);
+    OT_CHECK(err_big != nullptr);
+    OT_CHECK(cc_big.client == nullptr);
+    destroy_pjrt_error(api, err_big);
+
+    // Sysfs layout probe enforces shared [0, 65535] runtime chip_id contract.
+    char sysfs_tmpl[] = "/tmp/ot_probe_sysfs_XXXXXX";
+    char* sysfs_dir = ::mkdtemp(sysfs_tmpl);
+    OT_CHECK(sysfs_dir != nullptr);
+    auto write_bytes = [](const std::string& p, const char* content, size_t n) {
+      int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+      OT_CHECK(fd >= 0);
+      OT_CHECK(::write(fd, content, n) == static_cast<ssize_t>(n));
+      ::close(fd);
+    };
+    auto write_text = [&](const std::string& p, const char* content) {
+      write_bytes(p, content, std::strlen(content));
+    };
+    const std::string d0 = std::string(sysfs_dir) + "/0000:00:04.0";
+    const std::string d1 = std::string(sysfs_dir) + "/0000:00:05.0";
+    OT_CHECK(::mkdir(d0.c_str(), 0700) == 0);
+    OT_CHECK(::mkdir(d1.c_str(), 0700) == 0);
+    for (const auto& d : {d0, d1}) {
+      write_text(d + "/vendor", "0x1ae0\n");
+      write_text(d + "/device", "0x0075\n");
+      write_text(d + "/numa_node", "0\n");
+      write_text(d + "/chip_id", "65536\n");
+    }
+    OT_CHECK(!ot::probe_tpu7x_two_fn_layout_from_sysfs(sysfs_dir));
+    std::string padded_over = std::string(255, '0') + "65536\n";
+    write_text(d0 + "/chip_id", padded_over.c_str());
+    write_text(d1 + "/chip_id", padded_over.c_str());
+    OT_CHECK(!ot::probe_tpu7x_two_fn_layout_from_sysfs(sysfs_dir));
+    write_text(d0 + "/chip_id", "000001\n");
+    write_text(d1 + "/chip_id", "000001\n");
+    OT_CHECK(!ot::probe_tpu7x_two_fn_layout_from_sysfs(sysfs_dir));
+    write_text(d0 + "/chip_id", "\x0b" "1\x0c");
+    write_text(d1 + "/chip_id", "\x0b" "1\x0c");
+    OT_CHECK(!ot::probe_tpu7x_two_fn_layout_from_sysfs(sysfs_dir));
+    const char nul_attr[] = {'1', '\0', 'j', 'u', 'n', 'k', '\n'};
+    write_bytes(d0 + "/chip_id", nul_attr, sizeof(nul_attr));
+    write_bytes(d1 + "/chip_id", nul_attr, sizeof(nul_attr));
+    OT_CHECK(!ot::probe_tpu7x_two_fn_layout_from_sysfs(sysfs_dir));
+    write_text(d0 + "/chip_id", "65535\n");
+    write_text(d1 + "/chip_id", "65535\n");
+    OT_CHECK(ot::probe_tpu7x_two_fn_layout_from_sysfs(sysfs_dir));
+
+    // R15-9: VFIO discovery refuses unvalidated 0x0075/0x0076 (0xff0000 or 0x120000) with explicit diagnostic.
+    const std::string fake_drv_root = std::string(sysfs_dir) + "/_drv";
+    const std::string fake_vfio_drv = fake_drv_root + "/vfio-pci";
+    const std::string fake_grp_root = std::string(sysfs_dir) + "/_grp";
+    const std::string fake_grp0 = fake_grp_root + "/0";
+    const std::string fake_grp1 = fake_grp_root + "/1";
+    OT_CHECK(::mkdir(fake_drv_root.c_str(), 0700) == 0);
+    OT_CHECK(::mkdir(fake_vfio_drv.c_str(), 0700) == 0);
+    OT_CHECK(::mkdir(fake_grp_root.c_str(), 0700) == 0);
+    OT_CHECK(::mkdir(fake_grp0.c_str(), 0700) == 0);
+    OT_CHECK(::mkdir(fake_grp1.c_str(), 0700) == 0);
+    write_text(d0 + "/class", "0xff0000\n");
+    write_text(d1 + "/device", "0x0076\n");
+    write_text(d1 + "/class", "0x120000\n");
+    OT_CHECK(::symlink(fake_vfio_drv.c_str(), (d0 + "/driver").c_str()) == 0);
+    OT_CHECK(::symlink(fake_grp0.c_str(), (d0 + "/iommu_group").c_str()) == 0);
+    OT_CHECK(::symlink(fake_vfio_drv.c_str(), (d1 + "/driver").c_str()) == 0);
+    OT_CHECK(::symlink(fake_grp1.c_str(), (d1 + "/iommu_group").c_str()) == 0);
+    ot::PciDiscoveryEntry disc_entry;
+    std::string disc_err;
+    OT_CHECK(!ot::discover_vfio_tpu_in_sysfs(sysfs_dir, "0000:00:04.0", &disc_entry, &disc_err));
+    OT_CHECK(disc_err.find("Unsupported TPU PCI device 0000:00:04.0") != std::string::npos);
+    disc_err.clear();
+    OT_CHECK(!ot::discover_vfio_tpu_in_sysfs(sysfs_dir, "0000:00:05.0", &disc_entry, &disc_err));
+    OT_CHECK(disc_err.find("Unsupported TPU PCI device 0000:00:05.0") != std::string::npos);
+    OT_CHECK(disc_err.find("only validated v5e") != std::string::npos);
+
+    for (const auto& d : {d0, d1}) {
+      for (const char* f : {"vendor", "device", "class", "numa_node", "chip_id", "driver", "iommu_group"}) {
+        ::unlink((d + "/" + f).c_str());
+      }
+      ::rmdir(d.c_str());
+    }
+    ::rmdir(fake_vfio_drv.c_str());
+    ::rmdir(fake_drv_root.c_str());
+    ::rmdir(fake_grp0.c_str());
+    ::rmdir(fake_grp1.c_str());
+    ::rmdir(fake_grp_root.c_str());
+    ::rmdir(sysfs_dir);
   }
 
   unsetenv("OPENTPU_MOCK_TOPOLOGY");
@@ -3282,6 +3714,7 @@ int main() {
   test_mock_multitile_and_quant_matmul();
   test_multigen_hal_geometry_and_rebar();
   test_pjrt_dual_chiplet_tpu7x_enumeration();
+  test_pjrt_single_chiplet_tpu7x_enumeration();
   test_pjrt_multidevice_isolation_and_topology();
   printf("ALL_HOST_TESTS_PASSED\n");
   return 0;

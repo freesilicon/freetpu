@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -714,6 +715,46 @@ MockTopologyProfile parse_mock_topology_profile(const char* val) {
         return MockTopologyProfile::TPU7X_4T;
     }
     return MockTopologyProfile::AUTO;
+}
+
+int resolve_spmd_chips_spec(const char* raw_env, int available_devices) {
+    if (available_devices <= 0) {
+        throw std::runtime_error("no PJRT devices available");
+    }
+    if (raw_env == nullptr || *raw_env == '\0') {
+        return 1;
+    }
+    int requested = 0;
+    if (std::strcmp(raw_env, "auto") == 0 || std::strcmp(raw_env, "AUTO") == 0) {
+        return std::min(available_devices, 16);
+    }
+    if (raw_env[0] < '0' || raw_env[0] > '9') {
+        throw std::runtime_error(
+            std::string("Invalid CLOUDTPU_SPMD_CHIPS=") + raw_env +
+            " (expected 'auto' or positive integer >= 1)");
+    }
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(raw_env, &end, 10);
+    if (errno != 0 || end == raw_env || *end != '\0' || parsed < 1 ||
+        parsed > std::numeric_limits<int>::max()) {
+        throw std::runtime_error(
+            std::string("Invalid CLOUDTPU_SPMD_CHIPS=") + raw_env +
+            " (expected 'auto' or positive integer >= 1)");
+    }
+    requested = static_cast<int>(parsed);
+    if (requested > 16) {
+        throw std::runtime_error(
+            "CLOUDTPU_SPMD_CHIPS=" + std::to_string(requested) +
+            " exceeds supported SPMD maximum (16); available PJRT devices=" +
+            std::to_string(available_devices));
+    }
+    if (requested > available_devices) {
+        throw std::runtime_error(
+            "CLOUDTPU_SPMD_CHIPS=" + std::to_string(requested) +
+            " exceeds available PJRT devices (" + std::to_string(available_devices) + ")");
+    }
+    return requested;
 }
 
 bool is_tpu7x_device_kind(const std::string& kind) {

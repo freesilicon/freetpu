@@ -1,6 +1,6 @@
 # Cloud TPU Ops Plumbing: Container CDI & Prometheus Telemetry
 
-FreeTPU Pillar 6 brings GPU-grade operational ergonomics (`dcgm-exporter` + `nvidia-container-toolkit` + Kubernetes device plumbing) to VFIO-backed Google Cloud TPU VMs (`v5e`, `v5p`, `v6e` Trillium) using zero-dependency Python tooling over standard Linux sysfs (`vendor=0x1ae0`) and VFIO (`/dev/vfio/*`).
+FreeTPU Pillar 6 brings GPU-grade operational ergonomics (`dcgm-exporter` + `nvidia-container-toolkit` + Kubernetes device plumbing) to VFIO-backed Google Cloud TPU VMs (`v5e`, `v5p`, `v6e` Trillium, and provisional `tpu7x` Ironwood `0x0075`/`0x0076` candidates) using zero-dependency Python tooling over standard Linux sysfs (`vendor=0x1ae0`) and VFIO (`/dev/vfio/*`).
 
 ---
 
@@ -12,9 +12,9 @@ FreeTPU Pillar 6 brings GPU-grade operational ergonomics (`dcgm-exporter` + `nvi
 | `nvidia-ctk cdi generate` | `freetpu-cdi generate` (CNCF CDI `v0.6.0` default, `--cdi-version 1.1.0` opt-in) | [`ops/tpu-cdi/freetpu_cdi.py`](../../ops/tpu-cdi/freetpu_cdi.py) |
 | `k8s-device-plugin` / GPU Operator | K8s DaemonSet + DRA / CDI Pod Manifests | [`ops/tpu-cdi/manifests/`](../../ops/tpu-cdi/manifests/k8s-tpu-cdi-daemonset.yaml) |
 
-VFIO-backed Cloud TPU VMs (`v5e`, `v5p`, `v6e` Trillium) expose each TPU chip as a PCI function (`vendor=0x1ae0`) bound to the standard Linux `vfio-pci` kernel driver, with per-IOMMU-group character nodes at `/dev/vfio/<group>` and the shared VFIO container at `/dev/vfio/vfio`.
+VFIO-backed Cloud TPU VMs (`v5e`, `v5p`, `v6e` Trillium, and provisional `tpu7x` Ironwood `0x0075`/`0x0076`) expose each TPU chip (or chiplet pair in 2-fn layouts) as PCI function(s) (`vendor=0x1ae0`) bound to the standard Linux `vfio-pci` kernel driver, with per-IOMMU-group character nodes at `/dev/vfio/<group>` and the shared VFIO container at `/dev/vfio/vfio`.
 
-> **Cloud TPU v2 / v3 / v4 (`/dev/accel*`) Scope Note:** Google Cloud TPU `v2`, `v3`, and `v4` hosts use Google's `/dev/accel*` character device interface rather than `vfio-pci` + `/dev/vfio/*`. `tpu-exporter` still recognizes `v2/v3` and `v4` PCI IDs for `freetpu_tpu_info` inventory discovery, but `freetpu-cdi` passthrough, VFIO readiness (`freetpu_tpu_health_status`), and `/dev/vfio/*` PID tracking are scoped strictly to VFIO-backed hosts (`v5e`, `v5p`, `v6e` Trillium).
+> **Cloud TPU v2 / v3 / v4 (`/dev/accel*`) Scope Note:** Google Cloud TPU `v2`, `v3`, and `v4` hosts use Google's `/dev/accel*` character device interface rather than `vfio-pci` + `/dev/vfio/*`. `tpu-exporter` still recognizes `v2/v3` and `v4` PCI IDs for `freetpu_tpu_info` inventory discovery, but `freetpu-cdi` passthrough, VFIO readiness (`freetpu_tpu_health_status`), and `/dev/vfio/*` PID tracking are scoped strictly to VFIO-backed hosts (`v5e`, `v5p`, `v6e` Trillium, and provisional `tpu7x` Ironwood `0x0075`/`0x0076` pending live Day-1 confirmation).
 
 ### Supported Google TPU PCI Device IDs (`vendor=0x1ae0`)
 
@@ -27,8 +27,8 @@ VFIO-backed Cloud TPU VMs (`v5e`, `v5p`, `v6e` Trillium) expose each TPU chip as
 | `0x0063` | `v5e` | TPU v5e | 16 GiB | `vfio-pci` (`/dev/vfio/*`, full exporter + CDI) |
 | `0x006e` | `v6e-pf` | TPU v6e (PF) | 32 GiB | `vfio-pci` (`/dev/vfio/*`, sysfs/VFIO inventory + CDI; upstream `tpu-info` CLI discovery omits `0x006e`, while `tpu_exporter.py` maps `0x006e` to `TpuChip.V6E` and queries a reachable `libtpu` endpoint via direct gRPC or `tpu_info.metrics` fallback) |
 | `0x006f` | `v6e` | TPU v6e (Trillium) | 32 GiB | `vfio-pci` (`/dev/vfio/*`, full exporter + CDI) |
-| `0x0075` | `tpu7x` | TPU tpu7x (Ironwood, pending live hardware confirmation `#21`) | 192 GiB | `vfio-pci` (`/dev/vfio/*` or `iommufd`, pending live HW confirmation) |
-| `0x0076` | `tpu7x` | TPU tpu7x (Ironwood) | 192 GiB | `vfio-pci` (`/dev/vfio/*` or `iommufd`, matches upstream `tpu-info` Ironwood ID) |
+| `0x0075` | `tpu7x` | TPU tpu7x (Ironwood, pending live hardware confirmation `#21`) | 192 GiB | `vfio-pci` (`/dev/vfio/*` or `iommufd`, provisional candidate pending live Day-1 `lspci -nn`) |
+| `0x0076` | `tpu7x` | TPU tpu7x (Ironwood, pending live hardware confirmation `#21`) | 192 GiB | `vfio-pci` (`/dev/vfio/*` or `iommufd`, provisional upstream `tpu-info` Ironwood ID pending live Day-1 `lspci -nn`) |
 
 > **TPU v6e PF (`0x006e`) note:** Upstream `tpu-info` CLI discovery recognizes the v6e virtual function (`0x006f`) and omits the physical function (`0x006e`), exiting before querying `libtpu` if only `0x006e` is present. On PF-only `0x006e` hosts, `tpu_exporter.py` maps `0x006e` directly to `TpuChip.V6E` and falls back to the Python `tpu_info.metrics` gRPC client against `--runtime-metrics-addr` (default `127.0.0.1:8431`) when the `tpu-info` Python package is installed, so live HBM and duty-cycle telemetry works on PF-only hosts without reconfiguring PCI devices (while PCI/VFIO inventory, readiness, active PIDs, and `freetpu-cdi` work without `tpu-info`).
 

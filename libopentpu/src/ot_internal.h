@@ -41,6 +41,28 @@ struct RebarCapabilityInfo {
 // Parse a 0x1234 hex sysfs attribute safely (no exceptions).
 bool parse_hex_u64(const std::string& text, uint64_t* out);
 
+// Parse an unsigned 16-bit non-zero PCI device ID (no sign/overflow/trailing junk).
+bool parse_mock_device_id(const char* raw, uint16_t* out);
+
+struct MockProfileSpec {
+  uint16_t device_id = 0x0063u;
+  ot_chip_gen_t chip_gen = OT_CHIP_V5E;
+  size_t pci_funcs = 1;
+  size_t chiplets_per_func = 1;
+  bool is_tpu7x_two_fn = false;
+  bool has_named_topo = false;
+  bool single_fn_only = false;
+};
+
+// Shared validation/resolution of OPENTPU_MOCK_TOPOLOGY / _DEVICE_ID / _CHIP
+// used identically by both HAL ot_context_create() and PJRT_Client_Create().
+bool resolve_mock_profile(MockProfileSpec* out, std::string* err);
+
+// Inspect PCI sysfs directory for 2-fn Ironwood evidence (0x0076, non-.0 functions,
+// >4 TPU7x functions, multifunction slot siblings, or same-domain shared chip_id).
+bool probe_tpu7x_two_fn_layout_from_sysfs(const char* sysfs_pci_root);
+bool probe_linux_tpu7x_two_fn_layout();
+
 // HAL geometry lookup across Google Cloud TPU generations (0x0063 v5e, 0x006e/0x006f v6e,
 // 0x0075/0x0076 Ironwood tpu7x dual-chiplet). Returns false on unknown device_id.
 bool chip_geometry_for_device_id(uint16_t device_id, ot_device_geometry_t* out);
@@ -55,6 +77,12 @@ bool parse_pcie_rebar_cap(const uint8_t* cfg_bytes, size_t cfg_len, RebarCapabil
 
 // Enumerate all visible 0x1ae0 Google Cloud TPU PCI functions on Linux sysfs (sorted by BDF).
 bool enumerate_linux_tpus(std::vector<PciDiscoveryEntry>* out, std::string* err);
+
+// Inspect a PCI sysfs directory for a supported vfio-pci Google Cloud TPU (0x1ae0:0x0063,
+// class=0xff0000), failing closed with an explicit pre-open refusal if preferred_bdf selects
+// an unvalidated 0x1ae0 vfio-pci accelerator device or class.
+bool discover_vfio_tpu_in_sysfs(const char* sysfs_pci_root, const char* preferred_bdf,
+                                PciDiscoveryEntry* out, std::string* err);
 
 // Simple monotonic IOVA bump/free-list allocator over valid IOMMU ranges.
 struct IovaBlock {
@@ -238,6 +266,7 @@ struct ot_context {
   std::mutex mu;
   ot_config_t cfg{};
   ot_device_info_t info{};
+  uint32_t logical_chiplets_per_pci_func_override = 0;
   ot::VfioTransport transport{};
   ot::Bar4Descriptor bar4_desc{};
   std::vector<ot_buffer_t*> live_buffers;

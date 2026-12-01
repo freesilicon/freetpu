@@ -1105,6 +1105,14 @@ PJRT_Error* ot_pjrt_client_create(PJRT_Client_Create_Args* args) {
       if (opt.value_size == 0 || !opt.int64_array_value) {
         return make_err(PJRT_Error_Code_INVALID_ARGUMENT, "visible_devices must be non-empty");
       }
+      if (opt.value_size > 64u) {
+        return make_err(PJRT_Error_Code_INVALID_ARGUMENT,
+                        "visible_devices exceeds maximum device count");
+      }
+      if (has_visible_devs) {
+        return make_err(PJRT_Error_Code_INVALID_ARGUMENT,
+                        "duplicate visible_devices or allowed_devices option");
+      }
       has_visible_devs = true;
       visible_devs.assign(opt.int64_array_value, opt.int64_array_value + opt.value_size);
     }
@@ -1117,10 +1125,9 @@ PJRT_Error* ot_pjrt_client_create(PJRT_Client_Create_Args* args) {
   // Validate visible_devices before opening any live VFIO context (which may issue VFIO_DEVICE_RESET).
   // In live mode OpenTPU exposes only single device 0; reject negative, duplicate, or non-zero IDs early.
   if (has_visible_devs) {
-    std::vector<int64_t> seen;
-    seen.reserve(visible_devs.size());
+    bool seen[64] = {};
     for (int64_t vid : visible_devs) {
-      if (vid < 0) {
+      if (vid < 0 || vid >= 64) {
         return make_err(PJRT_Error_Code_INVALID_ARGUMENT,
                         "visible_devices index out of range");
       }
@@ -1128,11 +1135,11 @@ PJRT_Error* ot_pjrt_client_create(PJRT_Client_Create_Args* args) {
         return make_err(PJRT_Error_Code_INVALID_ARGUMENT,
                         "visible_devices index out of range for live single-device OpenTPU");
       }
-      if (std::find(seen.begin(), seen.end(), vid) != seen.end()) {
+      if (seen[static_cast<size_t>(vid)]) {
         return make_err(PJRT_Error_Code_INVALID_ARGUMENT,
                         "duplicate device index in visible_devices");
       }
-      seen.push_back(vid);
+      seen[static_cast<size_t>(vid)] = true;
     }
   }
 
@@ -1143,116 +1150,34 @@ PJRT_Error* ot_pjrt_client_create(PJRT_Client_Create_Args* args) {
   size_t chiplets_per_func = 1;
 
   if (cfg.mock_mode) {
-    auto parse_mock_chip_env = [](const char* s) -> ot_chip_gen_t {
-      if (!s || !s[0]) return OT_CHIP_UNKNOWN;
-      if (std::strcmp(s, "tpu7x") == 0 || std::strcmp(s, "ironwood") == 0 ||
-          std::strcmp(s, "v7x") == 0) {
-        return OT_CHIP_TPU7X;
-      }
-      if (std::strcmp(s, "v6e") == 0 || std::strcmp(s, "trillium") == 0) {
-        return OT_CHIP_V6E;
-      }
-      if (std::strcmp(s, "v5e") == 0 || std::strcmp(s, "v5lite") == 0) {
-        return OT_CHIP_V5E;
-      }
-      return OT_CHIP_UNKNOWN;
-    };
-
-    bool has_named_topo = false;
-    ot_chip_gen_t topo_gen = OT_CHIP_UNKNOWN;
-    uint16_t topo_did = 0x0063u;
-    if (const char* topo_env = std::getenv("OPENTPU_MOCK_TOPOLOGY")) {
-      if (std::strcmp(topo_env, "tpu7x-1t") == 0 || std::strcmp(topo_env, "tpu7x_1t") == 0) {
-        has_named_topo = true;
-        topo_gen = OT_CHIP_TPU7X;
-        topo_did = 0x0075u;
-        pci_funcs = 1;
-        chiplets_per_func = 2;
-      } else if (std::strcmp(topo_env, "tpu7x-4t") == 0 || std::strcmp(topo_env, "tpu7x_4t") == 0) {
-        has_named_topo = true;
-        topo_gen = OT_CHIP_TPU7X;
-        topo_did = 0x0075u;
-        pci_funcs = 4;
-        chiplets_per_func = 2;
-      } else if (std::strcmp(topo_env, "v6e-8") == 0 || std::strcmp(topo_env, "v6e_8") == 0) {
-        has_named_topo = true;
-        topo_gen = OT_CHIP_V6E;
-        topo_did = 0x006fu;
-        pci_funcs = 8;
-        chiplets_per_func = 1;
-      } else if (std::strcmp(topo_env, "v5e-1") == 0 || std::strcmp(topo_env, "v5e_1") == 0) {
-        has_named_topo = true;
-        topo_gen = OT_CHIP_V5E;
-        topo_did = 0x0063u;
-        pci_funcs = 1;
-        chiplets_per_func = 1;
+    ot::MockProfileSpec mock_spec = {};
+    std::string mock_err;
+    if (!ot::resolve_mock_profile(&mock_spec, &mock_err)) {
+      return make_err(PJRT_Error_Code_INVALID_ARGUMENT, mock_err);
+    }
+    if (mock_spec.single_fn_only && cfg.bdf && cfg.bdf[0]) {
+      const size_t bdf_len = std::strlen(cfg.bdf);
+      if (bdf_len >= 2 && cfg.bdf[bdf_len - 2] == '.' && cfg.bdf[bdf_len - 1] != '0') {
+        return make_err(
+            PJRT_Error_Code_INVALID_ARGUMENT,
+            "OPENTPU_MOCK_TOPOLOGY=tpu7x-4t-single conflicts with non-zero PCI function BDF");
       }
     }
-
-    bool has_did_env = false;
-    bool did_parsed_ok = false;
-    uint16_t env_did = 0;
-    ot_chip_gen_t did_gen = OT_CHIP_UNKNOWN;
-    if (const char* did_env = std::getenv("OPENTPU_MOCK_DEVICE_ID")) {
-      if (did_env[0] != '\0') {
-        has_did_env = true;
-        uint64_t parsed = 0;
-        if (ot::parse_hex_u64(did_env, &parsed) && parsed <= 0xffffULL) {
-          did_parsed_ok = true;
-          env_did = static_cast<uint16_t>(parsed);
-          ot_device_geometry_t did_geom = {};
-          (void)ot::chip_geometry_for_device_id(env_did, &did_geom);
-          did_gen = static_cast<ot_chip_gen_t>(did_geom.chip_gen);
-        }
-      }
-    }
-
-    bool has_chip_env = false;
-    ot_chip_gen_t chip_gen = OT_CHIP_UNKNOWN;
-    if (const char* chip_env = std::getenv("OPENTPU_MOCK_CHIP")) {
-      if (chip_env[0] != '\0') {
-        has_chip_env = true;
-        chip_gen = parse_mock_chip_env(chip_env);
-      }
-    }
-
-    if (has_named_topo && has_did_env && did_gen != topo_gen) {
-      return make_err(PJRT_Error_Code_INVALID_ARGUMENT,
-                      "OPENTPU_MOCK_TOPOLOGY conflicts with OPENTPU_MOCK_DEVICE_ID chip generation");
-    }
-    if (has_named_topo && has_chip_env && chip_gen != topo_gen) {
-      return make_err(PJRT_Error_Code_INVALID_ARGUMENT,
-                      "OPENTPU_MOCK_TOPOLOGY conflicts with OPENTPU_MOCK_CHIP chip generation");
-    }
-    if (has_did_env && has_chip_env &&
-        (did_gen == OT_CHIP_UNKNOWN || chip_gen == OT_CHIP_UNKNOWN || did_gen != chip_gen)) {
-      return make_err(PJRT_Error_Code_INVALID_ARGUMENT,
-                      "OPENTPU_MOCK_DEVICE_ID conflicts with OPENTPU_MOCK_CHIP chip generation");
-    }
-
-    uint16_t mock_did = 0x0063u;
-    if (has_did_env && did_parsed_ok) {
-      mock_did = env_did;
-    } else if (has_named_topo) {
-      mock_did = topo_did;
-    } else if (has_chip_env) {
-      if (chip_gen == OT_CHIP_TPU7X) mock_did = 0x0075u;
-      else if (chip_gen == OT_CHIP_V6E) mock_did = 0x006fu;
-      else mock_did = 0x0063u;
-    }
-
-    ot_device_geometry_t mock_geom = {};
-    (void)ot::chip_geometry_for_device_id(mock_did, &mock_geom);
-    if (mock_geom.chip_gen == OT_CHIP_TPU7X) kind_str = "TPU v7x";
-    else if (mock_geom.chip_gen == OT_CHIP_V6E) kind_str = "TPU v6 lite";
+    pci_funcs = mock_spec.pci_funcs;
+    chiplets_per_func = mock_spec.chiplets_per_func;
+    if (mock_spec.chip_gen == OT_CHIP_TPU7X) kind_str = "TPU v7x";
+    else if (mock_spec.chip_gen == OT_CHIP_V6E) kind_str = "TPU v6 lite";
     else kind_str = "TPU v5 lite";
-    if (!has_named_topo) {
-      chiplets_per_func =
-          mock_geom.logical_chiplets_per_pci_func > 0 ? mock_geom.logical_chiplets_per_pci_func : 1u;
-    }
   }
 
+  if (pci_funcs == 0 || chiplets_per_func == 0 || pci_funcs > 64u ||
+      chiplets_per_func > 64u) {
+    return make_err(PJRT_Error_Code_INTERNAL, "invalid topology dimensions");
+  }
   const size_t total_logical = pci_funcs * chiplets_per_func;
+  if (total_logical > 64u) {
+    return make_err(PJRT_Error_Code_INTERNAL, "mock topology logical device count out of range");
+  }
   std::vector<int> selected_ids;
   if (has_visible_devs) {
     selected_ids.reserve(visible_devs.size());
@@ -1276,8 +1201,30 @@ PJRT_Error* ot_pjrt_client_create(PJRT_Client_Create_Args* args) {
     }
   }
 
+  const bool is_tpu7x_two_fn =
+      (kind_str == "TPU v7x" && chiplets_per_func == 1 && (pci_funcs == 2 || pci_funcs == 8));
+  const size_t chiplets_per_pkg =
+      (is_tpu7x_two_fn || chiplets_per_func > 1) ? 2u : 1u;
+  const size_t package_count = total_logical / chiplets_per_pkg;
+
+  auto assign_mock_fn_bdf = [&](size_t pkg_idx, size_t fn_idx, char* buf, size_t buf_sz) {
+    const unsigned bus = static_cast<unsigned>(pkg_idx / 28u);
+    const unsigned dev_slot = static_cast<unsigned>(4u + (pkg_idx % 28u));
+    std::snprintf(buf, buf_sz, "0000:%02x:%02x.%u", bus, dev_slot, static_cast<unsigned>(fn_idx));
+  };
+
+  ot_config_t first_cfg = cfg;
+  char first_bdf_buf[32] = {};
+  if (cfg.mock_mode && (!cfg.bdf || !cfg.bdf[0]) && pci_funcs > 1 && !selected_ids.empty()) {
+    const size_t first_lid = static_cast<size_t>(selected_ids[0]);
+    const size_t first_pkg = first_lid / chiplets_per_pkg;
+    const size_t first_fn = is_tpu7x_two_fn ? (first_lid % chiplets_per_pkg) : 0u;
+    assign_mock_fn_bdf(first_pkg, first_fn, first_bdf_buf, sizeof(first_bdf_buf));
+    first_cfg.bdf = first_bdf_buf;
+  }
+
   ot_context_t* first_ctx = nullptr;
-  ot_status_t st = ot_context_create(&cfg, &first_ctx);
+  ot_status_t st = ot_context_create(&first_cfg, &first_ctx);
   if (st != OT_OK) {
     const char* detail = ot_context_last_error(nullptr);
     std::string msg = std::string("ot_context_create failed: ") + ot_status_string(st);
@@ -1313,7 +1260,7 @@ PJRT_Error* ot_pjrt_client_create(PJRT_Client_Create_Args* args) {
 
   // Serpentine 2x2 package walk when 4 physical packages are present (e.g. tpu7x-4t)
   // so intra-package D2D chiplets remain consecutive pairs (0,1), (2,3), (4,5), (6,7).
-  const int64_t grid_x = (pci_funcs == 4) ? 2 : static_cast<int64_t>(pci_funcs);
+  const int64_t grid_x = (package_count == 4) ? 2 : static_cast<int64_t>(package_count);
   c->devices.reserve(selected_ids.size());
   c->dev_ptrs.reserve(selected_ids.size());
   c->mem_ptrs.reserve(selected_ids.size());
@@ -1321,11 +1268,11 @@ PJRT_Error* ot_pjrt_client_create(PJRT_Client_Create_Args* args) {
 
   for (size_t idx = 0; idx < selected_ids.size(); ++idx) {
     const int logical_id = selected_ids[idx];
-    const size_t pkg = static_cast<size_t>(logical_id) / chiplets_per_func;
-    const size_t core = static_cast<size_t>(logical_id) % chiplets_per_func;
+    const size_t pkg = static_cast<size_t>(logical_id) / chiplets_per_pkg;
+    const size_t core = static_cast<size_t>(logical_id) % chiplets_per_pkg;
     const int64_t y = static_cast<int64_t>(pkg) / grid_x;
     int64_t x = static_cast<int64_t>(pkg) % grid_x;
-    if (pci_funcs == 4 && (y & 1) != 0) {
+    if (package_count == 4 && (y & 1) != 0) {
       x = grid_x - 1 - x;
     }
 
@@ -1335,7 +1282,14 @@ PJRT_Error* ot_pjrt_client_create(PJRT_Client_Create_Args* args) {
       first_ctx = nullptr;
     } else {
       // Each addressable mock device owns an isolated ot_context_t & HBM arena.
-      ot_status_t dst = ot_context_create(&cfg, &dev_ctx);
+      ot_config_t dev_cfg = cfg;
+      char pkg_bdf_buf[32] = {};
+      if (cfg.mock_mode && (!cfg.bdf || !cfg.bdf[0]) && pci_funcs > 1) {
+        const size_t fn_idx = is_tpu7x_two_fn ? core : 0u;
+        assign_mock_fn_bdf(pkg, fn_idx, pkg_bdf_buf, sizeof(pkg_bdf_buf));
+        dev_cfg.bdf = pkg_bdf_buf;
+      }
+      ot_status_t dst = ot_context_create(&dev_cfg, &dev_ctx);
       if (dst != OT_OK) {
         delete c;
         return make_err(PJRT_Error_Code_INTERNAL,
@@ -1352,7 +1306,7 @@ PJRT_Error* ot_pjrt_client_create(PJRT_Client_Create_Args* args) {
     dev->desc.debug_str = "OpenTPU:" + std::to_string(logical_id);
     dev->desc.coords = {x, y, 0};
     dev->desc.core_on_chip =
-        (chiplets_per_func > 1) ? static_cast<int64_t>(core) : -1;
+        (chiplets_per_pkg > 1) ? static_cast<int64_t>(core) : -1;
     dev->desc.finalize_attrs();
     dev->mem.base.vtable = &kMemoryVtable;
     dev->mem.id = logical_id;
