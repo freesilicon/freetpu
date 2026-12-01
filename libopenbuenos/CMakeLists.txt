@@ -138,6 +138,17 @@ if (OPENBUENOS_BUILD_TESTS)
     target_compile_features(ob_quant_unpack_test PRIVATE cxx_std_17)
     target_compile_options(ob_quant_unpack_test PRIVATE ${OPENBUENOS_COMPILE_FLAGS})
     add_test(NAME ob_quant_unpack_test COMMAND ob_quant_unpack_test)
+
+    add_executable(openbuenos_pool_guards_test tests/openbuenos_pool_guards_test.cpp)
+    target_link_libraries(openbuenos_pool_guards_test PRIVATE openbuenos)
+    target_include_directories(openbuenos_pool_guards_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${OPENBUENOS_ROOT}/docs/baremetal-vii
+      ${OPENBUENOS_ROOT}/docs/kernel-abi
+    )
+    target_compile_features(openbuenos_pool_guards_test PRIVATE cxx_std_17)
+    target_compile_options(openbuenos_pool_guards_test PRIVATE ${OPENBUENOS_COMPILE_FLAGS})
+    add_test(NAME openbuenos_pool_guards_test COMMAND openbuenos_pool_guards_test)
   endif()
 endif()
 
