@@ -300,6 +300,73 @@ std::vector<float> run_emitted(cloudtpu::PjrtRuntime& rt,
     return host;
 }
 
+void test_select_tree_lut4_program(cloudtpu::PjrtRuntime& rt) {
+    // freetpu#43: branchless VREG select-tree LUT. 15 selects, zero gather,
+    // on non-power-of-2 MoE shapes for the IQ4_XS codebook, plus PJRT execution
+    // across U32, U8, and U4 index inputs.
+    const int fail_before = g_failures;
+    const std::array<float, 16> iq4 = {-127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f,
+                                       1.f, 13.f, 25.f, 38.f, 53.f, 69.f, 89.f, 113.f};
+    auto count = [](const std::string& s, const char* needle) {
+        size_t c = 0, p = 0;
+        while ((p = s.find(needle, p)) != std::string::npos) { ++c; p += std::strlen(needle); }
+        return c;
+    };
+    for (int64_t kn : {2304, 3072, 4096, 6144}) {
+        const std::string mlir = cloudtpu::emit_select_tree_lut4_program({kn, kn}, iq4);
+        CHECK_TRUE(count(mlir, "\"stablehlo.select\"") == 15, "select-tree emits exactly 15 selects");
+        CHECK_TRUE(count(mlir, "stablehlo.gather") == 0, "select-tree emits zero gather");
+        CHECK_TRUE(mlir.find("func.func public @main") != std::string::npos, "select-tree module @main");
+        CHECK_TRUE(mlir.find("xui32") != std::string::npos, "select-tree ui32 index tensor");
+        CHECK_TRUE(mlir.find("-1.27000000e+02") != std::string::npos, "IQ4 leaf -127 present");
+        CHECK_TRUE(mlir.find("1.13000000e+02") != std::string::npos, "IQ4 leaf 113 present");
+    }
+    const std::vector<int64_t> exec_dims = {4, 8};
+    auto check_exec = [&](cloudtpu::PjrtDType dt, const void* raw_in, const char* key, size_t n_elems) {
+        cloudtpu::EmittedProgram prog;
+        prog.cache_key = key;
+        prog.mlir_text = cloudtpu::emit_select_tree_lut4_program(exec_dims, iq4, dt);
+        prog.output_bindings.push_back({0, cloudtpu::PjrtDType::F32, exec_dims});
+        auto b_idx = rt.buffer_from_host(0, raw_in, dt, exec_dims);
+        const std::vector<float> got = run_emitted(rt, prog, {b_idx});
+        CHECK_TRUE(got.size() == n_elems, "select-tree PJRT output count");
+        for (size_t i = 0; i < n_elems; ++i) {
+            uint32_t gbits = 0, ebits = 0;
+            const float exp = iq4[i & 0xFu];
+            std::memcpy(&gbits, &got[i], 4);
+            std::memcpy(&ebits, &exp, 4);
+            CHECK_TRUE(gbits == ebits, "select-tree PJRT bit-exact lookup");
+        }
+    };
+    std::vector<uint32_t> idx32(32);
+    std::vector<uint8_t> idx8(32);
+    std::vector<uint8_t> idx4(32);  // PJRT U4 host ABI is 1 byte per element (low 4 bits).
+    for (uint32_t i = 0; i < 32; ++i) {
+        idx32[i] = i;
+        idx8[i] = static_cast<uint8_t>(i);
+        idx4[i] = static_cast<uint8_t>(i & 0xFu);
+    }
+    check_exec(cloudtpu::PjrtDType::U32, idx32.data(), "select_tree_lut4_u32_4x8", 32);
+    check_exec(cloudtpu::PjrtDType::U8, idx8.data(), "select_tree_lut4_u8_4x8", 32);
+    check_exec(cloudtpu::PjrtDType::U4, idx4.data(), "select_tree_lut4_u4_4x8", 32);
+
+    bool threw = false;
+    try { (void)cloudtpu::emit_select_tree_lut4_program({}, iq4); }
+    catch (const std::invalid_argument&) { threw = true; }
+    CHECK_TRUE(threw, "select-tree rejects empty dims");
+    threw = false;
+    try { (void)cloudtpu::emit_select_tree_lut4_program({4, 8}, iq4, cloudtpu::PjrtDType::F32); }
+    catch (const std::invalid_argument&) { threw = true; }
+    CHECK_TRUE(threw, "select-tree rejects non-unsigned idx_dtype");
+    threw = false;
+    try { (void)cloudtpu::emit_select_tree_lut4_program({int64_t{1} << 32, int64_t{1} << 32}, iq4); }
+    catch (const std::overflow_error&) { threw = true; }
+    CHECK_TRUE(threw, "select-tree rejects overflowing dims product");
+    if (g_failures == fail_before) {
+        std::printf("  [PASS] StableHLO select-tree LUT4 (15 selects, 0 gather, U32/U8/U4 PJRT exec)\n");
+    }
+}
+
 void test_mul_mat_dense_and_quant(cloudtpu::PjrtRuntime& rt) {
     // 1) F32 x F32 with GQA batch ratio (src0 B2=1, src1 B2=2)
     constexpr int64_t M = 2, K = 32, N = 4;
@@ -7462,6 +7529,7 @@ int main(int argc, char** argv) {
     test_compile_options_proto();
     test_half_bf16_conversions();
 
+    test_select_tree_lut4_program(rt);
     test_lru_cache_and_hbm_roundtrip(rt);
     test_multichip_device_assignment_and_eviction_lifetime();
     test_mul_mat_dense_and_quant(rt);
