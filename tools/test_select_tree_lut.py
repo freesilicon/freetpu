@@ -47,6 +47,39 @@ class TestSelectTree(unittest.TestCase):
             cb = st.iq4xs_dequant_matmul(a, bytes(raw), m, k, n, tree=False)
             self.assertEqual(float(np.max(np.abs(ca - cb))), 0.0, (m, k, n))
 
+    def test_iq4xs_short_tails(self):
+        rng = np.random.default_rng(19)
+        for k in (0, 1, 2, 15, 16, 17, 31, 32, 33, 255, 256, 257):
+            nsb = 1 if k == 0 else (k + 255) // 256
+            raw = bytearray(rng.integers(0, 256, size=nsb * 136, dtype=np.uint8).tobytes())
+            for off in range(0, len(raw), 136):
+                raw[off:off + 2] = np.float16(0.03).tobytes()
+            ya = st.dequant_iq4_xs_row(bytes(raw), k, tree=True)
+            yb = st.dequant_iq4_xs_row(bytes(raw), k, tree=False)
+            self.assertEqual(ya.shape, (k,))
+            self.assertTrue(np.array_equal(ya, yb), k)
+        with self.assertRaises(ValueError):
+            st.dequant_iq4_xs_row(b"\x00" * 10, 1, tree=True)
+        # k-ascending float32 accumulation regression (non-associative cancellation).
+        blk = bytes.fromhex("003c aa aa 11 11 11 11") + bytes([0x88] * 128)
+        # uint8 ndarray input must not wrap ls - 32 on NumPy 2.x.
+        y_bytes = st.dequant_iq4_xs_row(blk, 256, tree=True)
+        y_u8 = st.dequant_iq4_xs_row(np.frombuffer(blk, dtype=np.uint8), 256, tree=True)
+        self.assertTrue(np.array_equal(y_bytes, y_u8))
+        # Test negative subscale ls < 32 (scales_h=0, scales_l=0 => ls=0 => dl=-32).
+        blk_neg = bytes.fromhex("003c 00 00 00 00 00 00") + bytes([0x88] * 128)
+        self.assertEqual(float(st.dequant_iq4_xs_row(np.frombuffer(blk_neg, dtype=np.uint8), 1, tree=True)[0]), -32.0)
+        # NumPy uint16 width must not wrap k + 255, and fractional widths must be rejected.
+        self.assertEqual(len(st.dequant_iq4_xs_row(bytes(256 * 136), np.uint16(65535), tree=True)), 65535)
+        with self.assertRaises(TypeError):
+            st.iq4xs_dequant_matmul(np.empty((1, 0), dtype=np.float32), b"", 1, -0.5, 1, tree=True)
+        a_cancel = np.tile(np.array([2**24, 1, -(2**24), 1], dtype=np.float32), 64)
+        c_cancel = st.iq4xs_dequant_matmul(a_cancel, blk, 1, 256, 1, tree=True)
+        self.assertEqual(float(c_cancel[0, 0]), 1.0)
+        c_empty = st.iq4xs_dequant_matmul(np.empty((1, 0), dtype=np.float32), b"", 1, 0, 2, tree=True)
+        self.assertEqual(c_empty.shape, (1, 2))
+        self.assertTrue(np.array_equal(c_empty, np.zeros((1, 2), dtype=np.float32)))
+
     def test_tables(self):
         self.assertEqual(st.KVALUES_IQ4NL[0], np.float32(-127))
         self.assertEqual(st.KVALUES_IQ4NL[15], np.float32(113))

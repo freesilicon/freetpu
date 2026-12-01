@@ -12,6 +12,7 @@ Usage:
   python3 tools/select_tree_lut.py --bench-harness   # prints Cloud TPU bench command
 """
 import argparse
+import operator
 import struct
 import sys
 
@@ -69,53 +70,58 @@ def dequant_iq4_xs_row(block_bytes, k, tree=True):
     written; k may be any value, trailing partial super-block uses the
     same scale decoding and only the first k%256 values are produced.
     """
+    k = operator.index(k)
+    if k < 0:
+        raise ValueError("k must be non-negative")
     out = np.zeros(k, dtype=np.float32)
-    nsb_full = k // 256
-    rem = k % 256
-    for sb in range(nsb_full):
-        blk = block_bytes[sb * 136:(sb + 1) * 136]
-        d = float(np.frombuffer(blk[0:2], dtype=np.float16)[0])
+    if k == 0:
+        return out
+    nsb = (k + 255) // 256
+    need_bytes = nsb * 136
+    if len(block_bytes) < need_bytes:
+        raise ValueError(f"block_bytes too short: got {len(block_bytes)}, need {need_bytes}")
+    for sb in range(nsb):
+        blk = bytes(block_bytes[sb * 136:(sb + 1) * 136])
+        d = float(np.frombuffer(blk[0:2], dtype="<f2")[0])
         scales_h = struct.unpack_from("<H", blk, 2)[0]
         scales_l = blk[4:8]
         qs = np.frombuffer(blk[8:136], dtype=np.uint8)
-        for ib in range(8):
-            ls = ((scales_l[ib // 2] >> (4 * (ib & 1))) & 0xF) | (((scales_h >> (2 * ib)) & 3) << 4)
-            dl = np.float32(d) * np.float32(ls - 32)
-            chunk = qs[ib * 16:(ib + 1) * 16]
-            base = sb * 256 + ib * 32
-            out[base:base + 16] = dl * _lut(chunk & 0xF, KVALUES_IQ4NL, tree)
-            out[base + 16:base + 32] = dl * _lut(chunk >> 4, KVALUES_IQ4NL, tree)
-    if rem:
-        sb = nsb_full
-        blk = block_bytes[sb * 136:(sb + 1) * 136]
-        d = float(np.frombuffer(blk[0:2], dtype=np.float16)[0])
-        scales_h = struct.unpack_from("<H", blk, 2)[0]
-        scales_l = blk[4:8]
-        qs = np.frombuffer(blk[8:136], dtype=np.uint8)
+        sb_base = sb * 256
+        sb_rem = min(256, k - sb_base)
         for ib in range(8):
             base = ib * 32
-            if base >= rem:
+            if base >= sb_rem:
                 break
-            want = min(32, rem - base)
-            ls = ((scales_l[ib // 2] >> (4 * (ib & 1))) & 0xF) | (((scales_h >> (2 * ib)) & 3) << 4)
+            want = min(32, sb_rem - base)
+            ls = ((int(scales_l[ib // 2]) >> (4 * (ib & 1))) & 0xF) | (((scales_h >> (2 * ib)) & 3) << 4)
             dl = np.float32(d) * np.float32(ls - 32)
             chunk = qs[ib * 16:(ib + 1) * 16]
-            out_base = sb * 256 + base
-            if want <= 16:
-                out[out_base:out_base + want] = dl * _lut(chunk[:want] & 0xF, KVALUES_IQ4NL, tree)
-            else:
-                out[out_base:out_base + 16] = dl * _lut(chunk & 0xF, KVALUES_IQ4NL, tree)
+            out_base = sb_base + base
+            lo = min(16, want)
+            out[out_base:out_base + lo] = dl * _lut(chunk[:lo] & 0xF, KVALUES_IQ4NL, tree)
+            if want > 16:
                 out[out_base + 16:out_base + want] = dl * _lut(chunk[:want - 16] >> 4, KVALUES_IQ4NL, tree)
     return out
 
 
 def iq4xs_dequant_matmul(a_mk, w_bytes, m, k, n, tree=True):
-    """C[MxN] = A[MxK] @ dequant(W)^T, W = N IQ4_XS rows. Float32 accum."""
+    """C[MxN] = A[MxK] @ dequant(W)^T, W = N IQ4_XS rows. Unfused k-ascending Float32 accum."""
+    m, k, n = operator.index(m), operator.index(k), operator.index(n)
+    if m < 0 or k < 0 or n < 0:
+        raise ValueError("m, k, n must be non-negative")
+    acc = np.zeros((m, n), dtype=np.float32)
+    if m == 0 or n == 0 or k == 0:
+        return acc
     row_bytes = ((k + 255) // 256) * 136
+    if len(w_bytes) < n * row_bytes:
+        raise ValueError(f"w_bytes too short: got {len(w_bytes)}, need {n * row_bytes}")
     w = np.empty((n, k), dtype=np.float32)
     for r in range(n):
         w[r] = dequant_iq4_xs_row(w_bytes[r * row_bytes:(r + 1) * row_bytes], k, tree)
-    return (np.asarray(a_mk, dtype=np.float32).reshape(m, k) @ w.T).astype(np.float32)
+    a32 = np.asarray(a_mk, dtype=np.float32).reshape(m, k)
+    for ki in range(k):
+        acc += a32[:, ki:ki + 1] * w[:, ki:ki + 1].T
+    return acc
 
 
 def count_selects(bits=4):
@@ -158,8 +164,8 @@ def main(argv=None):
                    help="print the ready-to-run Cloud TPU v5e/v6e benchmark command")
     args = p.parse_args(argv)
     if args.bench_harness:
-        print("On a Cloud TPU v5e/v6e VM (host proof here is bit-exactness only):")
-        print("  CLOUDTPU_MOCK=0 ./llama-cpp-cloudtpu/build/test_cloudtpu_host")
+        print("On a Cloud TPU v5e/v6e VM (commands below run correctness/help; no timing yet):")
+        print("  CLOUDTPU_MOCK=0 ./build-cloudtpu/test_cloudtpu_host")
         print("  python3 tools/colab_tpu_bench.py --help  # existing TPU bench entry point")
         return 0
     return _self_test()

@@ -165,13 +165,15 @@ EmittedProgram emit_stablehlo_program(const GraphProgramSpec& spec);
 std::string format_mlir_tensor_type(PjrtDType dtype, const std::vector<int64_t>& dims);
 
 // Branchless VREG select-tree LUT program (freetpu#43): emits a complete
-// StableHLO module `@main(%arg0: tensor<dims x ui32>) -> tensor<dims x f32>`
+// StableHLO module `@main(%arg0: tensor<dims x idx_dtype>) -> tensor<dims x f32>`
 // resolving each 4-bit index through a 4-level select tree over `table16`
-// (15 stablehlo.select ops, zero stablehlo.gather). This is the Cloud TPU
-// lowering for IQ4_XS/IQ4_NL/NF4/FP4 codebook dequantization on
+// (15 stablehlo.select ops, zero stablehlo.gather). Supports unsigned integer
+// index dtypes U32 (default), U8 (unpacked 1 byte/index), or U4. This is the
+// Cloud TPU lowering for IQ4_XS/IQ4_NL/NF4/FP4 codebook dequantization on
 // non-power-of-2 MoE shapes where XLA gather hits a compiler cliff.
 std::string emit_select_tree_lut4_program(const std::vector<int64_t>& dims,
-                                          const std::array<float, 16>& table16);
+                                          const std::array<float, 16>& table16,
+                                          PjrtDType idx_dtype = PjrtDType::U32);
 
 // =========================================================================
 // Continuous Batching Padded Buckets & Safe Dataflow Token-Axis Propagation

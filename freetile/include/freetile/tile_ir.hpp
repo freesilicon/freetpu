@@ -18,6 +18,7 @@ enum class LoweringTarget {
     MOSAIC_TPU_CUSTOM_CALL = 0,
     OPENTPU_VFIO_HOOK,
     OPENBUENOS_DGC0_HOOK,
+    STABLEHLO_SELECT_TREE,
 };
 
 struct TargetProfile {

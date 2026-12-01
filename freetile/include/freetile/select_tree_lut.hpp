@@ -48,10 +48,11 @@ extern const std::array<int8_t, 16> kValuesIq4Nl;
 // --- Core branchless select tree (host scalar reference) ------------------
 
 // Mask blend on integers: branchless by construction (no data-dependent
-// branch, no indexed load).
+// branch, no indexed load; unsigned mask avoids C++17 signed shift/bit UB).
 constexpr int32_t select_i32(uint32_t bit, int32_t on_true, int32_t on_false) {
-    const int32_t mask = -static_cast<int32_t>(bit & 1u);
-    return (on_true & mask) | (on_false & ~mask);
+    const uint32_t mask = 0u - (bit & 1u);
+    return static_cast<int32_t>((static_cast<uint32_t>(on_true) & mask) |
+                                (static_cast<uint32_t>(on_false) & ~mask));
 }
 constexpr float select_f32(uint32_t bit, float on_true, float on_false) {
     return (bit & 1u) ? on_true : on_false; // lowers to a single select/csel
@@ -125,11 +126,14 @@ void iq4xs_dequant_matmul(const float* a_mk, const void* w_blocks_nk, float* c_m
 // --- IR emission -----------------------------------------------------------
 // Emits the select tree as StableHLO MLIR ops on tensor<dims x ui32> index
 // SSA value `idx_ssa` (e.g. "%arg0"), returning the MLIR text. The result
-// SSA name is written to *out_ssa. Contains exactly 15 stablehlo.select
-// ops and zero gather ops. SSA numbering starts at `ssa_start`.
+// SSA name is written to *out_ssa, and if `next_ssa` is non-null, the next
+// unused SSA index is written to *next_ssa so callers can chain snippets in
+// the same function. Contains exactly 15 stablehlo.select ops and zero
+// gather ops. SSA numbering starts at `ssa_start`.
 std::string emit_stablehlo_select_tree_lut4(const std::string& idx_ssa,
                                             const std::vector<int64_t>& dims, Codebook4 cb,
-                                            int ssa_start, std::string* out_ssa);
+                                            int ssa_start, std::string* out_ssa,
+                                            int* next_ssa = nullptr);
 
 // Counts `"stablehlo.select"` / gather ops in emitted MLIR (test/CI helper).
 size_t count_mlir_ops(const std::string& mlir, const std::string& needle);
