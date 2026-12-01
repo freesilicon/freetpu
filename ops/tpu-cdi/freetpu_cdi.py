@@ -49,7 +49,7 @@ import stat
 import sys
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 # Default to CDI v0.6.0 — the minimum spec version needed for all generated
 # fields (annotations, deviceNodes.hostPath, env) and compatible with supported
@@ -77,7 +77,7 @@ TPU_PCI_DEVICES: Dict[str, Tuple[str, str]] = {
     "0x006e": ("v6e-pf", "TPU v6e (PF)"),
     "0x006f": ("v6e", "TPU v6e (Trillium)"),
     "0x0075": ("tpu7x", "TPU tpu7x (Ironwood, pending live hardware confirmation #21)"),
-    "0x0076": ("tpu7x", "TPU tpu7x (Ironwood)"),
+    "0x0076": ("tpu7x", "TPU tpu7x (Ironwood, pending live hardware confirmation #21)"),
 }
 
 # CNCF CDI parser grammar (ValidateVendorName / ValidateClassName):
@@ -107,9 +107,10 @@ _ALLOWED_INTEL_RDT_KEYS_V11 = frozenset(
     {"closID", "l3CacheSchema", "memBwSchema", "schemata", "enableMonitoring"}
 )
 _ALLOWED_NET_DEVICE_KEYS = frozenset({"hostInterfaceName", "name"})
-# PCI functions (chiplets/cores) exposed per physical TPU chip.
-# Ironwood (`tpu7x`: 0x0075/0x0076) and legacy v2/v3 (`0x0027`) expose 2 PCI
-# functions per physical chip; single-function generations default to 1.
+# Default PCI functions exposed per physical TPU chip when no per-host
+# `0x0075` 1-fn-per-package vs 2-fn-per-package inventory distinction applies.
+# Ironwood (`tpu7x`) supports both 2-fn (`0x0076` or paired `0x0075`) and
+# 1-fn (`4 x 1-fn` dual-chiplet `0x0075`) layouts via `_resolve_pci_functions_per_chip`.
 _PCI_FUNCTIONS_PER_PHYSICAL_CHIP: Dict[str, int] = {
     "v2-v3": 2,
     "tpu7x": 2,
@@ -141,11 +142,7 @@ def tpu_topology_metadata(generation: object) -> Dict[str, Optional[int]]:
         return {"chiplets_per_pkg": 1, "hbm_gib_per_logical_device": None}
     gen = generation
     try:
-        chiplets = (
-            _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(gen, 1)
-            if gen in _PCI_FUNCTIONS_PER_PHYSICAL_CHIP
-            else TPU_CHIPLETS_PER_PKG.get(gen, 1)
-        )
+        chiplets = TPU_CHIPLETS_PER_PKG.get(gen, 1)
         hbm = TPU_HBM_GIB_PER_LOGICAL_DEVICE.get(gen)
     except TypeError:
         return {"chiplets_per_pkg": 1, "hbm_gib_per_logical_device": None}
@@ -474,16 +471,33 @@ def _parse_numa_node(pci_entry: Path) -> Optional[int]:
     return val if val >= 0 else None
 
 
+def _parse_bounded_ascii_uint(raw_val: Any) -> Optional[int]:
+    """Parse an ASCII non-negative decimal ordinal in `[0, 65535]` without raising."""
+    if (
+        not isinstance(raw_val, str)
+        or not raw_val
+        or len(raw_val) > 5
+        or not raw_val.isascii()
+        or not raw_val.isdigit()
+    ):
+        return None
+    val = int(raw_val, 10)
+    return val if 0 <= val <= 65535 else None
+
+
 def _parse_runtime_chip_id(pci_entry: Path) -> Optional[int]:
-    """Read optional sysfs `chip_id` integer when exported by the kernel driver."""
-    raw = _read_text(pci_entry / "chip_id")
-    if raw is None:
+    """Read optional sysfs `chip_id` integer in `[0, 65535]` when exported by the kernel driver."""
+    try:
+        raw = (pci_entry / "chip_id").read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in raw:
         return None
     try:
-        val = int(raw, 10)
-    except ValueError:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
         return None
-    return val if val >= 0 else None
+    return _parse_bounded_ascii_uint(text.strip(" \t\r\n"))
 
 
 _PCI_BDF_CANON_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
@@ -534,13 +548,20 @@ def _load_chip_id_map(raw: Optional[str]) -> Optional[Dict[str, int]]:
         seen_norm[norm_cmp] = k
         if isinstance(v, bool):
             raise ValueError(f"Invalid --chip-id-map value for {k!r}: boolean is not a chip ID")
-        if isinstance(v, str) and v.strip().isdigit():
-            iv = int(v.strip(), 10)
-        elif isinstance(v, int) and v >= 0:
+        if isinstance(v, str):
+            parsed_iv = _parse_bounded_ascii_uint(v.strip())
+            if parsed_iv is None:
+                raise ValueError(
+                    f"Invalid --chip-id-map value {v!r} for {k!r}: "
+                    "expected ASCII integer in [0, 65535]"
+                )
+            iv = parsed_iv
+        elif isinstance(v, int) and 0 <= v <= 65535:
             iv = v
         else:
             raise ValueError(
-                f"Invalid --chip-id-map value {v!r} for {k!r}: must be a non-negative integer"
+                f"Invalid --chip-id-map value {v!r} for {k!r}: "
+                "must be an integer in [0, 65535]"
             )
         result[norm_cmp] = iv
     return result
@@ -1150,58 +1171,408 @@ def _format_vfio_devnums(entries: Sequence[Tuple[str, Optional[str]]]) -> Option
     return ",".join(f"{cp}={dn}" for cp, dn in pairs)
 
 
+def _resolve_tpu7x_pci_functions_per_chip(
+    chips: Sequence[DiscoveredChip],
+    *,
+    chip_id_map: Optional[Dict[str, int]] = None,
+    host_pci_inventory: Optional[Sequence[DiscoveredChip]] = None,
+    observed_domain_bdfs: Optional[Dict[Tuple[str, Optional[int], str], set[str]]] = None,
+    observed_bdf_generations: Optional[Dict[str, str]] = None,
+    spec_generations: Optional[Sequence[str]] = None,
+    bridge_bus_to_roots: Optional[Dict[Tuple[str, int], set[str]]] = None,
+    observed_tpu7x_two_fn: bool = False,
+) -> int:
+    """Return expected PCI functions per physical package for Ironwood (`tpu7x`).
+
+    Returns `2` for 2-function-per-package layouts (provisional `0x0076`
+    2-fn candidate pending Day-1 `lspci -nn` capture, non-`.0` PCI functions,
+    >4 `tpu7x` PCI functions, multifunction slot siblings, same-domain shared
+    sibling `chip_id`/`--chip-id-map` pairs, or same-boot persisted 2-fn
+    history) and `1` for pure provisional `0x0075` 1-function dual-chiplet
+    hosts (`4 x 1-fn`).
+    """
+    inv = host_pci_inventory if host_pci_inventory is not None else chips
+    tpu7x_inv = [c for c in inv if c.generation == "tpu7x"]
+    if not tpu7x_inv:
+        return _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get("tpu7x", 2)
+    if (observed_tpu7x_two_fn or getattr(observed_domain_bdfs, "tpu7x_two_fn", False)) and (
+        spec_generations is None or "tpu7x" in spec_generations
+    ):
+        return 2
+    if any(c.device_id == "0x0076" for c in tpu7x_inv):
+        return 2
+    if any(not c.pci_bdf.endswith(".0") for c in tpu7x_inv):
+        return 2
+    if len(tpu7x_inv) > 4:
+        return 2
+
+    slot_counts: Dict[str, int] = {}
+    sysfs_rid_counts: Dict[Tuple[Tuple[str, Optional[int], str], int], int] = {}
+    map_rid_counts: Dict[Tuple[Tuple[str, Optional[int], str], int], int] = {}
+    inv_by_bdf = {c.pci_bdf: c for c in tpu7x_inv}
+    non_tpu7x_bdfs: set[str] = {c.pci_bdf for c in inv if c.generation != "tpu7x"}
+    if observed_bdf_generations:
+        non_tpu7x_bdfs.update(
+            bdf for bdf, gen in observed_bdf_generations.items() if gen and gen != "tpu7x"
+        )
+    tpu7x_domains = {_topology_domain_key(c) for c in tpu7x_inv}
+    tpu7x_roots = {c.pcie_root or _pcie_root_complex(c.pci_bdf) for c in tpu7x_inv}
+    live_slot_doms: Dict[str, set[Tuple[str, Optional[int], str]]] = {}
+    live_bus_roots: Dict[Tuple[str, int], set[str]] = {}
+    live_bus_doms: Dict[Tuple[str, int], set[Tuple[str, Optional[int], str]]] = {}
+    live_root_doms: Dict[str, set[Tuple[str, Optional[int], str]]] = {}
+    for c in tpu7x_inv:
+        base_slot = c.pci_bdf.rsplit(".", 1)[0]
+        slot_counts[base_slot] = slot_counts.get(base_slot, 0) + 1
+        dkey = _topology_domain_key(c)
+        c_root = dkey[2]
+        live_slot_doms.setdefault(base_slot, set()).add(dkey)
+        live_root_doms.setdefault(c_root, set()).add(dkey)
+        parsed_cb = _parse_pci_domain_bus(c.pci_bdf)
+        if parsed_cb is not None:
+            live_bus_roots.setdefault(parsed_cb, set()).add(c_root)
+            live_bus_doms.setdefault(parsed_cb, set()).add(dkey)
+        if c.runtime_chip_id is not None:
+            rid = int(c.runtime_chip_id)
+            sysfs_rid_counts[(dkey, rid)] = sysfs_rid_counts.get((dkey, rid), 0) + 1
+        if chip_id_map and c.pci_bdf in chip_id_map:
+            mid = int(chip_id_map[c.pci_bdf])
+            map_rid_counts[(dkey, mid)] = map_rid_counts.get((dkey, mid), 0) + 1
+
+    if (
+        any(cnt >= 2 for cnt in slot_counts.values())
+        or any(cnt >= 2 for cnt in sysfs_rid_counts.values())
+        or any(cnt >= 2 for cnt in map_rid_counts.values())
+    ):
+        return 2
+
+    if chip_id_map:
+        tpu7x_map_bdfs = {b for b in chip_id_map if b not in non_tpu7x_bdfs}
+        obs_bdf_domains: Dict[str, set[Tuple[str, Optional[int], str]]] = {}
+        if observed_domain_bdfs:
+            for d_k, b_s in observed_domain_bdfs.items():
+                for b_item in b_s:
+                    obs_bdf_domains.setdefault(b_item, set()).add(d_k)
+
+        def _place_absent_map_bdf(
+            bdf: str,
+        ) -> Optional[Tuple[Tuple[str, Optional[int], str], ...]]:
+            slot = bdf.rsplit(".", 1)[0]
+            if slot in live_slot_doms:
+                return tuple(sorted(live_slot_doms[slot]))
+            doms = obs_bdf_domains.get(bdf, set())
+            matched_obs_doms = doms & tpu7x_domains
+            if matched_obs_doms:
+                return tuple(sorted(matched_obs_doms))
+            obs_matching_roots = sorted({d[2] for d in doms if d[2] in tpu7x_roots})
+            if len(obs_matching_roots) == 1:
+                placed_root: Optional[str] = obs_matching_roots[0]
+            else:
+                parsed_cb = _parse_pci_domain_bus(bdf)
+                placed_root = None
+                b_bridge_roots = (
+                    bridge_bus_to_roots.get(parsed_cb, set())
+                    if bridge_bus_to_roots and parsed_cb is not None
+                    else set()
+                )
+                if b_bridge_roots:
+                    if len(b_bridge_roots) == 1:
+                        cand = next(iter(b_bridge_roots))
+                        if cand in tpu7x_roots:
+                            placed_root = cand
+                else:
+                    if (
+                        parsed_cb is not None
+                        and len(live_bus_roots.get(parsed_cb, set())) == 1
+                    ):
+                        cand = next(iter(live_bus_roots[parsed_cb]))
+                        if cand in tpu7x_roots:
+                            placed_root = cand
+                    elif not bdf.endswith(".0"):
+                        cand = _pcie_root_complex(bdf)
+                        if cand in tpu7x_roots:
+                            placed_root = cand
+                if placed_root is None:
+                    return None
+                if (
+                    parsed_cb is not None
+                    and len(live_bus_doms.get(parsed_cb, set())) == 1
+                ):
+                    return (next(iter(live_bus_doms[parsed_cb])),)
+            if len(live_root_doms.get(placed_root, set())) == 1:
+                return (next(iter(live_root_doms[placed_root])),)
+            return (("pcie", None, placed_root),)
+
+        placed_absent: Dict[str, Tuple[Tuple[str, Optional[int], str], ...]] = {}
+        relevant_map_bdfs: set[str] = set()
+        for b in tpu7x_map_bdfs:
+            if b in inv_by_bdf:
+                relevant_map_bdfs.add(b)
+                continue
+            doms = _place_absent_map_bdf(b)
+            if doms:
+                placed_absent[b] = doms
+                relevant_map_bdfs.add(b)
+        map_and_inv_bdfs = {c.pci_bdf for c in tpu7x_inv} | relevant_map_bdfs
+        if len(map_and_inv_bdfs) > 4 or any(not b.endswith(".0") for b in map_and_inv_bdfs):
+            return 2
+        map_slots: Dict[str, int] = {}
+        dom_mid_counts: Dict[Tuple[Tuple[str, Optional[int], str], int], int] = {}
+        for bdf in map_and_inv_bdfs:
+            slot = bdf.rsplit(".", 1)[0]
+            map_slots[slot] = map_slots.get(slot, 0) + 1
+            if bdf in chip_id_map and bdf not in non_tpu7x_bdfs:
+                mid = int(chip_id_map[bdf])
+                chip_obj = inv_by_bdf.get(bdf)
+                if chip_obj is not None:
+                    dkey = _topology_domain_key(chip_obj)
+                    dom_mid_counts[(dkey, mid)] = dom_mid_counts.get((dkey, mid), 0) + 1
+                else:
+                    for dkey in placed_absent.get(bdf, ()):
+                        dom_mid_counts[(dkey, mid)] = dom_mid_counts.get((dkey, mid), 0) + 1
+        if any(cnt >= 2 for cnt in map_slots.values()) or any(
+            cnt >= 2 for cnt in dom_mid_counts.values()
+        ):
+            return 2
+
+    if observed_domain_bdfs and (spec_generations is None or "tpu7x" in spec_generations):
+        all_bdfs = {c.pci_bdf for c in tpu7x_inv}
+        live_tpu7x_slots = {c.pci_bdf.rsplit(".", 1)[0] for c in tpu7x_inv}
+        live_gens_set = {c.generation for c in inv}
+        spec_gens_all = {g for g in (spec_generations or []) if g}
+        pure_tpu7x_host = live_gens_set == {"tpu7x"} and (
+            not spec_gens_all or spec_gens_all == {"tpu7x"}
+        )
+        for obs_dkey, obs_bdfs in observed_domain_bdfs.items():
+            # Scope unannotated historical BDFs to domains/roots belonging to
+            # live tpu7x chips (plus unplaced legacy entries) and ignore known
+            # or potentially non-tpu7x endpoints from mixed-generation specs so
+            # departed v5e/v6e devices never taint tpu7x.
+            if (
+                obs_dkey != _UNPLACED_OBSERVED_DOMAIN_KEY
+                and obs_dkey not in tpu7x_domains
+                and obs_dkey[2] not in tpu7x_roots
+            ):
+                continue
+            for b in obs_bdfs:
+                if b in non_tpu7x_bdfs:
+                    continue
+                obs_b_gen = observed_bdf_generations.get(b) if observed_bdf_generations else None
+                if (
+                    obs_b_gen == "tpu7x"
+                    or b in inv_by_bdf
+                    or b.rsplit(".", 1)[0] in live_tpu7x_slots
+                    or pure_tpu7x_host
+                ):
+                    all_bdfs.add(b)
+        if len(all_bdfs) > 4 or any(not b.endswith(".0") for b in all_bdfs):
+            return 2
+        obs_slots: Dict[str, int] = {}
+        for bdf in all_bdfs:
+            slot = bdf.rsplit(".", 1)[0]
+            obs_slots[slot] = obs_slots.get(slot, 0) + 1
+        if any(cnt >= 2 for cnt in obs_slots.values()):
+            return 2
+
+    return 1
+
+
+def _resolve_pci_functions_per_chip(
+    chips: Sequence[DiscoveredChip],
+    *,
+    chip_id_map: Optional[Dict[str, int]] = None,
+    host_pci_inventory: Optional[Sequence[DiscoveredChip]] = None,
+    observed_domain_bdfs: Optional[Dict[Tuple[str, Optional[int], str], set[str]]] = None,
+    observed_bdf_generations: Optional[Dict[str, str]] = None,
+    spec_generations: Optional[Sequence[str]] = None,
+    bridge_bus_to_roots: Optional[Dict[Tuple[str, int], set[str]]] = None,
+    observed_tpu7x_two_fn: bool = False,
+) -> Dict[str, int]:
+    """Return expected PCI functions per physical package keyed by `pci_bdf`."""
+    tpu7x_per_chip = _resolve_tpu7x_pci_functions_per_chip(
+        chips,
+        chip_id_map=chip_id_map,
+        host_pci_inventory=host_pci_inventory,
+        observed_domain_bdfs=observed_domain_bdfs,
+        observed_bdf_generations=observed_bdf_generations,
+        spec_generations=spec_generations,
+        bridge_bus_to_roots=bridge_bus_to_roots,
+        observed_tpu7x_two_fn=observed_tpu7x_two_fn,
+    )
+    inv = host_pci_inventory if host_pci_inventory is not None else chips
+    out: Dict[str, int] = {}
+    for c in list(inv) + list(chips):
+        if c.generation == "tpu7x":
+            out[c.pci_bdf] = tpu7x_per_chip
+        else:
+            out[c.pci_bdf] = _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1)
+    return out
+
+
+class _PhysicalChipMap(Dict[str, int]):
+    """Dictionary mapping `pci_bdf -> physical_chip_ordinal` carrying resolved expected function counts."""
+
+    def __init__(
+        self,
+        *args: Any,
+        expected_fns_by_bdf: Optional[Dict[str, int]] = None,
+        bdf_to_generation: Optional[Dict[str, str]] = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.expected_fns_by_bdf: Dict[str, int] = dict(expected_fns_by_bdf or {})
+        self.bdf_to_generation: Dict[str, str] = dict(bdf_to_generation or {})
+
+
 def _map_physical_chip_indices(
     chips: Sequence[DiscoveredChip],
     *,
     chip_id_map: Optional[Dict[str, int]] = None,
+    host_pci_inventory: Optional[Sequence[DiscoveredChip]] = None,
+    observed_domain_bdfs: Optional[Dict[Tuple[str, Optional[int], str], set[str]]] = None,
+    expected_fns_by_bdf: Optional[Dict[str, int]] = None,
+    bridge_bus_to_roots: Optional[Dict[Tuple[str, int], set[str]]] = None,
+    observed_tpu7x_two_fn: bool = False,
 ) -> Dict[str, int]:
     """Map each discovered PCI BDF to its physical TPU chip ordinal (`0..N-1`).
 
-    Generations with 1 PCI function per physical chip (`v5e`, `v5p`, `v6e`, etc.)
-    map 1:1. Dual-function/chiplet generations (`tpu7x` Ironwood `0x0075`/`0x0076`
-    and legacy `v2-v3`) pair two PCI functions into one physical chip ONLY when an
-    explicit verified sibling relationship exists:
+    Generations with 1 PCI function per physical chip (`v5e`, `v5p`, `v6e`, and
+    `4 x 1-fn` dual-chiplet `0x0075` Ironwood) map 1:1. Dual-function generations
+    (`0x0076` / paired `0x0075` Ironwood and legacy `v2-v3`) pair two PCI
+    functions into one physical chip ONLY when an explicit verified sibling
+    relationship exists:
     - multifunction siblings sharing the exact same PCI slot `DDDD:BB:DD`
       (`slot_count == per_chip`), OR
     - multiple functions explicitly mapped to the SAME physical chip ID from
       sysfs `chip_id` or `--chip-id-map` within the same topology domain
-      (`rid_count == per_chip`).
+      (`rid_count == per_chip` across the full host PCI inventory).
 
     Distinct unique IDs are NEVER paired by integer division (since one surviving
     function per chip across 4 chips can expose unique physical IDs `0,1,2,3`),
     and unmatched functions are left as incomplete singletons so degraded chips
     cannot form bogus multi-chip slices.
     """
-    bdf_to_phys: Dict[str, int] = {}
+    inv = host_pci_inventory if host_pci_inventory is not None else chips
+    per_chip_by_bdf = (
+        expected_fns_by_bdf
+        if expected_fns_by_bdf is not None
+        else _resolve_pci_functions_per_chip(
+            chips,
+            chip_id_map=chip_id_map,
+            host_pci_inventory=inv,
+            observed_domain_bdfs=observed_domain_bdfs,
+            bridge_bus_to_roots=bridge_bus_to_roots,
+            observed_tpu7x_two_fn=observed_tpu7x_two_fn,
+        )
+    )
+    bdf_gens = {c.pci_bdf: c.generation for c in list(inv) + list(chips)}
+    bdf_to_phys = _PhysicalChipMap(
+        expected_fns_by_bdf=per_chip_by_bdf,
+        bdf_to_generation=bdf_gens,
+    )
     slot_counts: Dict[Tuple[str, str], int] = {}
     for c in chips:
         base_slot = c.pci_bdf.rsplit(".", 1)[0]
         key = (c.generation, base_slot)
         slot_counts[key] = slot_counts.get(key, 0) + 1
 
+    inv_slot_counts: Dict[Tuple[str, str], int] = {}
+    for c in inv:
+        base_slot = c.pci_bdf.rsplit(".", 1)[0]
+        key = (c.generation, base_slot)
+        inv_slot_counts[key] = inv_slot_counts.get(key, 0) + 1
+
     # Identify functions explicitly sharing the SAME physical chip ID within one
-    # topology domain (never pairing distinct unique IDs via integer division).
-    # Pass 1: preserve verified PCI-slot and shared sysfs `chip_id` pairs first
-    # so passing a logical per-function `--chip-id-map` (e.g. `0..7` on Ironwood
-    # where siblings share physical sysfs `chip_id` `0..3`) never masks the
-    # sysfs sibling relationship.
-    # Pass 2: for any remaining unresolved dual-function chiplets (including
-    # separate-slot chiplets whose sysfs `chip_id` is absent OR distinct per
-    # function), allow explicit `--chip-id-map` shared physical IDs to establish
-    # sibling pairs within the same topology domain.
-    shared_sysfs_counts: Dict[Tuple[str, int], int] = {}
-    shared_sysfs_domains: Dict[Tuple[str, int], set[Tuple[str, Optional[int], str]]] = {}
-    for c in chips:
-        per_chip = _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1)
+    # topology domain across the full host PCI inventory (never pairing when an
+    # ID claim collides across sysfs chip_id and explicit --chip-id-map, has
+    # >per_chip claimants, or has any non-.0 claimant in that domain).
+    full_slot_rids: Dict[Tuple[str, Tuple[str, Optional[int], str], str], List[int]] = {}
+    for c in inv:
+        per_chip = per_chip_by_bdf.get(
+            c.pci_bdf, _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1)
+        )
         if per_chip <= 1:
             continue
+        dom = _topology_domain_key(c)
         base_slot = c.pci_bdf.rsplit(".", 1)[0]
-        if slot_counts.get((c.generation, base_slot), 0) == per_chip:
+        if inv_slot_counts.get((c.generation, base_slot), 0) >= per_chip and c.runtime_chip_id is not None:
+            full_slot_rids.setdefault((c.generation, dom, base_slot), []).append(int(c.runtime_chip_id))
+
+    all_sysfs_total: Dict[Tuple[str, Tuple[str, Optional[int], str], int], int] = {}
+    all_map_total: Dict[Tuple[str, Tuple[str, Optional[int], str], int], int] = {}
+    shared_sysfs_total: Dict[Tuple[str, Tuple[str, Optional[int], str], int], int] = {}
+    shared_sysfs_dot0: Dict[Tuple[str, Tuple[str, Optional[int], str], int], int] = {}
+    sysfs_rkey_per_chip: Dict[Tuple[str, Tuple[str, Optional[int], str], int], int] = {}
+    for c in inv:
+        per_chip = per_chip_by_bdf.get(
+            c.pci_bdf, _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1)
+        )
+        if per_chip <= 1:
+            continue
+        dom = _topology_domain_key(c)
+        base_slot = c.pci_bdf.rsplit(".", 1)[0]
+        slot_len = inv_slot_counts.get((c.generation, base_slot), 0)
+        if c.runtime_chip_id is not None:
+            sys_claim_id = int(c.runtime_chip_id)
+            if slot_len >= per_chip:
+                srids = full_slot_rids.get((c.generation, dom, base_slot), [])
+                if len(srids) == slot_len and len(set(srids)) == slot_len and len({r // per_chip for r in srids}) == 1:
+                    # Distinct consecutive logical chiplet IDs on a full slot (e.g. 0,1 on 04.0/04.1)
+                    # belong to physical package (r // per_chip), not separate package r.
+                    sys_claim_id = srids[0] // per_chip
+            rkey = (c.generation, dom, sys_claim_id)
+            all_sysfs_total[rkey] = all_sysfs_total.get(rkey, 0) + 1
+        if chip_id_map and c.pci_bdf in chip_id_map:
+            mkey = (c.generation, dom, int(chip_id_map[c.pci_bdf]))
+            all_map_total[mkey] = all_map_total.get(mkey, 0) + 1
+        if slot_len >= per_chip:
             continue
         if c.runtime_chip_id is not None:
-            rkey = (c.generation, int(c.runtime_chip_id))
-            shared_sysfs_counts[rkey] = shared_sysfs_counts.get(rkey, 0) + 1
-            shared_sysfs_domains.setdefault(rkey, set()).add(_topology_domain_key(c))
+            rkey = (c.generation, dom, int(c.runtime_chip_id))
+            shared_sysfs_total[rkey] = shared_sysfs_total.get(rkey, 0) + 1
+            if c.pci_bdf.endswith(".0"):
+                shared_sysfs_dot0[rkey] = shared_sysfs_dot0.get(rkey, 0) + 1
+            sysfs_rkey_per_chip[rkey] = per_chip
+
+    map_external_total: Dict[Tuple[str, Tuple[str, Optional[int], str], int], int] = {}
+    unmapped_sysfs_total: Dict[Tuple[str, Tuple[str, Optional[int], str], int], int] = {}
+    for c in inv:
+        per_chip = per_chip_by_bdf.get(
+            c.pci_bdf, _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1)
+        )
+        if per_chip <= 1:
+            continue
+        dom = _topology_domain_key(c)
+        base_slot = c.pci_bdf.rsplit(".", 1)[0]
+        full_slot = inv_slot_counts.get((c.generation, base_slot), 0) >= per_chip
+        has_sysfs_pair = (
+            not full_slot
+            and c.pci_bdf.endswith(".0")
+            and c.runtime_chip_id is not None
+            and shared_sysfs_total.get((c.generation, dom, int(c.runtime_chip_id)), 0) == per_chip
+            and all_sysfs_total.get((c.generation, dom, int(c.runtime_chip_id)), 0) == per_chip
+            and shared_sysfs_dot0.get((c.generation, dom, int(c.runtime_chip_id)), 0) == per_chip
+        )
+        if chip_id_map and c.pci_bdf in chip_id_map:
+            mid = int(chip_id_map[c.pci_bdf])
+            mkey = (c.generation, dom, mid)
+            differs = (c.runtime_chip_id is None) or (int(c.runtime_chip_id) != mid) or full_slot
+            already_phys_paired = full_slot or has_sysfs_pair
+            if differs and (not already_phys_paired or all_map_total.get(mkey, 0) >= 2):
+                map_external_total[mkey] = map_external_total.get(mkey, 0) + 1
+        if c.runtime_chip_id is not None:
+            rkey = (c.generation, dom, int(c.runtime_chip_id))
+            if full_slot or not (chip_id_map and c.pci_bdf in chip_id_map):
+                unmapped_sysfs_total[rkey] = unmapped_sysfs_total.get(rkey, 0) + 1
+
+    valid_sysfs_rkeys = {
+        rkey
+        for rkey, cnt in shared_sysfs_total.items()
+        if cnt == sysfs_rkey_per_chip[rkey]
+        and all_sysfs_total.get(rkey, 0) == sysfs_rkey_per_chip[rkey]
+        and map_external_total.get(rkey, 0) == 0
+        and shared_sysfs_dot0.get(rkey, 0) == sysfs_rkey_per_chip[rkey]
+    }
 
     slot_to_phys: Dict[Tuple[str, str], int] = {}
     shared_rid_to_phys: Dict[Tuple[str, str, Tuple[str, Optional[int], str], int], int] = {}
@@ -1209,7 +1580,9 @@ def _map_physical_chip_indices(
     unresolved_multi: List[DiscoveredChip] = []
 
     for c in chips:
-        per_chip = _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1)
+        per_chip = per_chip_by_bdf.get(
+            c.pci_bdf, _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1)
+        )
         if per_chip <= 1:
             bdf_to_phys[c.pci_bdf] = next_phys
             next_phys += 1
@@ -1217,20 +1590,22 @@ def _map_physical_chip_indices(
 
         base_slot = c.pci_bdf.rsplit(".", 1)[0]
         slot_key = (c.generation, base_slot)
-        if slot_counts.get(slot_key, 0) == per_chip:
+        if slot_counts.get(slot_key, 0) == per_chip and inv_slot_counts.get(slot_key, 0) == per_chip:
             if slot_key not in slot_to_phys:
                 slot_to_phys[slot_key] = next_phys
                 next_phys += 1
             bdf_to_phys[c.pci_bdf] = slot_to_phys[slot_key]
             continue
 
-        if c.runtime_chip_id is not None:
-            rkey = (c.generation, int(c.runtime_chip_id))
-            if (
-                shared_sysfs_counts.get(rkey, 0) == per_chip
-                and len(shared_sysfs_domains.get(rkey, set())) == 1
-            ):
-                vkey = ("sysfs", c.generation, _topology_domain_key(c), int(c.runtime_chip_id))
+        if (
+            c.pci_bdf.endswith(".0")
+            and c.runtime_chip_id is not None
+            and inv_slot_counts.get(slot_key, 0) < per_chip
+        ):
+            dom = _topology_domain_key(c)
+            rkey = (c.generation, dom, int(c.runtime_chip_id))
+            if rkey in valid_sysfs_rkeys:
+                vkey = ("sysfs", c.generation, dom, int(c.runtime_chip_id))
                 if vkey not in shared_rid_to_phys:
                     shared_rid_to_phys[vkey] = next_phys
                     next_phys += 1
@@ -1240,24 +1615,64 @@ def _map_physical_chip_indices(
         unresolved_multi.append(c)
 
     if unresolved_multi:
-        shared_map_counts: Dict[Tuple[str, int], int] = {}
-        shared_map_domains: Dict[Tuple[str, int], set[Tuple[str, Optional[int], str]]] = {}
+        shared_map_total: Dict[Tuple[str, Tuple[str, Optional[int], str], int], int] = {}
+        shared_map_dot0: Dict[Tuple[str, Tuple[str, Optional[int], str], int], int] = {}
+        map_mkey_per_chip: Dict[Tuple[str, Tuple[str, Optional[int], str], int], int] = {}
         if chip_id_map:
-            for c in unresolved_multi:
+            unresolved_inv = [
+                c
+                for c in inv
+                if per_chip_by_bdf.get(
+                    c.pci_bdf, _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1)
+                )
+                > 1
+                and inv_slot_counts.get(
+                    (c.generation, c.pci_bdf.rsplit(".", 1)[0]), 0
+                )
+                < per_chip_by_bdf.get(
+                    c.pci_bdf, _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1)
+                )
+                and not (
+                    c.runtime_chip_id is not None
+                    and (c.generation, _topology_domain_key(c), int(c.runtime_chip_id))
+                    in valid_sysfs_rkeys
+                )
+            ]
+            for c in unresolved_inv:
                 if c.pci_bdf in chip_id_map:
-                    mkey = (c.generation, int(chip_id_map[c.pci_bdf]))
-                    shared_map_counts[mkey] = shared_map_counts.get(mkey, 0) + 1
-                    shared_map_domains.setdefault(mkey, set()).add(_topology_domain_key(c))
+                    per_chip = per_chip_by_bdf.get(
+                        c.pci_bdf, _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1)
+                    )
+                    mkey = (c.generation, _topology_domain_key(c), int(chip_id_map[c.pci_bdf]))
+                    shared_map_total[mkey] = shared_map_total.get(mkey, 0) + 1
+                    if c.pci_bdf.endswith(".0"):
+                        shared_map_dot0[mkey] = shared_map_dot0.get(mkey, 0) + 1
+                    map_mkey_per_chip[mkey] = per_chip
+
+        valid_map_mkeys = {
+            mkey
+            for mkey, cnt in shared_map_total.items()
+            if cnt == map_mkey_per_chip[mkey]
+            and all_map_total.get(mkey, 0) == map_mkey_per_chip[mkey]
+            and unmapped_sysfs_total.get(mkey, 0) == 0
+            and shared_map_dot0.get(mkey, 0) == map_mkey_per_chip[mkey]
+        }
 
         for c in unresolved_multi:
-            per_chip = _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1)
-            if chip_id_map and c.pci_bdf in chip_id_map:
-                mkey = (c.generation, int(chip_id_map[c.pci_bdf]))
-                if (
-                    shared_map_counts.get(mkey, 0) == per_chip
-                    and len(shared_map_domains.get(mkey, set())) == 1
-                ):
-                    vkey = ("map", c.generation, _topology_domain_key(c), int(chip_id_map[c.pci_bdf]))
+            per_chip = per_chip_by_bdf.get(
+                c.pci_bdf, _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1)
+            )
+            slot_key = (c.generation, c.pci_bdf.rsplit(".", 1)[0])
+            if (
+                c.pci_bdf.endswith(".0")
+                and chip_id_map
+                and c.pci_bdf in chip_id_map
+                and inv_slot_counts.get(slot_key, 0) < per_chip
+            ):
+                dom = _topology_domain_key(c)
+                mkey = (c.generation, dom, int(chip_id_map[c.pci_bdf]))
+                if mkey in valid_map_mkeys:
+                    vkey = ("map", c.generation, dom, int(chip_id_map[c.pci_bdf]))
                     if vkey not in shared_rid_to_phys:
                         shared_rid_to_phys[vkey] = next_phys
                         next_phys += 1
@@ -1328,10 +1743,40 @@ def _is_supported_single_host_chip_count(
     return physical_chip_count in allowed
 
 
+def _is_supported_all_domain_counts(
+    n_chips: int,
+    domain_phys_counts: List[int],
+    generations: Sequence[str],
+) -> bool:
+    """Return True iff sorted per-domain complete chip counts satisfy single-host rules."""
+    if not _is_supported_single_host_chip_count(n_chips, generations):
+        return False
+    norm_gens = {"v6e" if g == "v6e-pf" else g for g in generations if g}
+    if len(norm_gens) != 1:
+        return False
+    gen = next(iter(norm_gens))
+    counts = sorted(c for c in domain_phys_counts if c > 0)
+    if sum(counts) != n_chips:
+        return False
+    if n_chips == 1:
+        return counts == [1]
+    if n_chips == 2:
+        return counts == [2]
+    if n_chips == 4:
+        if gen in ("tpu7x", "v5p"):
+            return counts in ([4], [2, 2])
+        return counts == [4]
+    if n_chips == 8:
+        return counts in ([8], [4, 4])
+    return False
+
+
 def _is_supported_all_topology(
     chips: Sequence[DiscoveredChip],
     bdf_to_phys: Dict[str, int],
     generations: Sequence[str],
+    *,
+    expected_fns_by_bdf: Optional[Dict[str, int]] = None,
 ) -> bool:
     """Return True iff the live `all` chip set forms a verified single-host topology.
 
@@ -1341,7 +1786,9 @@ def _is_supported_all_topology(
     its two NUMA roots, where a supported v6e-4 2x2 slice must sit within one
     NUMA/PCIe root domain).
     """
-    if not chips or not _has_complete_chip_functions(chips, bdf_to_phys):
+    if not chips or not _has_complete_chip_functions(
+        chips, bdf_to_phys, expected_fns_by_bdf=expected_fns_by_bdf
+    ):
         return False
     n_chips = len(_distinct_physical_indices(chips, bdf_to_phys))
     if not _is_supported_single_host_chip_count(n_chips, generations):
@@ -1354,43 +1801,74 @@ def _is_supported_all_topology(
         len(_distinct_physical_indices(d_chips, bdf_to_phys))
         for d_chips in domains.values()
     )
-
-    norm_gens = {"v6e" if g == "v6e-pf" else g for g in generations if g}
-    gen = next(iter(norm_gens))
-
-    if n_chips == 1:
-        return domain_phys_counts == [1]
-    if n_chips == 2:
-        return domain_phys_counts == [2]
-    if n_chips == 4:
-        if gen in ("tpu7x", "v5p"):
-            return domain_phys_counts in ([4], [2, 2])
-        return domain_phys_counts == [4]
-    if n_chips == 8:
-        return domain_phys_counts in ([8], [4, 4])
-    return False
+    return _is_supported_all_domain_counts(n_chips, domain_phys_counts, generations)
 
 
 def _count_complete_chips(
     subset: Sequence[DiscoveredChip],
     bdf_to_phys: Dict[str, int],
+    *,
+    expected_fns_by_bdf: Optional[Dict[str, int]] = None,
+    chip_id_map: Optional[Dict[str, int]] = None,
+    host_pci_inventory: Optional[Sequence[DiscoveredChip]] = None,
+    observed_domain_bdfs: Optional[Dict[Tuple[str, Optional[int], str], set[str]]] = None,
 ) -> Tuple[int, int]:
     """Return `(complete_chip_count, incomplete_pci_function_count)` for `subset`.
 
     Only physical chips exposing their full expected PCI function set (e.g.
-    both chiplets on `tpu7x` Ironwood or legacy `v2-v3`) are counted in
+    2 functions on 2-fn `tpu7x` / legacy `v2-v3`, or 1 function on 1-fn
+    dual-chiplet `0x0075` `tpu7x` and single-fn generations) are counted in
     `complete_chip_count`. Unpaired/orphaned functions are excluded from chip
     capacity and tallied in `incomplete_pci_function_count`.
     """
-    counts_by_phys: Dict[int, Tuple[int, str]] = {}
+    if expected_fns_by_bdf is not None:
+        per_chip_by_bdf = expected_fns_by_bdf
+    elif isinstance(bdf_to_phys, _PhysicalChipMap) and bdf_to_phys.expected_fns_by_bdf:
+        per_chip_by_bdf = bdf_to_phys.expected_fns_by_bdf
+    else:
+        per_chip_by_bdf = _resolve_pci_functions_per_chip(
+            subset,
+            chip_id_map=chip_id_map,
+            host_pci_inventory=host_pci_inventory,
+            observed_domain_bdfs=observed_domain_bdfs,
+        )
+    groups_by_phys: Dict[int, List[DiscoveredChip]] = {}
     for c in subset:
         phys = bdf_to_phys[c.pci_bdf]
-        cnt, gen = counts_by_phys.get(phys, (0, c.generation))
-        counts_by_phys[phys] = (cnt + 1, gen)
+        groups_by_phys.setdefault(phys, []).append(c)
+
+    phys_total_members: Dict[int, int] = {}
+    for phys in bdf_to_phys.values():
+        phys_total_members[phys] = phys_total_members.get(phys, 0) + 1
+
+    tpu7x_paired_in_map = False
+    if expected_fns_by_bdf is None:
+        if isinstance(bdf_to_phys, _PhysicalChipMap) and bdf_to_phys.bdf_to_generation:
+            tpu7x_paired_in_map = any(
+                bdf_to_phys.bdf_to_generation.get(b) == "tpu7x"
+                and phys_total_members.get(p, 0) >= 2
+                for b, p in bdf_to_phys.items()
+            )
+        elif host_pci_inventory is not None:
+            tpu7x_paired_in_map = any(
+                c.generation == "tpu7x"
+                and phys_total_members.get(bdf_to_phys.get(c.pci_bdf, -1), 0) >= 2
+                for c in host_pci_inventory
+            )
+
     complete_chips = 0
     incomplete_fns = 0
-    for cnt, gen in counts_by_phys.values():
-        expected = _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(gen, 1)
+    for phys, grp in groups_by_phys.items():
+        cnt = len(grp)
+        rep = grp[0]
+        expected = max(
+            per_chip_by_bdf.get(
+                rep.pci_bdf, _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(rep.generation, 1)
+            ),
+            phys_total_members.get(phys, cnt),
+        )
+        if tpu7x_paired_in_map and rep.generation == "tpu7x":
+            expected = max(expected, 2)
         if cnt == expected:
             complete_chips += 1
         else:
@@ -1401,11 +1879,23 @@ def _count_complete_chips(
 def _has_complete_chip_functions(
     subset: Sequence[DiscoveredChip],
     bdf_to_phys: Dict[str, int],
+    *,
+    expected_fns_by_bdf: Optional[Dict[str, int]] = None,
+    chip_id_map: Optional[Dict[str, int]] = None,
+    host_pci_inventory: Optional[Sequence[DiscoveredChip]] = None,
+    observed_domain_bdfs: Optional[Dict[Tuple[str, Optional[int], str], set[str]]] = None,
 ) -> bool:
     """Return True when every physical chip in `subset` exposes its full expected PCI function set."""
     if not subset:
         return False
-    complete_chips, incomplete_fns = _count_complete_chips(subset, bdf_to_phys)
+    complete_chips, incomplete_fns = _count_complete_chips(
+        subset,
+        bdf_to_phys,
+        expected_fns_by_bdf=expected_fns_by_bdf,
+        chip_id_map=chip_id_map,
+        host_pci_inventory=host_pci_inventory,
+        observed_domain_bdfs=observed_domain_bdfs,
+    )
     return complete_chips > 0 and incomplete_fns == 0
 
 
@@ -1416,6 +1906,8 @@ def _resolve_verified_visibility_ordinals(
     *,
     chip_id_map: Optional[Dict[str, int]] = None,
     host_pci_inventory: Optional[Sequence[DiscoveredChip]] = None,
+    expected_fns_by_bdf: Optional[Dict[str, int]] = None,
+    observed_domain_bdfs: Optional[Dict[Tuple[str, Optional[int], str], set[str]]] = None,
 ) -> Optional[Tuple[List[int], List[int]]]:
     """Return `(visible_chip_ordinals, visible_device_ordinals)` ONLY when verified.
 
@@ -1431,22 +1923,103 @@ def _resolve_verified_visibility_ordinals(
       `TPU_VISIBLE_CHIPS` and `TPU_VISIBLE_DEVICES` and preserves workload-provided
       visibility settings.
     """
-    if not subset or not _has_complete_chip_functions(subset, bdf_to_phys):
+    inventory_chips: Sequence[DiscoveredChip] = (
+        host_pci_inventory if host_pci_inventory is not None else all_chips
+    )
+    per_chip_by_bdf = (
+        expected_fns_by_bdf
+        if expected_fns_by_bdf is not None
+        else _resolve_pci_functions_per_chip(
+            all_chips,
+            chip_id_map=chip_id_map,
+            host_pci_inventory=inventory_chips,
+            observed_domain_bdfs=observed_domain_bdfs,
+        )
+    )
+    if not subset or not _has_complete_chip_functions(
+        subset,
+        bdf_to_phys,
+        expected_fns_by_bdf=per_chip_by_bdf,
+    ):
         return None
+
+    def _bounded_vis(
+        chips_vis: List[int], devs_vis: List[int]
+    ) -> Optional[Tuple[List[int], List[int]]]:
+        if any(v < 0 or v > 65535 for v in chips_vis) or any(
+            v < 0 or v > 65535 for v in devs_vis
+        ):
+            return None
+        return chips_vis, devs_vis
 
     def _raw_id(chip: DiscoveredChip) -> Optional[int]:
         if chip_id_map and chip.pci_bdf in chip_id_map:
             return chip_id_map[chip.pci_bdf]
         return chip.runtime_chip_id
 
-    inventory_chips: Sequence[DiscoveredChip] = (
-        host_pci_inventory if host_pci_inventory is not None else all_chips
+    inv_bdf_to_phys_full = (
+        _map_physical_chip_indices(
+            inventory_chips,
+            chip_id_map=chip_id_map,
+            host_pci_inventory=inventory_chips,
+            expected_fns_by_bdf=per_chip_by_bdf,
+        )
+        if host_pci_inventory is not None or len(inventory_chips) != len(bdf_to_phys)
+        else bdf_to_phys
     )
+    inv_phys_chips: Dict[int, List[DiscoveredChip]] = {}
+    for c in inventory_chips:
+        inv_phys_chips.setdefault(inv_bdf_to_phys_full[c.pci_bdf], []).append(c)
+
+    logical_id_claimants: Dict[int, set[int]] = {}
+    for phys_idx, p_chips in inv_phys_chips.items():
+        p_rep = p_chips[0]
+        p_per = per_chip_by_bdf.get(
+            p_rep.pci_bdf, _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(p_rep.generation, 1)
+        )
+        p_chiplets = TPU_CHIPLETS_PER_PKG.get(p_rep.generation, 1)
+        p_rids = [_raw_id(pc) for pc in p_chips]
+        if p_per == 1:
+            for pr in p_rids:
+                if pr is not None:
+                    for off in range(p_chiplets):
+                        logical_id_claimants.setdefault(int(pr) * p_chiplets + off, set()).add(
+                            phys_idx
+                        )
+        else:
+            non_none = [int(pr) for pr in p_rids if pr is not None]
+            if not non_none:
+                continue
+            if len(p_chips) == p_per and len(non_none) == p_per and len(set(non_none)) == 1:
+                only_p = non_none[0]
+                for off in range(p_per):
+                    logical_id_claimants.setdefault(only_p * p_per + off, set()).add(phys_idx)
+            elif len(p_chips) == p_per and len(non_none) == p_per and len(set(non_none)) == len(non_none):
+                for lid in non_none:
+                    logical_id_claimants.setdefault(lid, set()).add(phys_idx)
+            else:
+                for pr in non_none:
+                    base_pair = (pr // p_per) * p_per
+                    for off in range(p_per):
+                        logical_id_claimants.setdefault(base_pair + off, set()).add(phys_idx)
+                        logical_id_claimants.setdefault(pr * p_per + off, set()).add(phys_idx)
+
+    tainted_phys = {
+        p
+        for owners in logical_id_claimants.values()
+        if len(owners) > 1
+        for p in owners
+    }
+    if any(inv_bdf_to_phys_full[c.pci_bdf] in tainted_phys for c in subset):
+        return None
 
     subset_raw: List[Optional[int]] = [_raw_id(c) for c in subset]
     if all(rid is not None for rid in subset_raw):
         per_chip_set = {
-            _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1) for c in subset
+            per_chip_by_bdf.get(
+                c.pci_bdf, _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1)
+            )
+            for c in subset
         }
         if len(per_chip_set) == 1:
             per_chip = next(iter(per_chip_set))
@@ -1460,7 +2033,19 @@ def _resolve_verified_visibility_ordinals(
                 # Every claimed runtime ID across the full host PCI inventory must be unique.
                 if len(set(all_raw_by_bdf.values())) == len(all_raw_by_bdf):
                     ords = sorted(int(rid) for rid in subset_raw if rid is not None)
-                    return ords, list(ords)
+                    chiplets_set = {
+                        TPU_CHIPLETS_PER_PKG.get(c.generation, 1) for c in subset
+                    }
+                    if len(chiplets_set) == 1:
+                        chiplets = next(iter(chiplets_set))
+                        if chiplets > 1:
+                            logical = [
+                                p * chiplets + off
+                                for p in ords
+                                for off in range(chiplets)
+                            ]
+                            return _bounded_vis(ords, logical)
+                    return _bounded_vis(ords, list(ords))
                 return None
 
             # Dual-function/chiplet generations (e.g. Ironwood per_chip=2):
@@ -1469,20 +2054,33 @@ def _resolve_verified_visibility_ordinals(
             if len(set(sub_ids)) == len(sub_ids) and len(set(all_raw_by_bdf.values())) == len(
                 all_raw_by_bdf
             ):
+                inv_bdf_to_phys_a = inv_bdf_to_phys_full
+                phys_to_logical_ids: Dict[int, List[int]] = {}
+                for c, rid in zip(subset, sub_ids):
+                    phys_to_logical_ids.setdefault(inv_bdf_to_phys_a[c.pci_bdf], []).append(rid)
                 phys_set = sorted({oid // per_chip for oid in sub_ids})
                 expected_logical = [
                     p * per_chip + off for p in phys_set for off in range(per_chip)
                 ]
-                if sorted(sub_ids) == expected_logical:
-                    return phys_set, expected_logical
+                pair_consistent = (
+                    len(phys_to_logical_ids) == len(phys_set)
+                    and all(
+                        len(grp_ids) == per_chip
+                        and len({oid // per_chip for oid in grp_ids}) == 1
+                        and sorted(grp_ids)
+                        == [
+                            (grp_ids[0] // per_chip) * per_chip + off
+                            for off in range(per_chip)
+                        ]
+                        for grp_ids in phys_to_logical_ids.values()
+                    )
+                )
+                if pair_consistent and sorted(sub_ids) == expected_logical:
+                    return _bounded_vis(phys_set, expected_logical)
                 return None
 
             # Case B: physical chip ID shared by both PCI functions of each chip.
-            inv_bdf_to_phys = (
-                _map_physical_chip_indices(inventory_chips, chip_id_map=chip_id_map)
-                if host_pci_inventory is not None
-                else bdf_to_phys
-            )
+            inv_bdf_to_phys = inv_bdf_to_phys_full
             phys_to_rids: Dict[int, set[int]] = {}
             for c in inventory_chips:
                 rid = all_raw_by_bdf.get(c.pci_bdf)
@@ -1500,7 +2098,7 @@ def _resolve_verified_visibility_ordinals(
                     logical = [
                         p * per_chip + off for p in sub_phys for off in range(per_chip)
                     ]
-                    return sub_phys, logical
+                    return _bounded_vis(sub_phys, logical)
             return None
 
     return None
@@ -1532,16 +2130,19 @@ def _logical_device_indices(
     Ironwood, `v2-v3`), physical chip `c` exposes logical devices `2*c` and
     `2*c + 1` (e.g. physical chips `2,3` -> logical devices `4,5,6,7`).
     """
-    per_chip_set = {
-        _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1) for c in subset
+    chiplets_set = {
+        TPU_CHIPLETS_PER_PKG.get(
+            c.generation, _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1)
+        )
+        for c in subset
     }
-    if len(per_chip_set) == 1:
-        per_chip = next(iter(per_chip_set))
-        if per_chip > 1:
+    if len(chiplets_set) == 1:
+        chiplets = next(iter(chiplets_set))
+        if chiplets > 1:
             return [
-                phys_idx * per_chip + offset
+                phys_idx * chiplets + offset
                 for phys_idx in physical_chip_indices
-                for offset in range(per_chip)
+                for offset in range(chiplets)
             ]
     return [c.index for c in subset]
 
@@ -1666,6 +2267,7 @@ def _compute_topology_slices(
     host_pci_inventory: Optional[Sequence[DiscoveredChip]] = None,
     observed_domain_bdfs: Optional[Dict[Tuple[str, Optional[int], str], set[str]]] = None,
     bridge_bus_to_roots: Optional[Dict[Tuple[str, int], set[str]]] = None,
+    expected_fns_by_bdf: Optional[Dict[str, int]] = None,
 ) -> List[_TopologySlice]:
     """Compute valid single-domain NUMA / PCIe sub-host slices and their canonical aliases.
 
@@ -1683,6 +2285,16 @@ def _compute_topology_slices(
         return []
 
     full_inventory = host_pci_inventory if host_pci_inventory is not None else chips
+    per_chip_by_bdf = (
+        expected_fns_by_bdf
+        if expected_fns_by_bdf is not None
+        else _resolve_pci_functions_per_chip(
+            chips,
+            chip_id_map=chip_id_map,
+            host_pci_inventory=full_inventory,
+            observed_domain_bdfs=observed_domain_bdfs,
+        )
+    )
     inventory_all_bdfs = {inv_chip.pci_bdf for inv_chip in full_inventory}
     inventory_domain_bdfs: Dict[Tuple[str, Optional[int], str], set[str]] = {}
     for inv_chip in full_inventory:
@@ -1803,7 +2415,11 @@ def _compute_topology_slices(
             not _is_supported_single_host_chip_count(
                 len(slice_phys_indices), slice_gens, subhost_slice=True
             )
-            or not _has_complete_chip_functions(d_chips, bdf_to_phys)
+            or not _has_complete_chip_functions(
+                d_chips,
+                bdf_to_phys,
+                expected_fns_by_bdf=per_chip_by_bdf,
+            )
         ):
             continue
         slice_logical_indices = tuple(_logical_device_indices(d_chips, slice_phys_indices))
@@ -1833,6 +2449,8 @@ def _compute_topology_slices(
             bdf_to_phys,
             chip_id_map=chip_id_map,
             host_pci_inventory=host_pci_inventory,
+            expected_fns_by_bdf=per_chip_by_bdf,
+            observed_domain_bdfs=observed_domain_bdfs,
         )
         if verified_vis is not None:
             vis_chips, _vis_devs = verified_vis
@@ -1941,25 +2559,122 @@ def _parse_observed_domain_bdfs(
                 continue
             numa_val = None
             if kind_tok == "numa":
-                if not numa_tok.isdigit():
+                numa_val = _parse_bounded_ascii_uint(numa_tok)
+                if numa_val is None:
                     continue
-                numa_val = int(numa_tok, 10)
         bdfs = {b.strip().lower() for b in bdfs_part.split(",") if b.strip()}
         if bdfs:
             out.setdefault((kind_tok, numa_val, root_val), set()).update(bdfs)
     return out
 
 
-def _extract_observed_domain_bdfs_from_spec(
-    spec: Any,
-) -> Dict[Tuple[str, Optional[int], str], set[str]]:
-    """Recover boot-observed domain PCI BDFs from an existing CDI spec."""
-    out: Dict[Tuple[str, Optional[int], str], set[str]] = {}
+def _format_observed_bdf_generations(bdf_generations: Dict[str, str]) -> str:
+    """Serialize boot-observed `{pci_bdf: generation}` map deterministically."""
+    return ";".join(
+        f"{bdf.strip().lower()}={gen.strip()}"
+        for bdf, gen in sorted(bdf_generations.items())
+        if bdf and bdf.strip() and gen and gen.strip()
+    )
+
+
+def _extract_observed_bdf_generations_from_spec(spec: Any) -> Dict[str, str]:
+    """Recover per-BDF generations recorded in root or device annotations of a CDI spec."""
+    out: Dict[str, str] = {}
     if not isinstance(spec, dict):
         return out
     root_ann = spec.get("annotations")
     if isinstance(root_ann, dict):
-        out = _parse_observed_domain_bdfs(root_ann.get("freetpu.dev/observed-domain-bdfs"))
+        raw = root_ann.get("freetpu.dev/observed-bdf-generations")
+        if isinstance(raw, str) and raw.strip():
+            for entry in raw.split(";"):
+                entry = entry.strip()
+                if "=" in entry:
+                    bdf_s, gen_s = entry.split("=", 1)
+                    b = bdf_s.strip().lower()
+                    g = gen_s.strip()
+                    if b and g:
+                        out[b] = g
+    devices = spec.get("devices")
+    if isinstance(devices, list):
+        for dev in devices:
+            if not isinstance(dev, dict):
+                continue
+            ann = dev.get("annotations")
+            if not isinstance(ann, dict):
+                continue
+            single_bdf = ann.get("freetpu.dev/pci-bdf")
+            single_gen = ann.get("freetpu.dev/generation")
+            if isinstance(single_bdf, str) and isinstance(single_gen, str):
+                b = single_bdf.strip().lower()
+                g = single_gen.strip()
+                if b and g:
+                    out.setdefault(b, g)
+            raw_bdfs = ann.get("freetpu.dev/pci-bdfs")
+            raw_gens = ann.get("freetpu.dev/generations")
+            if isinstance(raw_bdfs, str) and isinstance(raw_gens, str):
+                gens_set = {tok.strip() for tok in raw_gens.split(",") if tok.strip()}
+                if len(gens_set) == 1:
+                    only_gen = next(iter(gens_set))
+                    for b_tok in raw_bdfs.split(","):
+                        b = b_tok.strip().lower()
+                        if b:
+                            out.setdefault(b, only_gen)
+    return out
+
+
+def _extract_observed_generations_from_spec(spec: Any) -> set[str]:
+    """Recover observed TPU generations from root and device annotations in a CDI spec."""
+    gens: set[str] = set()
+    if not isinstance(spec, dict):
+        return gens
+    root_ann = spec.get("annotations")
+    if isinstance(root_ann, dict):
+        raw_obs_gens = root_ann.get("freetpu.dev/observed-generations")
+        if isinstance(raw_obs_gens, str) and raw_obs_gens.strip():
+            for tok in raw_obs_gens.split(","):
+                if tok.strip():
+                    gens.add(tok.strip())
+    for gen_s in _extract_observed_bdf_generations_from_spec(spec).values():
+        if gen_s:
+            gens.add(gen_s)
+    devices = spec.get("devices")
+    if isinstance(devices, list):
+        for s_dev in devices:
+            if not isinstance(s_dev, dict):
+                continue
+            s_ann = s_dev.get("annotations")
+            if not isinstance(s_ann, dict):
+                continue
+            s_gen = s_ann.get("freetpu.dev/generation")
+            if isinstance(s_gen, str) and s_gen.strip():
+                gens.add(s_gen.strip())
+            s_gens = s_ann.get("freetpu.dev/generations")
+            if isinstance(s_gens, str) and s_gens.strip():
+                for g_tok in s_gens.split(","):
+                    if g_tok.strip():
+                        gens.add(g_tok.strip())
+    return gens
+
+
+class _ObservedDomainBdfs(Dict[Tuple[str, Optional[int], str], set[str]]):
+    """Domain-to-BDF mapping carrying same-boot `tpu7x` 2-fn history."""
+
+    def __init__(self, *args: Any, tpu7x_two_fn: bool = False, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.tpu7x_two_fn: bool = bool(tpu7x_two_fn)
+
+
+def _extract_observed_domain_bdfs_from_spec(
+    spec: Any,
+) -> Dict[Tuple[str, Optional[int], str], set[str]]:
+    """Recover boot-observed domain PCI BDFs from an existing CDI spec."""
+    two_fn = _extract_observed_tpu7x_two_fn_from_spec(spec)
+    out = _ObservedDomainBdfs(tpu7x_two_fn=two_fn)
+    if not isinstance(spec, dict):
+        return out
+    root_ann = spec.get("annotations")
+    if isinstance(root_ann, dict):
+        out.update(_parse_observed_domain_bdfs(root_ann.get("freetpu.dev/observed-domain-bdfs")))
     if out:
         return out
     # Backward-compatible fallback for specs written without the root annotation.
@@ -1986,9 +2701,7 @@ def _extract_observed_domain_bdfs_from_spec(
         if not bdfs:
             continue
         raw_numa = ann.get("freetpu.dev/numa-node")
-        numa_val: Optional[int] = None
-        if isinstance(raw_numa, str) and raw_numa.strip().isdigit():
-            numa_val = int(raw_numa.strip(), 10)
+        numa_val = _parse_bounded_ascii_uint(raw_numa.strip()) if isinstance(raw_numa, str) else None
         raw_root = ann.get("freetpu.dev/pcie-root")
         if isinstance(raw_root, str) and raw_root.strip():
             root_val = raw_root.strip().lower()
@@ -2012,40 +2725,283 @@ def _read_host_boot_id() -> Optional[str]:
         return None
 
 
+def _spec_matches_current_boot(
+    spec: Any,
+    *,
+    require_explicit_when_available: bool = False,
+) -> bool:
+    """Return True when `spec` belongs to the current kernel boot (when known)."""
+    if not isinstance(spec, dict):
+        return False
+    root_ann = spec.get("annotations")
+    if not isinstance(root_ann, dict):
+        root_ann = {}
+    existing_boot_id = root_ann.get("freetpu.dev/boot-id")
+    current_boot_id = _read_host_boot_id()
+    if isinstance(existing_boot_id, str) and existing_boot_id.strip():
+        if not current_boot_id or existing_boot_id.strip() != current_boot_id:
+            return False
+        return True
+    if require_explicit_when_available and current_boot_id:
+        return False
+    return True
+
+
+def _spec_has_boot_scoped_annotations(spec: Any) -> bool:
+    """Return True when `spec` carries current-format boot-scoped layout/history annotations."""
+    if not isinstance(spec, dict):
+        return False
+    root_ann = spec.get("annotations")
+    if not isinstance(root_ann, dict):
+        return False
+    return any(
+        k in root_ann
+        for k in (
+            "freetpu.dev/tpu7x-layout-source",
+            "freetpu.dev/tpu7x-pci-functions-per-chip",
+            "freetpu.dev/observed-domain-bdfs",
+            "freetpu.dev/observed-bdf-generations",
+            "freetpu.dev/observed-generations",
+        )
+    )
+
+
+def _extract_observed_tpu7x_two_fn_from_spec(spec: Any) -> bool:
+    """Return True when `spec` records verified hardware/sysfs 2-fn Ironwood (`tpu7x`) history."""
+    if not isinstance(spec, dict):
+        return False
+    root_ann = spec.get("annotations")
+    if isinstance(root_ann, dict):
+        if root_ann.get("freetpu.dev/tpu7x-layout-source") == "chip-id-map":
+            return False
+        recorded = root_ann.get("freetpu.dev/tpu7x-pci-functions-per-chip")
+        if recorded == "2":
+            return True
+        if recorded == "1":
+            return False
+    devices = spec.get("devices")
+    if not isinstance(devices, list):
+        return False
+    for dev in devices:
+        if not isinstance(dev, dict):
+            continue
+        ann = dev.get("annotations")
+        if not isinstance(ann, dict):
+            continue
+        if ann.get("freetpu.dev/chip-id-source") == "chip-id-map":
+            continue
+        gen = ann.get("freetpu.dev/generation")
+        gens = ann.get("freetpu.dev/generations")
+        gens_set: set[str] = set()
+        if isinstance(gen, str) and gen.strip():
+            gens_set.add(gen.strip())
+        if isinstance(gens, str):
+            for g in gens.split(","):
+                if g.strip():
+                    gens_set.add(g.strip())
+        if gens_set != {"tpu7x"}:
+            continue
+        # Only objective paired function-count evidence (cc >= 1 with fc == 2*cc)
+        # proves 2-fn hardware in legacy specs without root layout metadata;
+        # legacy `single-chiplet` / `incomplete-pci-functions` labels were
+        # unconditionally written even on healthy 4 x 1-fn hosts.
+        cc = _parse_bounded_ascii_uint(ann.get("freetpu.dev/chip-count"))
+        fc = _parse_bounded_ascii_uint(ann.get("freetpu.dev/pci-function-count"))
+        if cc is not None and fc is not None and cc >= 1 and fc == 2 * cc:
+            return True
+    return False
+
+
+def _spec_has_same_boot_hw_tpu7x_two_fn(
+    spec: Any,
+    live_pci_inventory: Sequence[DiscoveredChip],
+    merged_live_observed: Dict[Tuple[str, Optional[int], str], set[str]],
+) -> bool:
+    """Return True when a standalone `spec` carries same-boot hardware/sysfs 2-fn history.
+
+    Requires explicit `tpu7x-pci-functions-per-chip='2'`,
+    `tpu7x-layout-source='hardware'` (never `'chip-id-map'`), strict same-boot
+    `boot-id` match (never admitting a mismatched or unreadable host `boot_id`
+    when `spec` records `freetpu.dev/boot-id`), and observed Ironwood/host BDF
+    records from that same boot (whether endpoints remain present without sysfs
+    `chip_id` or some have since disappeared).
+    """
+    if not isinstance(spec, dict):
+        return False
+    root_ann = spec.get("annotations")
+    if not isinstance(root_ann, dict):
+        return False
+    if root_ann.get("freetpu.dev/tpu7x-pci-functions-per-chip") != "2":
+        return False
+    if root_ann.get("freetpu.dev/tpu7x-layout-source") != "hardware":
+        return False
+    current_boot_id = _read_host_boot_id()
+    existing_boot_id = root_ann.get("freetpu.dev/boot-id")
+    if (
+        not current_boot_id
+        or not isinstance(existing_boot_id, str)
+        or existing_boot_id.strip() != current_boot_id
+    ):
+        return False
+    obs_bdfs = {b for bset in merged_live_observed.values() for b in bset}
+    return bool(obs_bdfs) and any(c.generation == "tpu7x" for c in live_pci_inventory)
+
+
+def _spec_has_positive_boot_match(spec: Any) -> bool:
+    """Return True iff `spec` records a non-empty `boot-id` matching readable host boot_id."""
+    if not isinstance(spec, dict):
+        return False
+    root_ann = spec.get("annotations")
+    if not isinstance(root_ann, dict):
+        return False
+    existing_boot_id = root_ann.get("freetpu.dev/boot-id")
+    current_boot_id = _read_host_boot_id()
+    return bool(
+        current_boot_id
+        and isinstance(existing_boot_id, str)
+        and existing_boot_id.strip() == current_boot_id
+    )
+
+
+def _load_same_boot_spec_if_matching(
+    spec_path: Path,
+    *,
+    require_positive_boot_match: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Read an existing spec file only when its recorded `boot-id` positively matches the live kernel boot."""
+    del require_positive_boot_match
+    try:
+        if not spec_path.exists():
+            return None
+        existing_spec = _load_json_strict_keys(spec_path.read_text(encoding="utf-8"))
+        if not isinstance(existing_spec, dict):
+            return None
+        if not _spec_has_positive_boot_match(existing_spec):
+            return None
+        return existing_spec
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _load_same_boot_observed_domains(
     spec_path: Path,
 ) -> Dict[Tuple[str, Optional[int], str], set[str]]:
     """Load boot-observed per-domain PCI BDFs from an existing spec file if from the same boot."""
-    try:
-        if not spec_path.exists():
-            return {}
-        existing_spec = _load_json_strict_keys(spec_path.read_text(encoding="utf-8"))
-        if not isinstance(existing_spec, dict):
-            return {}
-        root_ann = existing_spec.get("annotations")
-        existing_boot_id = (
-            root_ann.get("freetpu.dev/boot-id") if isinstance(root_ann, dict) else None
-        )
-        current_boot_id = _read_host_boot_id()
-        if (
-            isinstance(existing_boot_id, str)
-            and existing_boot_id.strip()
-            and current_boot_id
-            and existing_boot_id.strip() != current_boot_id
-        ):
-            return {}
-        return _extract_observed_domain_bdfs_from_spec(existing_spec)
-    except Exception:  # noqa: BLE001
-        return {}
+    existing_spec = _load_same_boot_spec_if_matching(spec_path)
+    return (
+        _extract_observed_domain_bdfs_from_spec(existing_spec)
+        if existing_spec
+        else _ObservedDomainBdfs()
+    )
+
+
+def _load_same_boot_observed_generations(spec_path: Path) -> Dict[str, str]:
+    """Load boot-observed `{pci_bdf: generation}` from an existing spec file if same boot."""
+    existing_spec = _load_same_boot_spec_if_matching(spec_path)
+    return _extract_observed_bdf_generations_from_spec(existing_spec) if existing_spec else {}
+
+
+def _load_same_boot_observed_gen_names(spec_path: Path) -> set[str]:
+    """Load boot-observed generation set (including aggregate legacy annotations) if same boot."""
+    existing_spec = _load_same_boot_spec_if_matching(spec_path)
+    return _extract_observed_generations_from_spec(existing_spec) if existing_spec else set()
+
+
+def _load_same_boot_observed_tpu7x_two_fn(spec_path: Path) -> bool:
+    """Return True iff an existing spec proves 2-fn Ironwood history with a positive boot-ID match."""
+    existing_spec = _load_same_boot_spec_if_matching(
+        spec_path, require_positive_boot_match=True
+    )
+    return _extract_observed_tpu7x_two_fn_from_spec(existing_spec) if existing_spec else False
+
+
+def _load_disk_same_boot_history(
+    spec_path: Path,
+) -> Tuple[
+    Dict[Tuple[str, Optional[int], str], set[str]],
+    Dict[str, str],
+    set[str],
+    bool,
+    bool,
+]:
+    """Load persisted disk topology/history, gating `tpu7x` layout promotion on a positive boot match."""
+    existing_spec = _load_same_boot_spec_if_matching(spec_path)
+    if not existing_spec:
+        return _ObservedDomainBdfs(), {}, set(), False, False
+    pos_boot = _spec_has_positive_boot_match(existing_spec)
+    disk_domains = _extract_observed_domain_bdfs_from_spec(existing_spec)
+    disk_gens = _extract_observed_bdf_generations_from_spec(existing_spec)
+    disk_gen_names = _extract_observed_generations_from_spec(existing_spec)
+    disk_two_fn = (
+        _extract_observed_tpu7x_two_fn_from_spec(existing_spec) if pos_boot else False
+    )
+    return disk_domains, disk_gens, disk_gen_names, disk_two_fn, pos_boot
+
+
+def _filter_disk_history_for_inventory(
+    disk_domains: Dict[Tuple[str, Optional[int], str], set[str]],
+    disk_gens: Dict[str, str],
+    disk_gen_names: set[str],
+    disk_two_fn: bool,
+    disk_pos_boot: bool,
+    live_inventory: Sequence[DiscoveredChip],
+    *,
+    chip_id_map: Optional[Dict[str, int]] = None,
+    bridge_bus_to_roots: Optional[Dict[Tuple[str, int], set[str]]] = None,
+) -> Tuple[
+    Dict[Tuple[str, Optional[int], str], set[str]],
+    Dict[str, str],
+    set[str],
+    bool,
+]:
+    """Discard unverified persisted disk history if it would alter live `tpu7x` layout without a positive boot match."""
+    if disk_pos_boot:
+        return disk_domains, disk_gens, disk_gen_names, disk_two_fn
+    if not any(c.generation == "tpu7x" for c in live_inventory):
+        return disk_domains, disk_gens, disk_gen_names, False
+    fresh_doms = _merge_observed_domain_bdfs(None, live_inventory, preserve_tpu7x_two_fn=False)
+    fresh_gens = {c.pci_bdf: c.generation for c in live_inventory}
+    fresh_names = sorted(set(fresh_gens.values()))
+    fresh_layout = _resolve_tpu7x_pci_functions_per_chip(
+        live_inventory,
+        chip_id_map=chip_id_map,
+        host_pci_inventory=live_inventory,
+        observed_domain_bdfs=fresh_doms,
+        observed_bdf_generations=fresh_gens,
+        spec_generations=fresh_names or None,
+        bridge_bus_to_roots=bridge_bus_to_roots,
+        observed_tpu7x_two_fn=False,
+    )
+    hist_doms = _merge_observed_domain_bdfs(disk_domains, live_inventory, preserve_tpu7x_two_fn=False)
+    hist_gens = dict(disk_gens)
+    hist_gens.update(fresh_gens)
+    hist_names = sorted(set(disk_gen_names) | set(fresh_names))
+    hist_layout = _resolve_tpu7x_pci_functions_per_chip(
+        live_inventory,
+        chip_id_map=chip_id_map,
+        host_pci_inventory=live_inventory,
+        observed_domain_bdfs=hist_doms,
+        observed_bdf_generations=hist_gens,
+        spec_generations=hist_names or None,
+        bridge_bus_to_roots=bridge_bus_to_roots,
+        observed_tpu7x_two_fn=False,
+    )
+    if hist_layout != fresh_layout:
+        return _ObservedDomainBdfs(), {}, set(), False
+    return disk_domains, disk_gens, disk_gen_names, False
 
 
 def _merge_observed_domain_bdfs(
     existing: Optional[Dict[Tuple[str, Optional[int], str], set[str]]],
     inventory: Sequence[DiscoveredChip],
+    *,
+    preserve_tpu7x_two_fn: bool = True,
 ) -> Dict[Tuple[str, Optional[int], str], set[str]]:
-    merged: Dict[Tuple[str, Optional[int], str], set[str]] = {
-        k: set(v) for k, v in (existing or {}).items()
-    }
+    two_fn = bool(preserve_tpu7x_two_fn and getattr(existing, "tpu7x_two_fn", False))
+    merged = _ObservedDomainBdfs(
+        {k: set(v) for k, v in (existing or {}).items()},
+        tpu7x_two_fn=two_fn,
+    )
     unplaced = merged.get(_UNPLACED_OBSERVED_DOMAIN_KEY)
     for chip in inventory:
         merged.setdefault(_topology_domain_key(chip), set()).add(chip.pci_bdf)
@@ -2068,7 +3024,10 @@ def build_cdi_spec(
     omit_visible_env: bool = False,
     host_pci_inventory: Optional[Sequence[DiscoveredChip]] = None,
     observed_domain_bdfs: Optional[Dict[Tuple[str, Optional[int], str], set[str]]] = None,
+    observed_bdf_generations: Optional[Dict[str, str]] = None,
+    observed_generations: Optional[Sequence[str]] = None,
     bridge_bus_to_roots: Optional[Dict[Tuple[str, int], set[str]]] = None,
+    observed_tpu7x_two_fn: bool = False,
 ) -> Dict[str, Any]:
     """Build a CNCF CDI JSON specification dictionary (default: CDI v0.6.0, host-safe env).
 
@@ -2127,7 +3086,67 @@ def build_cdi_spec(
         ],
     }
 
-    bdf_to_phys = _map_physical_chip_indices(chips, chip_id_map=chip_id_map)
+    merged_observed_domains = _merge_observed_domain_bdfs(
+        observed_domain_bdfs,
+        host_pci_inventory if host_pci_inventory is not None else chips,
+    )
+    merged_observed_gens: Dict[str, str] = dict(observed_bdf_generations or {})
+    merged_observed_gen_names: set[str] = {
+        str(g).strip() for g in (observed_generations or ()) if isinstance(g, str) and str(g).strip()
+    }
+    merged_observed_gen_names.update(g for g in merged_observed_gens.values() if g)
+    inv_for_gens = host_pci_inventory if host_pci_inventory is not None else chips
+    for inv_c in inv_for_gens:
+        merged_observed_gens[inv_c.pci_bdf] = inv_c.generation
+        merged_observed_gen_names.add(inv_c.generation)
+    spec_gen_names = sorted(merged_observed_gen_names) if merged_observed_gen_names else None
+    per_chip_by_bdf = _resolve_pci_functions_per_chip(
+        chips,
+        chip_id_map=chip_id_map,
+        host_pci_inventory=host_pci_inventory,
+        observed_domain_bdfs=merged_observed_domains,
+        observed_bdf_generations=merged_observed_gens,
+        spec_generations=spec_gen_names,
+        bridge_bus_to_roots=bridge_bus_to_roots,
+        observed_tpu7x_two_fn=observed_tpu7x_two_fn,
+    )
+    bdf_to_phys = _map_physical_chip_indices(
+        chips,
+        chip_id_map=chip_id_map,
+        host_pci_inventory=host_pci_inventory,
+        observed_domain_bdfs=merged_observed_domains,
+        expected_fns_by_bdf=per_chip_by_bdf,
+        bridge_bus_to_roots=bridge_bus_to_roots,
+        observed_tpu7x_two_fn=observed_tpu7x_two_fn,
+    )
+
+    per_chip_by_bdf_nomap = (
+        _resolve_pci_functions_per_chip(
+            chips,
+            chip_id_map=None,
+            host_pci_inventory=host_pci_inventory,
+            observed_domain_bdfs=merged_observed_domains,
+            observed_bdf_generations=merged_observed_gens,
+            spec_generations=spec_gen_names,
+            bridge_bus_to_roots=bridge_bus_to_roots,
+            observed_tpu7x_two_fn=observed_tpu7x_two_fn,
+        )
+        if chip_id_map
+        else per_chip_by_bdf
+    )
+    bdf_to_phys_nomap = (
+        _map_physical_chip_indices(
+            chips,
+            chip_id_map=None,
+            host_pci_inventory=host_pci_inventory,
+            observed_domain_bdfs=merged_observed_domains,
+            expected_fns_by_bdf=per_chip_by_bdf_nomap,
+            bridge_bus_to_roots=bridge_bus_to_roots,
+            observed_tpu7x_two_fn=observed_tpu7x_two_fn,
+        )
+        if chip_id_map
+        else bdf_to_phys
+    )
 
     devices: List[Dict[str, Any]] = []
     seen_group_nodes: Dict[str, Dict[str, Any]] = {}
@@ -2173,7 +3192,9 @@ def build_cdi_spec(
 
         if len(unit_chips) == 1:
             selector = _single_chip_selector(rep.pci_bdf)
-            per_chip = _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(rep.generation, 1)
+            per_chip = per_chip_by_bdf.get(
+                rep.pci_bdf, _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(rep.generation, 1)
+            )
             unit_label = "single-chiplet" if per_chip > 1 else "single-chip"
             ann: Dict[str, str] = {
                 "freetpu.dev/allocation-unit": unit_label,
@@ -2198,6 +3219,14 @@ def build_cdi_spec(
                 ann["freetpu.dev/numa-node"] = str(rep.numa_node)
             if devnums_str:
                 ann["freetpu.dev/vfio-devnums"] = devnums_str
+            per_chip_nomap = per_chip_by_bdf_nomap.get(
+                rep.pci_bdf, _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(rep.generation, 1)
+            )
+            unit_label_nomap = "single-chiplet" if per_chip_nomap > 1 else "single-chip"
+            if chip_id_map and (
+                rep.pci_bdf in chip_id_map or unit_label != unit_label_nomap
+            ):
+                ann["freetpu.dev/chip-id-source"] = "chip-id-map"
             devices.append(
                 {
                     "name": selector,
@@ -2212,7 +3241,9 @@ def build_cdi_spec(
             # Emit locality annotations (`pcie-root` / `numa-node`) ONLY when every
             # member of the shared group agrees on that domain.
             unit_complete_chips, unit_incomplete_fns = _count_complete_chips(
-                unit_chips, bdf_to_phys
+                unit_chips,
+                bdf_to_phys,
+                expected_fns_by_bdf=per_chip_by_bdf,
             )
             unit_roots = {c.pcie_root or _pcie_root_complex(c.pci_bdf) for c in unit_chips}
             unit_numas = {c.numa_node for c in unit_chips}
@@ -2248,6 +3279,14 @@ def build_cdi_spec(
                     )
             if devnums_str:
                 ann["freetpu.dev/vfio-devnums"] = devnums_str
+            if chip_id_map:
+                nomap_counts = _count_complete_chips(
+                    unit_chips,
+                    bdf_to_phys_nomap,
+                    expected_fns_by_bdf=per_chip_by_bdf_nomap,
+                )
+                if (unit_complete_chips, unit_incomplete_fns) != nomap_counts:
+                    ann["freetpu.dev/chip-id-source"] = "chip-id-map"
             devices.append(
                 {
                     "name": selector,
@@ -2259,15 +3298,6 @@ def build_cdi_spec(
     # Emit NUMA / PCIe-root-complex-aware capacity-pinned sub-host slice presets
     # (e.g. `numa0-pcie-0000-00-4`, `numa1-pcie-0000-80-4`, `0-3`, `4-7` on `v6e-8`)
     # strictly within matching NUMA / PCIe root complex boundaries.
-    bdf_to_phys_nomap = (
-        _map_physical_chip_indices(chips, chip_id_map=None)
-        if chip_id_map
-        else bdf_to_phys
-    )
-    merged_observed_domains = _merge_observed_domain_bdfs(
-        observed_domain_bdfs,
-        host_pci_inventory if host_pci_inventory is not None else chips,
-    )
     used_names = {d["name"] for d in devices}
     for topo_slice in _compute_topology_slices(
         chips,
@@ -2277,6 +3307,7 @@ def build_cdi_spec(
         host_pci_inventory=host_pci_inventory,
         observed_domain_bdfs=merged_observed_domains,
         bridge_bus_to_roots=bridge_bus_to_roots,
+        expected_fns_by_bdf=per_chip_by_bdf,
     ):
         slice_nodes, slice_devnums = _dedup_device_nodes(topo_slice.chips)
         slice_visibility = _resolve_verified_visibility_ordinals(
@@ -2285,6 +3316,8 @@ def build_cdi_spec(
             bdf_to_phys,
             chip_id_map=chip_id_map,
             host_pci_inventory=host_pci_inventory,
+            expected_fns_by_bdf=per_chip_by_bdf,
+            observed_domain_bdfs=merged_observed_domains,
         )
         slice_visibility_nomap = (
             _resolve_verified_visibility_ordinals(
@@ -2293,6 +3326,8 @@ def build_cdi_spec(
                 bdf_to_phys_nomap,
                 chip_id_map=None,
                 host_pci_inventory=host_pci_inventory,
+                expected_fns_by_bdf=per_chip_by_bdf_nomap,
+                observed_domain_bdfs=merged_observed_domains,
             )
             if chip_id_map
             else slice_visibility
@@ -2361,14 +3396,25 @@ def build_cdi_spec(
         and any(c.pci_bdf not in all_bdfs for c in host_pci_inventory)
     )
     if not has_unavailable_pci_groups:
-        all_complete_chips, all_incomplete_fns = _count_complete_chips(chips, bdf_to_phys)
-        all_supported_topology = _is_supported_all_topology(chips, bdf_to_phys, all_generations)
+        all_complete_chips, all_incomplete_fns = _count_complete_chips(
+            chips,
+            bdf_to_phys,
+            expected_fns_by_bdf=per_chip_by_bdf,
+        )
+        all_supported_topology = _is_supported_all_topology(
+            chips,
+            bdf_to_phys,
+            all_generations,
+            expected_fns_by_bdf=per_chip_by_bdf,
+        )
         all_visibility = _resolve_verified_visibility_ordinals(
             chips,
             chips,
             bdf_to_phys,
             chip_id_map=chip_id_map,
             host_pci_inventory=host_pci_inventory,
+            expected_fns_by_bdf=per_chip_by_bdf,
+            observed_domain_bdfs=merged_observed_domains,
         )
         observed_host_bdfs: set[str] = set()
         for dom_bdfs in merged_observed_domains.values():
@@ -2401,9 +3447,16 @@ def build_cdi_spec(
                 bdf_to_phys_nomap,
                 chip_id_map=None,
                 host_pci_inventory=host_pci_inventory,
+                expected_fns_by_bdf=per_chip_by_bdf_nomap,
+                observed_domain_bdfs=merged_observed_domains,
             )
             if chip_id_map
             else all_visibility
+        )
+        all_nomap_counts = _count_complete_chips(
+            chips,
+            bdf_to_phys_nomap,
+            expected_fns_by_bdf=per_chip_by_bdf_nomap,
         )
         all_ann: Dict[str, str] = {
             "freetpu.dev/allocation-unit": "all-devices",
@@ -2430,6 +3483,7 @@ def build_cdi_spec(
             all_ann["freetpu.dev/vfio-devnums"] = all_devnums
         if chip_id_map and (
             any(c.pci_bdf in chip_id_map for c in chips)
+            or (all_complete_chips, all_incomplete_fns) != all_nomap_counts
             or all_visibility != all_visibility_nomap
         ):
             all_ann["freetpu.dev/chip-id-source"] = "chip-id-map"
@@ -2472,6 +3526,33 @@ def build_cdi_spec(
     observed_domains_str = _format_observed_domain_bdfs(merged_observed_domains)
     if observed_domains_str:
         root_ann["freetpu.dev/observed-domain-bdfs"] = observed_domains_str
+    observed_gens_str = _format_observed_bdf_generations(merged_observed_gens)
+    if observed_gens_str:
+        root_ann["freetpu.dev/observed-bdf-generations"] = observed_gens_str
+    live_gen_names = {c.generation for c in inv_for_gens if c.generation}
+    if merged_observed_gen_names - live_gen_names:
+        root_ann["freetpu.dev/observed-generations"] = ",".join(
+            sorted(merged_observed_gen_names)
+        )
+    tpu7x_per_chips = {
+        per_chip_by_bdf.get(c.pci_bdf, 2)
+        for c in list(host_pci_inventory if host_pci_inventory is not None else chips)
+        if c.generation == "tpu7x"
+    }
+    tpu7x_nomap_per_chips = {
+        per_chip_by_bdf_nomap.get(c.pci_bdf, 2)
+        for c in list(host_pci_inventory if host_pci_inventory is not None else chips)
+        if c.generation == "tpu7x"
+    }
+    if tpu7x_per_chips:
+        root_ann["freetpu.dev/tpu7x-pci-functions-per-chip"] = str(max(tpu7x_per_chips))
+        map_changed_layout = bool(chip_id_map and max(tpu7x_per_chips) != max(tpu7x_nomap_per_chips))
+        root_ann["freetpu.dev/tpu7x-layout-source"] = (
+            "chip-id-map" if map_changed_layout else "hardware"
+        )
+    elif observed_tpu7x_two_fn:
+        root_ann["freetpu.dev/tpu7x-pci-functions-per-chip"] = "2"
+        root_ann["freetpu.dev/tpu7x-layout-source"] = "hardware"
     boot_id = _read_host_boot_id()
     if boot_id:
         root_ann["freetpu.dev/boot-id"] = boot_id
@@ -2838,6 +3919,7 @@ def validate_cdi_spec(spec: Any) -> List[str]:
             errors.append("annotations must be a string-to-string map")
 
     global_paths: set[str] = set()
+    global_env: Dict[str, str] = {}
     global_net_by_name: Dict[str, str] = {}
     global_net_by_host: Dict[str, str] = {}
     if "containerEdits" in spec:
@@ -2848,6 +3930,12 @@ def validate_cdi_spec(spec: Any) -> List[str]:
             cdi_version=effective_version,
         )
         if isinstance(spec["containerEdits"], dict):
+            g_env_list = spec["containerEdits"].get("env")
+            if isinstance(g_env_list, list):
+                for entry in g_env_list:
+                    if isinstance(entry, str) and "=" in entry:
+                        ek, ev = entry.split("=", 1)
+                        global_env[ek] = ev
             nodes = spec["containerEdits"].get("deviceNodes")
             if isinstance(nodes, list):
                 for n in nodes:
@@ -2927,6 +4015,32 @@ def validate_cdi_spec(spec: Any) -> List[str]:
 
         effective_paths = global_paths | dev_paths
         label = name if isinstance(name, str) else dc
+        eff_env = dict(global_env)
+        if isinstance(dev.get("containerEdits"), dict):
+            d_env_list = dev["containerEdits"].get("env")
+            if isinstance(d_env_list, list):
+                for entry in d_env_list:
+                    if isinstance(entry, str) and "=" in entry:
+                        ek, ev = entry.split("=", 1)
+                        eff_env[ek] = ev
+        if isinstance(name, str) and (name.startswith("pci-") or name.startswith("group-pci-")):
+            for ek in (
+                "TPU_CHIPS_PER_HOST_BOUNDS",
+                "TPU_ACCELERATOR_TYPE",
+                "TPU_SKIP_MDS_QUERY",
+                "TPU_VISIBLE_CHIPS",
+                "TPU_VISIBLE_DEVICES",
+            ):
+                if ek in eff_env:
+                    errors.append(
+                        f"{dc} ({label!r}): composable PCI selector must not inject {ek}={eff_env[ek]!r}"
+                    )
+        if eff_env.get("TPU_SKIP_MDS_QUERY", "").strip() == "true":
+            for ck in ("TPU_CHIPS_PER_HOST_BOUNDS", "TPU_ACCELERATOR_TYPE"):
+                if not eff_env.get(ck) or not eff_env[ck].strip():
+                    errors.append(
+                        f"{dc} ({label!r}): TPU_SKIP_MDS_QUERY='true' requires companion {ck}"
+                    )
         has_iommufd = "/dev/iommu" in effective_paths
         has_vfio_ctrl = "/dev/vfio/vfio" in effective_paths
         if not has_iommufd and not has_vfio_ctrl:
@@ -3049,6 +4163,8 @@ def _verify_spec_against_host_detailed(
     vfio_mode: str = "auto",
     chip_id_map: Optional[Dict[str, int]] = None,
     observed_domain_bdfs: Optional[Dict[Tuple[str, Optional[int], str], set[str]]] = None,
+    observed_generations: Optional[Sequence[str]] = None,
+    observed_tpu7x_two_fn: bool = False,
 ) -> Tuple[List[str], List[str]]:
     """Revalidate all effective global and per-device CDI nodes against live host VFIO/iommufd state.
 
@@ -3108,15 +4224,347 @@ def _verify_spec_against_host_detailed(
         else _shared_group_selector(sorted(c.pci_bdf for c in u))
         for u in live_units.values()
     }
-    spec_observed_domains = _extract_observed_domain_bdfs_from_spec(spec)
+    spec_is_current_boot = _spec_matches_current_boot(
+        spec,
+        require_explicit_when_available=_spec_has_boot_scoped_annotations(spec),
+    )
+    spec_root_ann = spec.get("annotations")
+    rec_boot_id = (
+        spec_root_ann.get("freetpu.dev/boot-id").strip()
+        if isinstance(spec_root_ann, dict)
+        and isinstance(spec_root_ann.get("freetpu.dev/boot-id"), str)
+        else ""
+    )
+    has_positive_boot_match = False
+    if rec_boot_id:
+        host_boot_id = _read_host_boot_id()
+        if host_boot_id and rec_boot_id != host_boot_id:
+            errors.append(
+                f"stale CDI spec: recorded freetpu.dev/boot-id={rec_boot_id!r} "
+                f"does not match host boot_id={host_boot_id!r}"
+            )
+        elif not host_boot_id:
+            unverifiable.append(
+                f"CDI spec records freetpu.dev/boot-id={rec_boot_id!r} which cannot be "
+                "verified because host boot_id is unreadable"
+            )
+        else:
+            has_positive_boot_match = True
+    raw_spec_domains = _extract_observed_domain_bdfs_from_spec(spec)
+    raw_spec_gens = _extract_observed_bdf_generations_from_spec(spec)
+    raw_spec_gen_names = _extract_observed_generations_from_spec(spec)
+    spec_observed_domains = (
+        _ObservedDomainBdfs(
+            {k: set(v) for k, v in raw_spec_domains.items()},
+            tpu7x_two_fn=bool(getattr(raw_spec_domains, "tpu7x_two_fn", False)),
+        )
+        if has_positive_boot_match
+        else _ObservedDomainBdfs()
+    )
     if observed_domain_bdfs:
         for d_k, bdfs_s in observed_domain_bdfs.items():
             spec_observed_domains.setdefault(d_k, set()).update(bdfs_s)
     merged_live_observed = _merge_observed_domain_bdfs(
-        spec_observed_domains, live_pci_inventory
+        spec_observed_domains,
+        live_pci_inventory,
+        preserve_tpu7x_two_fn=bool(getattr(observed_domain_bdfs, "tpu7x_two_fn", False)),
+    )
+    merged_live_observed_gens = dict(raw_spec_gens) if has_positive_boot_match else {}
+    for inv_c in live_pci_inventory:
+        merged_live_observed_gens[inv_c.pci_bdf] = inv_c.generation
+    spec_gens_set: set[str] = set(raw_spec_gen_names) if has_positive_boot_match else set()
+    if observed_generations:
+        for g_tok in observed_generations:
+            if isinstance(g_tok, str) and g_tok.strip():
+                spec_gens_set.add(g_tok.strip())
+    spec_generations: Optional[List[str]] = sorted(spec_gens_set) if spec_gens_set else None
+
+    spec_observed_two_fn = bool(
+        observed_tpu7x_two_fn
+        or _spec_has_same_boot_hw_tpu7x_two_fn(
+            spec, live_pci_inventory, merged_live_observed
+        )
     )
     live_bridge_roots = _scan_pcie_bridge_roots(sysfs_root)
-    live_bdf_to_phys = _map_physical_chip_indices(live_chips, chip_id_map=chip_id_map)
+    if not has_positive_boot_match and any(c.generation == "tpu7x" for c in live_pci_inventory):
+        fresh_domains = _merge_observed_domain_bdfs(
+            observed_domain_bdfs,
+            live_pci_inventory,
+            preserve_tpu7x_two_fn=bool(getattr(observed_domain_bdfs, "tpu7x_two_fn", False)),
+        )
+        fresh_gens = {inv_c.pci_bdf: inv_c.generation for inv_c in live_pci_inventory}
+        fresh_spec_gens = sorted({g for g in (observed_generations or ()) if g} | set(fresh_gens.values()))
+        fresh_tpu7x = _resolve_tpu7x_pci_functions_per_chip(
+            live_chips,
+            chip_id_map=chip_id_map,
+            host_pci_inventory=live_pci_inventory,
+            observed_domain_bdfs=fresh_domains,
+            observed_bdf_generations=fresh_gens,
+            spec_generations=fresh_spec_gens or None,
+            bridge_bus_to_roots=live_bridge_roots,
+            observed_tpu7x_two_fn=observed_tpu7x_two_fn,
+        )
+        raw_hist_domains = _merge_observed_domain_bdfs(
+            raw_spec_domains,
+            live_pci_inventory,
+            preserve_tpu7x_two_fn=bool(getattr(observed_domain_bdfs, "tpu7x_two_fn", False)),
+        )
+        if observed_domain_bdfs:
+            for d_k, bdfs_s in observed_domain_bdfs.items():
+                raw_hist_domains.setdefault(d_k, set()).update(bdfs_s)
+        raw_hist_gens = dict(raw_spec_gens)
+        raw_hist_gens.update(fresh_gens)
+        raw_hist_gen_names = sorted(set(raw_spec_gen_names) | set(fresh_spec_gens))
+        hist_tpu7x = _resolve_tpu7x_pci_functions_per_chip(
+            live_chips,
+            chip_id_map=chip_id_map,
+            host_pci_inventory=live_pci_inventory,
+            observed_domain_bdfs=raw_hist_domains,
+            observed_bdf_generations=raw_hist_gens,
+            spec_generations=raw_hist_gen_names or None,
+            bridge_bus_to_roots=live_bridge_roots,
+            observed_tpu7x_two_fn=spec_observed_two_fn,
+        )
+        # Persisted layout history cannot promote 1-fn Ironwood to 2-fn unless a positive
+        # kernel boot-id match confirms the spec was generated on this same boot.
+        if hist_tpu7x != fresh_tpu7x:
+            unverifiable.append(
+                "CDI spec carries persisted Ironwood history changing tpu7x layout "
+                "without a verifiable host boot_id"
+            )
+            merged_live_observed = fresh_domains
+            merged_live_observed_gens = fresh_gens
+            spec_generations = fresh_spec_gens or None
+            spec_observed_two_fn = bool(observed_tpu7x_two_fn)
+    live_per_chip_by_bdf = _resolve_pci_functions_per_chip(
+        live_chips,
+        chip_id_map=chip_id_map,
+        host_pci_inventory=live_pci_inventory,
+        observed_domain_bdfs=merged_live_observed,
+        observed_bdf_generations=merged_live_observed_gens,
+        spec_generations=spec_generations,
+        bridge_bus_to_roots=live_bridge_roots,
+        observed_tpu7x_two_fn=spec_observed_two_fn,
+    )
+    live_bdf_to_phys = _map_physical_chip_indices(
+        live_chips,
+        chip_id_map=chip_id_map,
+        host_pci_inventory=live_pci_inventory,
+        observed_domain_bdfs=merged_live_observed,
+        expected_fns_by_bdf=live_per_chip_by_bdf,
+        bridge_bus_to_roots=live_bridge_roots,
+        observed_tpu7x_two_fn=spec_observed_two_fn,
+    )
+    inv_slot_counts: Dict[Tuple[str, str], int] = {}
+    for c in live_pci_inventory:
+        skey = (c.generation, c.pci_bdf.rsplit(".", 1)[0])
+        inv_slot_counts[skey] = inv_slot_counts.get(skey, 0) + 1
+    has_live_tpu7x = any(c.generation == "tpu7x" for c in live_pci_inventory)
+    live_tpu7x_nomap_per_chip = (
+        _resolve_tpu7x_pci_functions_per_chip(
+            live_chips,
+            chip_id_map=None,
+            host_pci_inventory=live_pci_inventory,
+            observed_domain_bdfs=merged_live_observed,
+            observed_bdf_generations=merged_live_observed_gens,
+            spec_generations=spec_generations,
+            bridge_bus_to_roots=live_bridge_roots,
+            observed_tpu7x_two_fn=spec_observed_two_fn,
+        )
+        if has_live_tpu7x
+        else 2
+    )
+    host_nomap_per_by_bdf = _resolve_pci_functions_per_chip(
+        live_pci_inventory,
+        chip_id_map=None,
+        host_pci_inventory=live_pci_inventory,
+        observed_domain_bdfs=merged_live_observed,
+        observed_bdf_generations=merged_live_observed_gens,
+        spec_generations=spec_generations,
+        bridge_bus_to_roots=live_bridge_roots,
+        observed_tpu7x_two_fn=spec_observed_two_fn,
+    )
+    host_nomap_phys_by_bdf = _map_physical_chip_indices(
+        live_pci_inventory,
+        chip_id_map=None,
+        host_pci_inventory=live_pci_inventory,
+        observed_domain_bdfs=merged_live_observed,
+        expected_fns_by_bdf=host_nomap_per_by_bdf,
+        bridge_bus_to_roots=live_bridge_roots,
+        observed_tpu7x_two_fn=spec_observed_two_fn,
+    )
+    inv_forced_packages: Dict[str, frozenset[str]] = {}
+    host_forced_orphans: set[str] = set()
+    host_forced_tpu7x_pair = False
+    host_forced_tpu7x_orphan = False
+    inv_nomap_by_phys: Dict[int, List[DiscoveredChip]] = {}
+    for inv_c in live_pci_inventory:
+        if inv_c.generation not in ("tpu7x", "v2-v3"):
+            continue
+        base_slot = inv_c.pci_bdf.rsplit(".", 1)[0]
+        exp_inv_p = host_nomap_per_by_bdf.get(
+            inv_c.pci_bdf, _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(inv_c.generation, 1)
+        )
+        slot_inv_cnt = inv_slot_counts.get((inv_c.generation, base_slot), 0)
+        if slot_inv_cnt > 2 or (exp_inv_p > 1 and slot_inv_cnt < exp_inv_p and not inv_c.pci_bdf.endswith(".0")):
+            host_forced_orphans.add(inv_c.pci_bdf)
+            if inv_c.generation == "tpu7x":
+                host_forced_tpu7x_orphan = True
+            continue
+        inv_nomap_by_phys.setdefault(host_nomap_phys_by_bdf[inv_c.pci_bdf], []).append(inv_c)
+    for inv_grp in inv_nomap_by_phys.values():
+        rep_inv = inv_grp[0]
+        exp_p = host_nomap_per_by_bdf.get(
+            rep_inv.pci_bdf, _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(rep_inv.generation, 1)
+        )
+        if exp_p > 1 and len(inv_grp) == exp_p:
+            pkg_bdfs = frozenset(x.pci_bdf for x in inv_grp)
+            for x in inv_grp:
+                inv_forced_packages[x.pci_bdf] = pkg_bdfs
+            if rep_inv.generation == "tpu7x":
+                host_forced_tpu7x_pair = True
+
+    allowed_tpu7x_modes: set[int] = (
+        {
+            live_per_chip_by_bdf[c.pci_bdf]
+            for c in live_pci_inventory
+            if c.generation == "tpu7x"
+        }
+        if (
+            chip_id_map is not None
+            or live_tpu7x_nomap_per_chip == 2
+            or host_forced_tpu7x_pair
+            or host_forced_tpu7x_orphan
+        )
+        else ({1, 2} if has_live_tpu7x else set())
+    )
+
+    # Bucket factorizable free functions by `(generation, topology_domain)` and
+    # record per-selector constraints (`scope_constraints`) so overlapping or
+    # split-slot selectors cannot rely on contradictory hypothetical maps, even
+    # across large multi-bucket hosts exceeding 4,096 naive global states.
+    free_buckets: Dict[Tuple[str, Tuple[str, Optional[int], str]], List[str]] = {}
+    if chip_id_map is None:
+        for c in live_chips:
+            if (
+                c.generation in ("tpu7x", "v2-v3")
+                and c.pci_bdf not in host_forced_orphans
+                and c.pci_bdf not in inv_forced_packages
+            ):
+                free_buckets.setdefault(
+                    (c.generation, _topology_domain_key(c)), []
+                ).append(c.pci_bdf)
+
+    mode1_allowed = bool(
+        has_live_tpu7x
+        and live_tpu7x_nomap_per_chip == 1
+        and not host_forced_tpu7x_pair
+        and not host_forced_tpu7x_orphan
+    )
+    if has_live_tpu7x and isinstance(spec_root_ann, dict):
+        rec_root_src = spec_root_ann.get("freetpu.dev/tpu7x-layout-source")
+        if (
+            "freetpu.dev/tpu7x-layout-source" in spec_root_ann
+            and rec_root_src not in ("hardware", "chip-id-map")
+        ):
+            errors.append(
+                f"invalid root freetpu.dev/tpu7x-layout-source {rec_root_src!r} "
+                "(expected 'hardware' or 'chip-id-map')"
+            )
+        if "freetpu.dev/tpu7x-pci-functions-per-chip" in spec_root_ann:
+            rec_root_fns = spec_root_ann.get("freetpu.dev/tpu7x-pci-functions-per-chip")
+            if rec_root_fns not in ("1", "2"):
+                errors.append(
+                    f"invalid root freetpu.dev/tpu7x-pci-functions-per-chip {rec_root_fns!r}"
+                )
+            else:
+                if chip_id_map is None and rec_root_src == "chip-id-map":
+                    exp_root_modes = {
+                        str(m)
+                        for m in allowed_tpu7x_modes
+                        if (m != 1 or mode1_allowed)
+                    }
+                else:
+                    exp_root_modes = {
+                        str(live_per_chip_by_bdf[c.pci_bdf])
+                        for c in live_pci_inventory
+                        if c.generation == "tpu7x"
+                    }
+                if rec_root_fns not in exp_root_modes:
+                    errors.append(
+                        f"stale root freetpu.dev/tpu7x-pci-functions-per-chip {rec_root_fns!r} "
+                        f"(host expects {sorted(exp_root_modes)!r})"
+                    )
+                else:
+                    root_mode_int = int(rec_root_fns)
+                    allowed_tpu7x_modes &= {root_mode_int}
+                    if (
+                        chip_id_map is None
+                        and rec_root_src == "chip-id-map"
+                        and root_mode_int != live_tpu7x_nomap_per_chip
+                    ):
+                        unverifiable.append(
+                            f"root freetpu.dev/tpu7x-pci-functions-per-chip {rec_root_fns!r} "
+                            "was generated with --chip-id-map and cannot be verified without that map"
+                        )
+
+    def _eval_scope_layout(
+        scope_chips: Sequence[DiscoveredChip],
+        layout_mode: Optional[int],
+        partner_map: Dict[str, frozenset[str]],
+    ) -> Tuple[int, int, Dict[Tuple[str, Optional[int], str], int]]:
+        scope_bdfs = {c.pci_bdf for c in scope_chips}
+        complete = 0
+        incomplete = 0
+        seen_pkgs: set[frozenset[str]] = set()
+        dom_complete: Dict[Tuple[str, Optional[int], str], int] = {}
+        for c in scope_chips:
+            dkey = _topology_domain_key(c)
+            if c.generation not in ("tpu7x", "v2-v3") or (
+                c.generation == "tpu7x" and layout_mode == 1
+            ):
+                complete += 1
+                dom_complete[dkey] = dom_complete.get(dkey, 0) + 1
+                continue
+            if c.pci_bdf in host_forced_orphans:
+                incomplete += 1
+                continue
+            pkg = inv_forced_packages.get(c.pci_bdf)
+            if pkg is None:
+                pkg = partner_map.get(c.pci_bdf)
+            if pkg is not None and pkg.issubset(scope_bdfs):
+                if pkg not in seen_pkgs:
+                    seen_pkgs.add(pkg)
+                    complete += 1
+                    dom_complete[dkey] = dom_complete.get(dkey, 0) + 1
+            else:
+                incomplete += 1
+        return complete, incomplete, dom_complete
+
+    scope_constraints: List[
+        Tuple[
+            frozenset[str],
+            Callable[[Optional[int], Dict[str, frozenset[str]]], bool],
+        ]
+    ] = []
+
+    def _add_scope_constraint(
+        scope_chips: Sequence[DiscoveredChip],
+        pred: Callable[[Optional[int], Dict[str, frozenset[str]]], bool],
+    ) -> None:
+        if chip_id_map is None:
+            scope_constraints.append((frozenset(c.pci_bdf for c in scope_chips), pred))
+
+    # Track explicit physical/logical visibility claims (`scope_bdfs`, `chips`, `devs`)
+    # across selectors to reject provable ordinal contradictions without `--chip-id-map`.
+    vis_claims: List[
+        Tuple[
+            str,
+            frozenset[str],
+            Optional[frozenset[int]],
+            Optional[frozenset[int]],
+        ]
+    ] = []
     expected_slices_by_name: Dict[str, _TopologySlice] = {}
     expected_slices_by_bdfs: Dict[Tuple[str, ...], _TopologySlice] = {}
     for topo_slice in _compute_topology_slices(
@@ -3127,6 +4575,7 @@ def _verify_spec_against_host_detailed(
         host_pci_inventory=live_pci_inventory,
         observed_domain_bdfs=merged_live_observed,
         bridge_bus_to_roots=live_bridge_roots,
+        expected_fns_by_bdf=live_per_chip_by_bdf,
     ):
         expected_slices_by_bdfs[topo_slice.pci_bdfs] = topo_slice
         for alias in topo_slice.aliases:
@@ -3188,7 +4637,7 @@ def _verify_spec_against_host_detailed(
 
     devices = spec.get("devices")
     if not isinstance(devices, list) or not devices:
-        return errors + ["devices must be a non-empty list"]
+        return errors + ["devices must be a non-empty list"], unverifiable
 
     # 2. Validate every device's effective containerEdits and deviceNodes (global + per-device).
     for idx, dev in enumerate(devices):
@@ -3294,8 +4743,410 @@ def _verify_spec_against_host_detailed(
                 f"(spec expects PCI BDF(s) {recorded_bdfs}, host currently exposes {expected_live_bdfs})"
             )
 
+        def _check_topology_meta_annotations(
+            sel_name: str,
+            sel_ann: Dict[str, Any],
+            sel_bdfs: Sequence[str],
+        ) -> None:
+            sel_live_chips = [
+                live_chips_by_bdf[b]
+                for b in sel_bdfs
+                if b in live_chips_by_bdf
+            ]
+            sel_gens = {c.generation for c in sel_live_chips}
+            if "freetpu.dev/vendor-id" in sel_ann:
+                rec_vid = str(sel_ann.get("freetpu.dev/vendor-id") or "").strip().lower()
+                live_vids = {c.vendor_id.lower() for c in sel_live_chips}
+                if len(sel_live_chips) != 1 or rec_vid not in live_vids:
+                    errors.append(
+                        f"device {sel_name!r}: stale freetpu.dev/vendor-id "
+                        f"{sel_ann.get('freetpu.dev/vendor-id')!r} (host expects {sorted(live_vids)!r})"
+                    )
+            if "freetpu.dev/device-id" in sel_ann:
+                rec_did = str(sel_ann.get("freetpu.dev/device-id") or "").strip().lower()
+                live_dids = {c.device_id.lower() for c in sel_live_chips}
+                if len(sel_live_chips) != 1 or rec_did not in live_dids:
+                    errors.append(
+                        f"device {sel_name!r}: stale freetpu.dev/device-id "
+                        f"{sel_ann.get('freetpu.dev/device-id')!r} (host expects {sorted(live_dids)!r})"
+                    )
+            if "freetpu.dev/generation" in sel_ann:
+                rec_gen = str(sel_ann.get("freetpu.dev/generation") or "").strip()
+                if len(sel_live_chips) != 1 or rec_gen != sel_live_chips[0].generation:
+                    errors.append(
+                        f"device {sel_name!r}: stale freetpu.dev/generation "
+                        f"{sel_ann.get('freetpu.dev/generation')!r} (host expects {sorted(sel_gens)!r})"
+                    )
+            if "freetpu.dev/generations" in sel_ann:
+                rec_gens_set = {
+                    g.strip()
+                    for g in str(sel_ann.get("freetpu.dev/generations") or "").split(",")
+                    if g.strip()
+                }
+                if not sel_gens or rec_gens_set != sel_gens:
+                    errors.append(
+                        f"device {sel_name!r}: stale freetpu.dev/generations "
+                        f"{sel_ann.get('freetpu.dev/generations')!r} (host expects {','.join(sorted(sel_gens))!r})"
+                    )
+            if len(sel_bdfs) == 1 and len(sel_live_chips) == 1:
+                sc = sel_live_chips[0]
+                sc_root = sc.pcie_root or _pcie_root_complex(sc.pci_bdf)
+                if "freetpu.dev/iommu-group" in sel_ann and sel_ann.get("freetpu.dev/iommu-group") != sc.iommu_group:
+                    errors.append(
+                        f"device {sel_name!r}: stale freetpu.dev/iommu-group "
+                        f"{sel_ann.get('freetpu.dev/iommu-group')!r} (host expects {sc.iommu_group!r})"
+                    )
+                if "freetpu.dev/pcie-root" in sel_ann and sel_ann.get("freetpu.dev/pcie-root") != sc_root:
+                    errors.append(
+                        f"device {sel_name!r}: stale freetpu.dev/pcie-root "
+                        f"{sel_ann.get('freetpu.dev/pcie-root')!r} (host expects {sc_root!r})"
+                    )
+                if "freetpu.dev/driver" in sel_ann and sel_ann.get("freetpu.dev/driver") != sc.driver:
+                    errors.append(
+                        f"device {sel_name!r}: stale freetpu.dev/driver "
+                        f"{sel_ann.get('freetpu.dev/driver')!r} (host expects {sc.driver!r})"
+                    )
+                if "freetpu.dev/model" in sel_ann and sel_ann.get("freetpu.dev/model") != sc.model_name:
+                    errors.append(
+                        f"device {sel_name!r}: stale freetpu.dev/model "
+                        f"{sel_ann.get('freetpu.dev/model')!r} (host expects {sc.model_name!r})"
+                    )
+                if sc.numa_node is None and "freetpu.dev/numa-node" in sel_ann:
+                    errors.append(
+                        f"device {sel_name!r}: unexpected freetpu.dev/numa-node "
+                        f"{sel_ann.get('freetpu.dev/numa-node')!r} when host sysfs reports no NUMA node"
+                    )
+                elif (
+                    sc.numa_node is not None
+                    and "freetpu.dev/numa-node" in sel_ann
+                    and sel_ann.get("freetpu.dev/numa-node") != str(sc.numa_node)
+                ):
+                    errors.append(
+                        f"device {sel_name!r}: stale freetpu.dev/numa-node "
+                        f"{sel_ann.get('freetpu.dev/numa-node')!r} (host expects {str(sc.numa_node)!r})"
+                    )
+            if len(sel_gens) != 1:
+                for mixed_k in (
+                    "freetpu.dev/chiplets-per-pkg",
+                    "freetpu.dev/hbm-gib-per-logical-device",
+                ):
+                    if mixed_k in sel_ann:
+                        errors.append(
+                            f"device {sel_name!r}: invalid {mixed_k}={sel_ann.get(mixed_k)!r} "
+                            f"for mixed/non-uniform generations {sorted(sel_gens)}"
+                        )
+                return
+            meta = tpu_topology_metadata(next(iter(sel_gens)))
+            if "freetpu.dev/chiplets-per-pkg" in sel_ann:
+                exp_cpp = str(meta["chiplets_per_pkg"])
+                if sel_ann.get("freetpu.dev/chiplets-per-pkg") != exp_cpp:
+                    errors.append(
+                        f"device {sel_name!r}: stale freetpu.dev/chiplets-per-pkg "
+                        f"{sel_ann.get('freetpu.dev/chiplets-per-pkg')!r} (host expects {exp_cpp!r})"
+                    )
+            if "freetpu.dev/hbm-gib-per-logical-device" in sel_ann:
+                exp_hbm = (
+                    str(meta["hbm_gib_per_logical_device"])
+                    if meta["hbm_gib_per_logical_device"] is not None
+                    else None
+                )
+                if exp_hbm is None or sel_ann.get("freetpu.dev/hbm-gib-per-logical-device") != exp_hbm:
+                    errors.append(
+                        f"device {sel_name!r}: stale freetpu.dev/hbm-gib-per-logical-device "
+                        f"{sel_ann.get('freetpu.dev/hbm-gib-per-logical-device')!r} "
+                        f"(host expects {exp_hbm!r})"
+                    )
+
+        _ASCII_UINT_RE = re.compile(r"^[0-9]+$")
+
+        def _parse_ascii_uint(raw_val: Any) -> Optional[int]:
+            if (
+                not isinstance(raw_val, str)
+                or len(raw_val) > 5
+                or not _ASCII_UINT_RE.match(raw_val)
+            ):
+                return None
+            val = int(raw_val, 10)
+            return val if 0 <= val <= 65535 else None
+
+        def _collect_capacity_mismatches(
+            sel_ann: Dict[str, Any],
+            complete: int,
+            incomplete: int,
+            total_fns: int,
+            scope_noun: str,
+            *,
+            require_capacity_complete: bool = True,
+        ) -> List[str]:
+            mismatches: List[str] = []
+            if "freetpu.dev/chip-count" in sel_ann:
+                rec_cc = _parse_ascii_uint(sel_ann.get("freetpu.dev/chip-count"))
+                if rec_cc != complete:
+                    mismatches.append(
+                        f"stale freetpu.dev/chip-count {sel_ann.get('freetpu.dev/chip-count')!r} "
+                        f"(live {scope_noun} has {complete} complete chip(s))"
+                    )
+            if "freetpu.dev/capacity-complete" in sel_ann:
+                rec_cap = sel_ann.get("freetpu.dev/capacity-complete")
+                if rec_cap not in ("true", "false"):
+                    mismatches.append(
+                        f"invalid freetpu.dev/capacity-complete {rec_cap!r} "
+                        "(expected 'true' or 'false')"
+                    )
+                elif incomplete > 0 and rec_cap != "false":
+                    mismatches.append(
+                        f"live {scope_noun} has {incomplete} incomplete PCI endpoint(s) "
+                        "not reflected in freetpu.dev/capacity-complete"
+                    )
+                elif incomplete == 0 and rec_cap != "true":
+                    mismatches.append(
+                        f"stale freetpu.dev/capacity-complete='false' on complete {scope_noun}"
+                    )
+            elif incomplete > 0 and require_capacity_complete:
+                mismatches.append(
+                    f"live {scope_noun} has {incomplete} incomplete PCI endpoint(s) "
+                    "not reflected in freetpu.dev/capacity-complete"
+                )
+            if "freetpu.dev/incomplete-pci-functions" in sel_ann:
+                rec_inc = _parse_ascii_uint(sel_ann.get("freetpu.dev/incomplete-pci-functions"))
+                if rec_inc != incomplete:
+                    mismatches.append(
+                        f"stale freetpu.dev/incomplete-pci-functions "
+                        f"{sel_ann.get('freetpu.dev/incomplete-pci-functions')!r} "
+                        f"(live {scope_noun} has {incomplete})"
+                    )
+            if "freetpu.dev/pci-function-count" in sel_ann:
+                rec_fn_cnt = _parse_ascii_uint(sel_ann.get("freetpu.dev/pci-function-count"))
+                if rec_fn_cnt != total_fns:
+                    mismatches.append(
+                        f"stale freetpu.dev/pci-function-count {sel_ann.get('freetpu.dev/pci-function-count')!r} "
+                        f"(live {scope_noun} exposes {total_fns} PCI function(s))"
+                    )
+            return mismatches
+
+        def _feasible_paired_outcomes_with_modes(
+            scope_chips: Sequence[DiscoveredChip],
+            sel_ann: Optional[Dict[str, Any]],
+            *,
+            require_capacity_complete: bool = True,
+            all_domain_gens: Optional[Sequence[str]] = None,
+            missing_obs: bool = False,
+        ) -> List[Tuple[int, int, Optional[int]]]:
+            if not scope_chips:
+                return []
+            scope_bdfs = {c.pci_bdf for c in scope_chips}
+            all_doms_set = {_topology_domain_key(c) for c in scope_chips}
+            fixed_by_dom: Dict[Tuple[str, Optional[int], str], int] = {
+                dk: 0 for dk in all_doms_set
+            }
+            forced_pair_by_dom: Dict[Tuple[str, Optional[int], str], int] = {
+                dk: 0 for dk in all_doms_set
+            }
+            seen_forced_pkgs: set[frozenset[str]] = set()
+            forced_orphans = 0
+            has_tpu7x_in_scope = False
+            forced_tpu7x_pair = False
+            tpu7x_forced_orphan = False
+            free_tpu7x_by_dom: Dict[Tuple[str, Optional[int], str], int] = {
+                dk: 0 for dk in all_doms_set
+            }
+            free_legacy_by_dom: Dict[Tuple[str, Optional[int], str], int] = {
+                dk: 0 for dk in all_doms_set
+            }
+
+            for c in scope_chips:
+                dkey = _topology_domain_key(c)
+                if c.generation == "tpu7x":
+                    has_tpu7x_in_scope = True
+                if c.generation not in ("tpu7x", "v2-v3"):
+                    fixed_by_dom[dkey] += 1
+                    continue
+                if c.pci_bdf in host_forced_orphans:
+                    forced_orphans += 1
+                    if c.generation == "tpu7x":
+                        tpu7x_forced_orphan = True
+                    continue
+                forced_pkg = inv_forced_packages.get(c.pci_bdf)
+                if forced_pkg is not None:
+                    if forced_pkg.issubset(scope_bdfs):
+                        if forced_pkg not in seen_forced_pkgs:
+                            seen_forced_pkgs.add(forced_pkg)
+                            forced_pair_by_dom[dkey] += 1
+                            if c.generation == "tpu7x":
+                                forced_tpu7x_pair = True
+                    else:
+                        forced_orphans += 1
+                        if c.generation == "tpu7x":
+                            tpu7x_forced_orphan = True
+                    continue
+                if c.generation == "tpu7x":
+                    free_tpu7x_by_dom[dkey] += 1
+                else:
+                    free_legacy_by_dom[dkey] += 1
+
+            tpu7x_one_fn_feasible = bool(
+                has_tpu7x_in_scope
+                and live_tpu7x_nomap_per_chip == 1
+                and not host_forced_tpu7x_pair
+                and not host_forced_tpu7x_orphan
+                and not forced_tpu7x_pair
+                and not tpu7x_forced_orphan
+            )
+
+            def _combine_outcomes(tpu7x_mode: Optional[int]) -> set[Tuple[int, int, Optional[int]]]:
+                if all_domain_gens is None:
+                    dom_states: set[Tuple[int, int]] = {(0, 0)}
+                    for dk in sorted(all_doms_set):
+                        base_c = fixed_by_dom[dk] + forced_pair_by_dom[dk]
+                        f_leg = free_legacy_by_dom[dk]
+                        f_t7x = free_tpu7x_by_dom[dk]
+                        per_dom_pairs: set[Tuple[int, int]] = set()
+                        t7x_opts = (
+                            [(f_t7x, 0)]
+                            if tpu7x_mode == 1
+                            else [
+                                (tp, f_t7x - 2 * tp)
+                                for tp in range(f_t7x // 2 + 1)
+                            ]
+                        )
+                        for lp in range(f_leg // 2 + 1):
+                            li = f_leg - 2 * lp
+                            for tc, ti in t7x_opts:
+                                per_dom_pairs.add((base_c + tc + lp, ti + li))
+                        nxt: set[Tuple[int, int]] = set()
+                        for dc, di in per_dom_pairs:
+                            for ac, ai in dom_states:
+                                nxt.add((ac + dc, ai + di))
+                        dom_states = nxt
+                    return {(cc, forced_orphans + ci, tpu7x_mode) for cc, ci in dom_states}
+
+                # When `all_domain_gens` is supplied, retain exact sorted per-domain
+                # complete chip counts so cross-root split checks apply per layout.
+                full_states: set[Tuple[int, int, Tuple[int, ...]]] = {(0, 0, ())}
+                for dk in sorted(all_doms_set):
+                    base_c = fixed_by_dom[dk] + forced_pair_by_dom[dk]
+                    f_leg = free_legacy_by_dom[dk]
+                    f_t7x = free_tpu7x_by_dom[dk]
+                    per_dom_pairs = set()
+                    t7x_opts = (
+                        [(f_t7x, 0)]
+                        if tpu7x_mode == 1
+                        else [(tp, f_t7x - 2 * tp) for tp in range(f_t7x // 2 + 1)]
+                    )
+                    for lp in range(f_leg // 2 + 1):
+                        li = f_leg - 2 * lp
+                        for tc, ti in t7x_opts:
+                            per_dom_pairs.add((base_c + tc + lp, ti + li))
+                    nxt_full: set[Tuple[int, int, Tuple[int, ...]]] = set()
+                    for dc, di in per_dom_pairs:
+                        for ac, ai, d_tup in full_states:
+                            nd = tuple(sorted(d_tup + (dc,))) if dc > 0 else d_tup
+                            nxt_full.add((ac + dc, ai + di, nd))
+                    full_states = nxt_full
+                return {
+                    (cc, forced_orphans + ci, tpu7x_mode)
+                    for cc, ci, d_tup in full_states
+                    if forced_orphans + ci == 0
+                    and (cc < 2 or not missing_obs)
+                    and _is_supported_all_domain_counts(cc, list(d_tup), all_domain_gens)
+                }
+
+            raw_with_modes: set[Tuple[int, int, Optional[int]]] = set()
+            if not has_tpu7x_in_scope:
+                raw_with_modes |= _combine_outcomes(None)
+            else:
+                raw_with_modes |= _combine_outcomes(2)
+                if tpu7x_one_fn_feasible:
+                    raw_with_modes |= _combine_outcomes(1)
+
+            full_outcomes = sorted(raw_with_modes, reverse=True)
+            if sel_ann is None:
+                return full_outcomes
+            return [
+                (cc, ci, md)
+                for cc, ci, md in full_outcomes
+                if not _collect_capacity_mismatches(
+                    sel_ann,
+                    cc,
+                    ci,
+                    len(scope_chips),
+                    "scope",
+                    require_capacity_complete=require_capacity_complete,
+                )
+            ]
+
+        def _feasible_paired_outcomes(
+            scope_chips: Sequence[DiscoveredChip],
+            sel_ann: Optional[Dict[str, Any]],
+            *,
+            require_capacity_complete: bool = True,
+        ) -> List[Tuple[int, int]]:
+            return sorted(
+                {
+                    (cc, ci)
+                    for cc, ci, _md in _feasible_paired_outcomes_with_modes(
+                        scope_chips,
+                        sel_ann,
+                        require_capacity_complete=require_capacity_complete,
+                    )
+                },
+                reverse=True,
+            )
+
+        def _collect_effective_env_keys(keys: Sequence[str]) -> Dict[str, str]:
+            out_env: Dict[str, str] = {}
+            for env_src in (
+                global_edits.get("env") if isinstance(global_edits, dict) else None,
+                edits.get("env") if isinstance(edits, dict) else None,
+            ):
+                if isinstance(env_src, list):
+                    for entry in env_src:
+                        if isinstance(entry, str) and "=" in entry:
+                            ek, ev = entry.split("=", 1)
+                            if ek in keys:
+                                out_env[ek] = ev
+            return out_env
+
+        _topo_env_keys = ("TPU_CHIPS_PER_HOST_BOUNDS", "TPU_ACCELERATOR_TYPE", "TPU_SKIP_MDS_QUERY")
+        _composable_forbidden_env_keys = _topo_env_keys + ("TPU_VISIBLE_CHIPS", "TPU_VISIBLE_DEVICES")
+        _mds_companions = ("TPU_CHIPS_PER_HOST_BOUNDS", "TPU_ACCELERATOR_TYPE")
+
+        def _topo_env_matches(inj: Dict[str, str], exp: Dict[str, str]) -> bool:
+            if any(exp.get(ek) is None or ev != exp.get(ek) for ek, ev in inj.items()):
+                return False
+            if inj.get("TPU_SKIP_MDS_QUERY") == "true":
+                if any(
+                    ck not in inj or exp.get(ck) is None or inj[ck] != exp[ck]
+                    for ck in _mds_companions
+                ):
+                    return False
+            return True
+
+        def _collect_topo_env_mismatches(
+            inj: Dict[str, str],
+            exp: Dict[str, str],
+            exp_label: str,
+        ) -> List[str]:
+            mismatches: List[str] = []
+            for ek, ev in inj.items():
+                exp_v = exp.get(ek)
+                if exp_v is None or ev != exp_v:
+                    mismatches.append(f"stale injected {ek}={ev!r} ({exp_label} {exp_v!r})")
+            if inj.get("TPU_SKIP_MDS_QUERY") == "true":
+                for ck in _mds_companions:
+                    if ck not in inj:
+                        mismatches.append(
+                            f"injected TPU_SKIP_MDS_QUERY='true' requires companion {ck}={exp.get(ck)!r}"
+                        )
+            return mismatches
+
         if isinstance(name, str):
+            _check_topology_meta_annotations(name, ann, expected_live_bdfs)
             if name.startswith("pci-"):
+                for ek, ev in _collect_effective_env_keys(_composable_forbidden_env_keys).items():
+                    errors.append(
+                        f"device {name!r}: composable PCI selector must not inject {ek}={ev!r}"
+                    )
                 if len(expected_live_bdfs) != 1 or name != _single_chip_selector(expected_live_bdfs[0]):
                     expected_sel = (
                         _single_chip_selector(expected_live_bdfs[0])
@@ -3306,14 +5157,237 @@ def _verify_spec_against_host_detailed(
                         f"device {name!r}: PCI selector name does not match verified VFIO group "
                         f"membership {expected_live_bdfs} (expected selector {expected_sel!r})"
                     )
+                elif expected_live_bdfs[0] in live_chips_by_bdf:
+                    single_live = live_chips_by_bdf[expected_live_bdfs[0]]
+                    exp_per_chip = live_per_chip_by_bdf.get(
+                        single_live.pci_bdf,
+                        _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(single_live.generation, 1),
+                    )
+                    exp_unit_label = "single-chiplet" if exp_per_chip > 1 else "single-chip"
+                    rec_unit = ann.get("freetpu.dev/allocation-unit")
+                    live_tpu7x_count = sum(
+                        1 for c in live_pci_inventory if c.generation == "tpu7x"
+                    )
+                    forced_tpu7x_two_fn = single_live.generation == "tpu7x" and (
+                        single_live.device_id == "0x0076"
+                        or not single_live.pci_bdf.endswith(".0")
+                        or live_tpu7x_count > 4
+                        or host_forced_tpu7x_pair
+                        or host_forced_tpu7x_orphan
+                        or (chip_id_map is None and exp_per_chip == 2)
+                    )
+                    sgl_complete, sgl_inc = _count_complete_chips(
+                        [single_live],
+                        live_bdf_to_phys,
+                        expected_fns_by_bdf=live_per_chip_by_bdf,
+                    )
+                    baseline_mode: Optional[int] = (
+                        (2 if exp_per_chip > 1 else 1)
+                        if single_live.generation == "tpu7x"
+                        else None
+                    )
+                    baseline_state = (exp_unit_label, sgl_complete, sgl_inc, baseline_mode)
+                    cand_sgl_states = [baseline_state]
+                    if (
+                        chip_id_map is None
+                        and ann.get("freetpu.dev/chip-id-source") == "chip-id-map"
+                        and single_live.generation == "tpu7x"
+                        and not forced_tpu7x_two_fn
+                    ):
+                        cand_sgl_states = [("single-chip", 1, 0, 1), ("single-chiplet", 0, 1, 2)]
+
+                    matching_sgl_states = [
+                        st
+                        for st in cand_sgl_states
+                        if (rec_unit is None or rec_unit == st[0])
+                        and not _collect_capacity_mismatches(
+                            ann,
+                            st[1],
+                            st[2],
+                            1,
+                            "device",
+                            require_capacity_complete=False,
+                        )
+                    ]
+                    if matching_sgl_states:
+                        if has_live_tpu7x and single_live.generation == "tpu7x":
+                            allowed_tpu7x_modes &= {
+                                st[3] for st in matching_sgl_states if st[3] is not None
+                            }
+                        def _pci_pred(
+                            lm: Optional[int],
+                            _pm: Dict[str, frozenset[str]],
+                            *,
+                            _sgl: DiscoveredChip = single_live,
+                            _ann: Dict[str, Any] = ann,
+                            _rec_unit: Optional[str] = rec_unit,
+                            _exp_p: int = exp_per_chip,
+                        ) -> bool:
+                            if _sgl.generation == "tpu7x":
+                                eff_p = lm if lm is not None else 2
+                            else:
+                                eff_p = _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(
+                                    _sgl.generation, 1
+                                )
+                            if (
+                                _ann.get("freetpu.dev/chip-id-source") != "chip-id-map"
+                                and eff_p != _exp_p
+                            ):
+                                return False
+                            eff_u = "single-chiplet" if eff_p > 1 else "single-chip"
+                            if _rec_unit is not None and _rec_unit != eff_u:
+                                return False
+                            s_c, s_i = (0, 1) if eff_p > 1 else (1, 0)
+                            return not _collect_capacity_mismatches(
+                                _ann, s_c, s_i, 1, "device", require_capacity_complete=False
+                            )
+
+                        _add_scope_constraint([single_live], _pci_pred)
+                        if baseline_state not in matching_sgl_states:
+                            unverifiable.append(
+                                f"device {name!r}: map-dependent allocation-unit/capacity "
+                                "cannot be verified without --chip-id-map"
+                            )
+                    else:
+                        if has_live_tpu7x and single_live.generation == "tpu7x":
+                            allowed_tpu7x_modes.clear()
+                        if rec_unit is not None and rec_unit != exp_unit_label:
+                            errors.append(
+                                f"device {name!r}: stale freetpu.dev/allocation-unit {rec_unit!r} "
+                                f"(host expects {exp_unit_label!r})"
+                            )
+                        for s_err in _collect_capacity_mismatches(
+                            ann,
+                            sgl_complete,
+                            sgl_inc,
+                            1,
+                            "device",
+                            require_capacity_complete=False,
+                        ):
+                            errors.append(f"device {name!r}: {s_err}")
             elif name.startswith("group-pci-"):
+                for ek, ev in _collect_effective_env_keys(_composable_forbidden_env_keys).items():
+                    errors.append(
+                        f"device {name!r}: composable PCI selector must not inject {ek}={ev!r}"
+                    )
                 expected_sel = _shared_group_selector(expected_live_bdfs)
                 if name != expected_sel:
                     errors.append(
                         f"device {name!r}: shared-group PCI selector name does not match verified "
                         f"VFIO group membership {expected_live_bdfs} (expected selector {expected_sel!r})"
                     )
+                elif all(b in live_chips_by_bdf for b in expected_live_bdfs):
+                    grp_live_chips = [live_chips_by_bdf[b] for b in expected_live_bdfs]
+                    grp_complete, grp_incomplete = _count_complete_chips(
+                        grp_live_chips,
+                        live_bdf_to_phys,
+                        expected_fns_by_bdf=live_per_chip_by_bdf,
+                    )
+                    grp_mismatches = _collect_capacity_mismatches(
+                        ann, grp_complete, grp_incomplete, len(grp_live_chips), "group"
+                    )
+                    grp_modes_with = _feasible_paired_outcomes_with_modes(grp_live_chips, ann)
+                    if grp_mismatches:
+                        if (
+                            chip_id_map is None
+                            and ann.get("freetpu.dev/chip-id-source") == "chip-id-map"
+                            and grp_modes_with
+                        ):
+                            if has_live_tpu7x and any(c.generation == "tpu7x" for c in grp_live_chips):
+                                allowed_tpu7x_modes &= {
+                                    md for _cc, _ci, md in grp_modes_with if md is not None
+                                }
+                            def _grp_pred(
+                                lm: Optional[int],
+                                pm: Dict[str, frozenset[str]],
+                                *,
+                                _grp: List[DiscoveredChip] = list(grp_live_chips),
+                                _ann: Dict[str, Any] = ann,
+                            ) -> bool:
+                                cc, ci, _dom = _eval_scope_layout(_grp, lm, pm)
+                                return not _collect_capacity_mismatches(
+                                    _ann, cc, ci, len(_grp), "group"
+                                )
+
+                            _add_scope_constraint(grp_live_chips, _grp_pred)
+                            unverifiable.append(
+                                f"device {name!r}: map-dependent shared-group chip pairing "
+                                "cannot be verified without --chip-id-map"
+                            )
+                        else:
+                            for g_err in grp_mismatches:
+                                errors.append(f"device {name!r}: {g_err}")
+                    else:
+                        if has_live_tpu7x and any(c.generation == "tpu7x" for c in grp_live_chips):
+                            grp_md = {md for _cc, _ci, md in grp_modes_with if md is not None}
+                            if grp_md:
+                                allowed_tpu7x_modes &= grp_md
+
+                        def _grp_direct_pred(
+                            lm: Optional[int],
+                            pm: Dict[str, frozenset[str]],
+                            *,
+                            _grp: List[DiscoveredChip] = list(grp_live_chips),
+                            _ann: Dict[str, Any] = ann,
+                        ) -> bool:
+                            if (
+                                _ann.get("freetpu.dev/chip-id-source") != "chip-id-map"
+                                and any(c.generation == "tpu7x" for c in _grp)
+                                and lm != live_tpu7x_nomap_per_chip
+                            ):
+                                return False
+                            cc, ci, _dom = _eval_scope_layout(_grp, lm, pm)
+                            return not _collect_capacity_mismatches(
+                                _ann, cc, ci, len(_grp), "group"
+                            )
+
+                        _add_scope_constraint(grp_live_chips, _grp_direct_pred)
             elif name.startswith("numa") or name.startswith("pcie") or _RANGE_SLICE_RE.match(name):
+                sl_live_chips: List[DiscoveredChip] = []
+                sl_modes_with: List[Tuple[int, int, Optional[int]]] = []
+                if all(b in live_chips_by_bdf for b in expected_live_bdfs):
+                    sl_live_chips = [live_chips_by_bdf[b] for b in expected_live_bdfs]
+                    sl_complete, sl_inc = _count_complete_chips(
+                        sl_live_chips,
+                        live_bdf_to_phys,
+                        expected_fns_by_bdf=live_per_chip_by_bdf,
+                    )
+                    sl_mismatches = _collect_capacity_mismatches(
+                        ann, sl_complete, sl_inc, len(sl_live_chips), "slice"
+                    )
+                    sl_modes_with = _feasible_paired_outcomes_with_modes(sl_live_chips, ann)
+                    sl_map_fallback_ok = bool(
+                        chip_id_map is None
+                        and ann.get("freetpu.dev/chip-id-source") == "chip-id-map"
+                        and sl_modes_with
+                    )
+                    if sl_mismatches and not sl_map_fallback_ok:
+                        for sl_err in sl_mismatches:
+                            errors.append(f"device {name!r}: {sl_err}")
+                    else:
+                        if has_live_tpu7x and any(c.generation == "tpu7x" for c in sl_live_chips):
+                            sl_md = {md for _cc, _ci, md in sl_modes_with if md is not None}
+                            if sl_md:
+                                allowed_tpu7x_modes &= sl_md
+                        def _sl_cap_pred(
+                            lm: Optional[int],
+                            pm: Dict[str, frozenset[str]],
+                            *,
+                            _sl: List[DiscoveredChip] = list(sl_live_chips),
+                            _ann: Dict[str, Any] = ann,
+                        ) -> bool:
+                            if (
+                                _ann.get("freetpu.dev/chip-id-source") != "chip-id-map"
+                                and any(c.generation == "tpu7x" for c in _sl)
+                                and lm != live_tpu7x_nomap_per_chip
+                            ):
+                                return False
+                            cc, ci, _dom = _eval_scope_layout(_sl, lm, pm)
+                            return not _collect_capacity_mismatches(
+                                _ann, cc, ci, len(_sl), "slice"
+                            )
+
+                        _add_scope_constraint(sl_live_chips, _sl_cap_pred)
                 slice_domains = {
                     _topology_domain_key(live_chips_by_bdf[b])
                     for b in expected_live_bdfs
@@ -3333,9 +5407,13 @@ def _verify_spec_against_host_detailed(
                 )
                 range_width_matches = False
                 if range_match is not None and live_slice_for_bdfs is not None:
-                    start_idx, end_idx = (int(p) for p in name.split("-", 1))
+                    r_parts = name.split("-", 1)
+                    start_idx = _parse_ascii_uint(r_parts[0])
+                    end_idx = _parse_ascii_uint(r_parts[1])
                     range_width_matches = (
-                        end_idx >= start_idx
+                        start_idx is not None
+                        and end_idx is not None
+                        and end_idx >= start_idx
                         and (end_idx - start_idx + 1)
                         == len(live_slice_for_bdfs.physical_indices)
                     )
@@ -3353,7 +5431,10 @@ def _verify_spec_against_host_detailed(
                     unpaired_map_match = False
                     if (
                         chip_id_map is None
-                        and live_slice_for_bdfs is None
+                        and (
+                            live_slice_for_bdfs is None
+                            or (not range_width_matches and uses_explicit_chip_map)
+                        )
                         and len(slice_domains) == 1
                         and expected_live_bdfs
                         and all(b in live_chips_by_bdf for b in expected_live_bdfs)
@@ -3379,17 +5460,31 @@ def _verify_spec_against_host_detailed(
                             for c in slice_live_chips
                         )
                         slice_per_chip_set = {
-                            _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1)
+                            live_per_chip_by_bdf.get(
+                                c.pci_bdf, _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1)
+                            )
                             for c in slice_live_chips
                         }
                         slice_gens_live: List[str] = []
                         for c in slice_live_chips:
                             if c.generation not in slice_gens_live:
                                 slice_gens_live.append(c.generation)
-                        needs_map_pairing = (
-                            len(slice_per_chip_set) == 1
-                            and next(iter(slice_per_chip_set)) > 1
-                            and not _has_complete_chip_functions(slice_live_chips, live_bdf_to_phys)
+                        base_per_chip_set = (
+                            slice_per_chip_set if len(slice_per_chip_set) == 1 else set()
+                        )
+                        cand_per_chips = sorted(base_per_chip_set)
+                        if (
+                            base_per_chip_set == {1}
+                            and slice_gens_live == ["tpu7x"]
+                            and live_tpu7x_nomap_per_chip == 1
+                            and not host_forced_tpu7x_pair
+                            and not host_forced_tpu7x_orphan
+                        ):
+                            cand_per_chips = [1, 2]
+                        slice_is_nomap_complete = _has_complete_chip_functions(
+                            slice_live_chips,
+                            live_bdf_to_phys,
+                            expected_fns_by_bdf=live_per_chip_by_bdf,
                         )
                         live_slice_vis_nomap = _resolve_verified_visibility_ordinals(
                             slice_live_chips,
@@ -3397,6 +5492,8 @@ def _verify_spec_against_host_detailed(
                             live_bdf_to_phys,
                             chip_id_map=None,
                             host_pci_inventory=live_pci_inventory,
+                            expected_fns_by_bdf=live_per_chip_by_bdf,
+                            observed_domain_bdfs=merged_live_observed,
                         )
                         needs_map_noncontig = bool(
                             live_slice_vis_nomap is not None
@@ -3408,64 +5505,116 @@ def _verify_spec_against_host_detailed(
                                 )
                             )
                         )
+                        valid_unpaired_states: set[Tuple[int, Optional[int]]] = set()
                         if (
                             expected_live_bdfs == domain_expected_bdfs
                             and not splits_iommu
-                            and len(slice_per_chip_set) == 1
-                            and (needs_map_pairing or needs_map_noncontig)
+                            and cand_per_chips
                         ):
-                            per_chip = next(iter(slice_per_chip_set))
-                            if len(slice_live_chips) % per_chip == 0:
+                            sl_feas = sl_modes_with or _feasible_paired_outcomes_with_modes(
+                                slice_live_chips, ann
+                            )
+                            for per_chip in cand_per_chips:
+                                needs_map_p = (
+                                    per_chip > 1
+                                    and (not slice_is_nomap_complete or per_chip not in slice_per_chip_set)
+                                ) or (
+                                    per_chip in slice_per_chip_set and needs_map_noncontig
+                                )
+                                if not needs_map_p or len(slice_live_chips) % per_chip != 0:
+                                    continue
                                 inferred_chips = len(slice_live_chips) // per_chip
-                                if _is_supported_single_host_chip_count(
+                                if not any(
+                                    cc == inferred_chips
+                                    and ci == 0
+                                    and (md is None or md == per_chip)
+                                    for cc, ci, md in sl_feas
+                                ):
+                                    continue
+                                if not _is_supported_single_host_chip_count(
                                     inferred_chips, slice_gens_live, subhost_slice=True
                                 ):
-                                    dom_numa = domain_key[1]
-                                    dom_root = domain_key[2]
-                                    dom_root_token = _pci_bdf_token(dom_root)
-                                    expected_hw_name = (
-                                        f"numa{dom_numa}-pcie-{dom_root_token}-{inferred_chips}"
-                                        if dom_numa is not None
-                                        else f"pcie-{dom_root_token}-{inferred_chips}"
+                                    continue
+                                dom_numa = domain_key[1]
+                                dom_root = domain_key[2]
+                                dom_root_token = _pci_bdf_token(dom_root)
+                                expected_hw_name = (
+                                    f"numa{dom_numa}-pcie-{dom_root_token}-{inferred_chips}"
+                                    if dom_numa is not None
+                                    else f"pcie-{dom_root_token}-{inferred_chips}"
+                                )
+                                name_matches = name == expected_hw_name
+                                if not name_matches and range_match is not None:
+                                    r_parts = name.split("-", 1)
+                                    start_idx = _parse_ascii_uint(r_parts[0])
+                                    end_idx = _parse_ascii_uint(r_parts[1])
+                                    name_matches = (
+                                        start_idx is not None
+                                        and end_idx is not None
+                                        and end_idx >= start_idx
+                                        and (end_idx - start_idx + 1) == inferred_chips
                                     )
-                                    name_matches = name == expected_hw_name
-                                    if not name_matches and range_match is not None:
-                                        start_idx, end_idx = (int(p) for p in name.split("-", 1))
-                                        name_matches = (
-                                            end_idx >= start_idx
-                                            and (end_idx - start_idx + 1) == inferred_chips
-                                        )
-                                    chip_count_ok = (
-                                        "freetpu.dev/chip-count" not in ann
-                                        or ann.get("freetpu.dev/chip-count") == str(inferred_chips)
+                                chip_count_ok = (
+                                    "freetpu.dev/chip-count" not in ann
+                                    or _parse_ascii_uint(ann.get("freetpu.dev/chip-count"))
+                                    == inferred_chips
+                                )
+                                exp_slice_topo = dict(
+                                    kv.split("=", 1)
+                                    for kv in _build_device_env(
+                                        inferred_chips,
+                                        slice_gens_live,
+                                        single_host_env=True,
+                                        include_bounds_env=True,
+                                        verified_visibility=None,
+                                        omit_visible_env=True,
                                     )
-                                    exp_slice_topo = dict(
-                                        kv.split("=", 1)
-                                        for kv in _build_device_env(
+                                    if "=" in kv
+                                )
+                                topo_env_ok = True
+                                for env_src in (
+                                    global_edits.get("env") if isinstance(global_edits, dict) else None,
+                                    edits.get("env") if isinstance(edits, dict) else None,
+                                ):
+                                    if isinstance(env_src, list):
+                                        for entry in env_src:
+                                            if isinstance(entry, str) and "=" in entry:
+                                                ek, ev = entry.split("=", 1)
+                                                if ek in ("TPU_CHIPS_PER_HOST_BOUNDS", "TPU_ACCELERATOR_TYPE", "TPU_SKIP_MDS_QUERY"):
+                                                    if ev != exp_slice_topo.get(ek):
+                                                        topo_env_ok = False
+                                if name_matches and chip_count_ok and topo_env_ok:
+                                    valid_unpaired_states.add(
+                                        (
                                             inferred_chips,
-                                            slice_gens_live,
-                                            single_host_env=True,
-                                            include_bounds_env=True,
-                                            verified_visibility=None,
-                                            omit_visible_env=True,
+                                            per_chip if "tpu7x" in slice_gens_live else None,
                                         )
-                                        if "=" in kv
                                     )
-                                    topo_env_ok = True
-                                    for env_src in (
-                                        global_edits.get("env") if isinstance(global_edits, dict) else None,
-                                        edits.get("env") if isinstance(edits, dict) else None,
-                                    ):
-                                        if isinstance(env_src, list):
-                                            for entry in env_src:
-                                                if isinstance(entry, str) and "=" in entry:
-                                                    ek, ev = entry.split("=", 1)
-                                                    if ek in ("TPU_CHIPS_PER_HOST_BOUNDS", "TPU_ACCELERATOR_TYPE", "TPU_SKIP_MDS_QUERY"):
-                                                        if ev.strip() != exp_slice_topo.get(ek):
-                                                            topo_env_ok = False
-                                    if name_matches and chip_count_ok and topo_env_ok:
-                                        unpaired_map_match = True
-                                        unpaired_domain_check = (dom_numa, dom_root)
+                                    unpaired_domain_check = (dom_numa, dom_root)
+                            if valid_unpaired_states:
+                                unpaired_map_match = True
+                                if has_live_tpu7x and "tpu7x" in slice_gens_live:
+                                    allowed_tpu7x_modes &= {
+                                        st_md
+                                        for _st_cc, st_md in valid_unpaired_states
+                                        if st_md is not None
+                                    }
+
+                                def _unp_pred(
+                                    lm: Optional[int],
+                                    pm: Dict[str, frozenset[str]],
+                                    *,
+                                    _sl: List[DiscoveredChip] = list(slice_live_chips),
+                                    _valid: frozenset[Tuple[int, Optional[int]]] = frozenset(
+                                        valid_unpaired_states
+                                    ),
+                                    _has_t7x: bool = "tpu7x" in slice_gens_live,
+                                ) -> bool:
+                                    cc, ci, _dom = _eval_scope_layout(_sl, lm, pm)
+                                    eff_md = lm if _has_t7x else None
+                                    return ci == 0 and (cc, eff_md) in _valid
+
+                                _add_scope_constraint(slice_live_chips, _unp_pred)
 
                     if (
                         range_width_matches
@@ -3563,24 +5712,11 @@ def _verify_spec_against_host_detailed(
                         )
                         if "=" in kv
                     )
-                    slice_injected_topo: Dict[str, str] = {}
-                    for env_src in (
-                        global_edits.get("env") if isinstance(global_edits, dict) else None,
-                        edits.get("env") if isinstance(edits, dict) else None,
+                    slice_injected_topo = _collect_effective_env_keys(_topo_env_keys)
+                    for sl_topo_err in _collect_topo_env_mismatches(
+                        slice_injected_topo, slice_expected_topo, "live host slice expects"
                     ):
-                        if isinstance(env_src, list):
-                            for entry in env_src:
-                                if isinstance(entry, str) and "=" in entry:
-                                    ek, ev = entry.split("=", 1)
-                                    if ek in ("TPU_CHIPS_PER_HOST_BOUNDS", "TPU_ACCELERATOR_TYPE", "TPU_SKIP_MDS_QUERY"):
-                                        slice_injected_topo[ek] = ev.strip()
-                    for ek, ev in slice_injected_topo.items():
-                        exp_v = slice_expected_topo.get(ek)
-                        if exp_v is None or ev != exp_v:
-                            errors.append(
-                                f"device {name!r}: stale injected {ek}={ev!r} "
-                                f"(live host slice expects {exp_v!r})"
-                            )
+                        errors.append(f"device {name!r}: {sl_topo_err}")
             elif name == "all":
                 all_pci_bdfs = sorted(c.pci_bdf for c in live_pci_inventory)
                 if expected_live_bdfs != all_pci_bdfs:
@@ -3598,10 +5734,15 @@ def _verify_spec_against_host_detailed(
                         if c.generation not in live_all_gens:
                             live_all_gens.append(c.generation)
                     live_all_complete, live_all_incomplete = _count_complete_chips(
-                        live_chips, live_bdf_to_phys
+                        live_chips,
+                        live_bdf_to_phys,
+                        expected_fns_by_bdf=live_per_chip_by_bdf,
                     )
                     live_all_supported_base = _is_supported_all_topology(
-                        live_chips, live_bdf_to_phys, live_all_gens
+                        live_chips,
+                        live_bdf_to_phys,
+                        live_all_gens,
+                        expected_fns_by_bdf=live_per_chip_by_bdf,
                     )
                     live_all_supported = live_all_supported_base
                     live_all_vis = _resolve_verified_visibility_ordinals(
@@ -3610,6 +5751,8 @@ def _verify_spec_against_host_detailed(
                         live_bdf_to_phys,
                         chip_id_map=chip_id_map,
                         host_pci_inventory=live_pci_inventory,
+                        expected_fns_by_bdf=live_per_chip_by_bdf,
+                        observed_domain_bdfs=merged_live_observed,
                     )
                     live_obs_bdfs: set[str] = set()
                     for dom_bdfs in merged_live_observed.values():
@@ -3662,31 +5805,17 @@ def _verify_spec_against_host_detailed(
                                 if isinstance(entry, str) and "=" in entry:
                                     ek, ev = entry.split("=", 1)
                                     if ek in ("TPU_CHIPS_PER_HOST_BOUNDS", "TPU_ACCELERATOR_TYPE", "TPU_SKIP_MDS_QUERY"):
-                                        all_injected_topo[ek] = ev.strip()
-                    all_mismatches: List[str] = []
-                    if (
-                        "freetpu.dev/chip-count" in ann
-                        and ann.get("freetpu.dev/chip-count") != str(live_all_complete)
-                    ):
-                        all_mismatches.append(
-                            f"stale freetpu.dev/chip-count {ann.get('freetpu.dev/chip-count')!r} "
-                            f"(live host has {live_all_complete} complete chip(s))"
+                                        all_injected_topo[ek] = ev
+                    all_mismatches = _collect_capacity_mismatches(
+                        ann, live_all_complete, live_all_incomplete, len(live_chips), "host"
+                    )
+                    all_mismatches.extend(
+                        _collect_topo_env_mismatches(
+                            all_injected_topo,
+                            expected_all_topo if live_all_supported else {},
+                            "live host topology authorizes",
                         )
-                    if (
-                        live_all_incomplete > 0
-                        and ann.get("freetpu.dev/capacity-complete") != "false"
-                    ):
-                        all_mismatches.append(
-                            f"live host has {live_all_incomplete} incomplete multi-function PCI "
-                            "endpoint(s) not reflected in freetpu.dev/capacity-complete"
-                        )
-                    for ek, ev in all_injected_topo.items():
-                        exp_v = expected_all_topo.get(ek)
-                        if not live_all_supported or exp_v is None or ev != exp_v:
-                            all_mismatches.append(
-                                f"stale injected {ek}={ev!r} "
-                                f"(live host topology authorizes {exp_v!r})"
-                            )
+                    )
                     if all_mismatches:
                         uses_explicit_chip_map_all = (
                             ann.get("freetpu.dev/chip-id-source") == "chip-id-map"
@@ -3707,21 +5836,144 @@ def _verify_spec_against_host_detailed(
                             live_noncontig_sysfs
                             and live_all_supported_base
                             and not live_missing_obs
-                            and (
-                                "freetpu.dev/chip-count" not in ann
-                                or ann.get("freetpu.dev/chip-count") == str(live_all_complete)
+                            and not _collect_capacity_mismatches(
+                                ann, live_all_complete, live_all_incomplete, len(live_chips), "host"
                             )
-                            and all(
-                                ev == base_topo_env.get(ek)
-                                for ek, ev in all_injected_topo.items()
-                            )
+                            and _topo_env_matches(all_injected_topo, base_topo_env)
                         )
+                        plausible_paired_all = False
+                        plausible_all_modes: set[int] = set()
+                        if chip_id_map is None and uses_explicit_chip_map_all:
+                            def _all_map_pred(
+                                lm: Optional[int],
+                                pm: Dict[str, frozenset[str]],
+                                *,
+                                _ann: Dict[str, Any] = ann,
+                                _inj: Dict[str, str] = dict(all_injected_topo),
+                                _noncontig: bool = noncontig_map_only,
+                            ) -> bool:
+                                cc, ci, dom_counts = _eval_scope_layout(live_chips, lm, pm)
+                                if (
+                                    _noncontig
+                                    and (lm is None or lm == live_tpu7x_nomap_per_chip)
+                                    and (cc, ci) == (live_all_complete, live_all_incomplete)
+                                ):
+                                    return True
+                                if _collect_capacity_mismatches(
+                                    _ann, cc, ci, len(live_chips), "host"
+                                ):
+                                    return False
+                                dom_list = sorted(v for v in dom_counts.values() if v > 0)
+                                p_sup = (
+                                    cc >= 1
+                                    and ci == 0
+                                    and (cc < 2 or not live_missing_obs)
+                                    and _is_supported_all_domain_counts(cc, dom_list, live_all_gens)
+                                )
+                                p_env = dict(
+                                    kv.split("=", 1)
+                                    for kv in _build_device_env(
+                                        cc,
+                                        live_all_gens,
+                                        single_host_env=True,
+                                        include_bounds_env=p_sup,
+                                        verified_visibility=None,
+                                        omit_visible_env=True,
+                                    )
+                                    if "=" in kv
+                                )
+                                return _topo_env_matches(_inj, p_env)
+
+                            all_bk_keys = sorted(free_buckets)
+                            test_all_modes = (
+                                ([1] if mode1_allowed else []) + [2]
+                                if has_live_tpu7x
+                                else [None]
+                            )
+                            rep_comb_total = 0
+                            for tm in test_all_modes:
+                                mode_prod = 1
+                                for bk in all_bk_keys:
+                                    if bk[0] == "tpu7x" and tm == 1:
+                                        continue
+                                    mode_prod *= len(free_buckets[bk]) // 2 + 1
+                                rep_comb_total += mode_prod
+
+                            if rep_comb_total <= 4096:
+                                for tm in test_all_modes:
+                                    bk_reps: List[Dict[str, frozenset[str]]] = [{}]
+                                    for bk in all_bk_keys:
+                                        items = free_buckets[bk]
+                                        if bk[0] == "tpu7x" and tm == 1:
+                                            continue
+                                        choices: List[Dict[str, frozenset[str]]] = []
+                                        for p_cnt in range(len(items) // 2 + 1):
+                                            pm_part: Dict[str, frozenset[str]] = {}
+                                            for pi in range(p_cnt):
+                                                pr = frozenset(
+                                                    (items[2 * pi], items[2 * pi + 1])
+                                                )
+                                                pm_part[items[2 * pi]] = pr
+                                                pm_part[items[2 * pi + 1]] = pr
+                                            choices.append(pm_part)
+                                        nxt_reps: List[Dict[str, frozenset[str]]] = []
+                                        for cur_r in bk_reps:
+                                            for ch_r in choices:
+                                                if not ch_r:
+                                                    nxt_reps.append(cur_r)
+                                                elif not cur_r:
+                                                    nxt_reps.append(ch_r)
+                                                else:
+                                                    merged_r = dict(cur_r)
+                                                    merged_r.update(ch_r)
+                                                    nxt_reps.append(merged_r)
+                                        bk_reps = nxt_reps
+                                    if any(_all_map_pred(tm, rpm) for rpm in bk_reps):
+                                        plausible_paired_all = True
+                                        if tm is not None:
+                                            plausible_all_modes.add(tm)
+                            else:
+                                sup_dom_matches = _feasible_paired_outcomes_with_modes(
+                                    live_chips,
+                                    ann,
+                                    all_domain_gens=live_all_gens,
+                                    missing_obs=live_missing_obs,
+                                )
+                                for paired_chips, paired_inc, md in _feasible_paired_outcomes_with_modes(
+                                    live_chips, ann
+                                ):
+                                    paired_supported = any(
+                                        sc == paired_chips and si == paired_inc and sm == md
+                                        for sc, si, sm in sup_dom_matches
+                                    )
+                                    paired_topo_env = dict(
+                                        kv.split("=", 1)
+                                        for kv in _build_device_env(
+                                            paired_chips,
+                                            live_all_gens,
+                                            single_host_env=True,
+                                            include_bounds_env=paired_supported,
+                                            verified_visibility=None,
+                                            omit_visible_env=True,
+                                        )
+                                        if "=" in kv
+                                    )
+                                    if _topo_env_matches(all_injected_topo, paired_topo_env):
+                                        plausible_paired_all = True
+                                        if md is not None:
+                                            plausible_all_modes.add(md)
+                            if plausible_paired_all:
+                                _add_scope_constraint(live_chips, _all_map_pred)
                         if (
                             chip_id_map is None
                             and uses_explicit_chip_map_all
-                            and not live_missing_obs
-                            and (live_all_incomplete > 0 or noncontig_map_only)
+                            and (plausible_paired_all or noncontig_map_only)
                         ):
+                            if has_live_tpu7x:
+                                if plausible_paired_all and not noncontig_map_only:
+                                    allowed_tpu7x_modes &= plausible_all_modes
+                                elif live_tpu7x_nomap_per_chip in (1, 2):
+                                    allowed_tpu7x_modes &= {live_tpu7x_nomap_per_chip}
                             unverifiable.append(
                                 "device 'all': map-dependent chip pairing/topology "
                                 "cannot be verified without --chip-id-map "
@@ -3730,12 +5982,254 @@ def _verify_spec_against_host_detailed(
                         else:
                             for m_err in all_mismatches:
                                 errors.append(f"device 'all': {m_err}")
+                    else:
+                        if has_live_tpu7x:
+                            direct_all_modes = {
+                                md
+                                for cc, ci, md in _feasible_paired_outcomes_with_modes(live_chips, ann)
+                                if cc == live_all_complete
+                                and ci == live_all_incomplete
+                                and md is not None
+                            }
+                            if direct_all_modes:
+                                allowed_tpu7x_modes &= direct_all_modes
+
+                        def _all_direct_pred(
+                            lm: Optional[int],
+                            pm: Dict[str, frozenset[str]],
+                            *,
+                            _ann: Dict[str, Any] = ann,
+                            _inj: Dict[str, str] = dict(all_injected_topo),
+                        ) -> bool:
+                            if (
+                                has_live_tpu7x
+                                and _ann.get("freetpu.dev/chip-id-source") != "chip-id-map"
+                                and lm != live_tpu7x_nomap_per_chip
+                            ):
+                                return False
+                            cc, ci, dom_counts = _eval_scope_layout(live_chips, lm, pm)
+                            if _collect_capacity_mismatches(
+                                _ann, cc, ci, len(live_chips), "host"
+                            ):
+                                return False
+                            dom_list = sorted(v for v in dom_counts.values() if v > 0)
+                            p_sup = (
+                                cc >= 1
+                                and ci == 0
+                                and (cc < 2 or not live_missing_obs)
+                                and _is_supported_all_domain_counts(cc, dom_list, live_all_gens)
+                            )
+                            if (
+                                _ann.get("freetpu.dev/chip-id-source") != "chip-id-map"
+                                and cc >= 2
+                                and (live_missing_obs or live_missing_map or live_noncontig_sysfs)
+                            ):
+                                p_sup = False
+                            p_env = dict(
+                                kv.split("=", 1)
+                                for kv in _build_device_env(
+                                    cc,
+                                    live_all_gens,
+                                    single_host_env=True,
+                                    include_bounds_env=p_sup,
+                                    verified_visibility=None,
+                                    omit_visible_env=True,
+                                )
+                                if "=" in kv
+                            )
+                            return _topo_env_matches(_inj, p_env)
+
+                        _add_scope_constraint(live_chips, _all_direct_pred)
+            else:
+                if expected_live_bdfs and all(b in live_chips_by_bdf for b in expected_live_bdfs):
+                    cust_chips = [live_chips_by_bdf[b] for b in expected_live_bdfs]
+                    cust_gens = list(dict.fromkeys(c.generation for c in cust_chips))
+                    cust_complete, cust_inc = _count_complete_chips(
+                        cust_chips,
+                        live_bdf_to_phys,
+                        expected_fns_by_bdf=live_per_chip_by_bdf,
+                    )
+                    cust_doms = {_topology_domain_key(c) for c in cust_chips}
+                    cust_bdfs_set = {c.pci_bdf for c in cust_chips}
+                    cust_covers_all = cust_bdfs_set == {c.pci_bdf for c in live_chips}
+                    cust_obs_bdfs = (
+                        {b for bset in merged_live_observed.values() for b in bset}
+                        if cust_covers_all
+                        else {b for dk in cust_doms for b in merged_live_observed.get(dk, set())}
+                    )
+                    cust_missing_obs = bool(
+                        cust_obs_bdfs and not cust_obs_bdfs.issubset(cust_bdfs_set)
+                    )
+                    cust_extra_map_missing = bool(
+                        chip_id_map and any(b not in cust_bdfs_set for b in chip_id_map)
+                    )
+                    cust_all_mapped = bool(
+                        chip_id_map and all(c.pci_bdf in chip_id_map for c in cust_chips)
+                    )
+                    cust_noncontig_sysfs = bool(
+                        not cust_all_mapped
+                        and cust_complete >= 2
+                        and all(c.runtime_chip_id is not None for c in cust_chips)
+                        and len({c.runtime_chip_id for c in cust_chips}) >= 2
+                    )
+                    if cust_noncontig_sysfs:
+                        cust_vis = _resolve_verified_visibility_ordinals(
+                            cust_chips,
+                            live_chips,
+                            live_bdf_to_phys,
+                            chip_id_map=chip_id_map,
+                            host_pci_inventory=live_pci_inventory,
+                            expected_fns_by_bdf=live_per_chip_by_bdf,
+                            observed_domain_bdfs=merged_live_observed,
+                        )
+                        cust_noncontig_sysfs = bool(
+                            cust_vis is not None
+                            and len(cust_vis[0]) >= 2
+                            and cust_vis[0]
+                            != list(range(cust_vis[0][0], cust_vis[0][0] + len(cust_vis[0])))
+                        )
+                    cust_supported_base = _is_supported_all_topology(
+                        cust_chips,
+                        live_bdf_to_phys,
+                        cust_gens,
+                        expected_fns_by_bdf=live_per_chip_by_bdf,
+                    )
+                    cust_supported = cust_supported_base and not (
+                        cust_complete >= 2
+                        and (
+                            cust_missing_obs
+                            or (cust_covers_all and cust_extra_map_missing)
+                            or cust_noncontig_sysfs
+                        )
+                    )
+                    cust_expected_topo = dict(
+                        kv.split("=", 1)
+                        for kv in _build_device_env(
+                            cust_complete,
+                            cust_gens,
+                            single_host_env=True,
+                            include_bounds_env=cust_supported,
+                            verified_visibility=None,
+                            omit_visible_env=True,
+                        )
+                        if "=" in kv
+                    )
+                    cust_injected_topo = _collect_effective_env_keys(_topo_env_keys)
+                    cust_mismatches = _collect_capacity_mismatches(
+                        ann,
+                        cust_complete,
+                        cust_inc,
+                        len(cust_chips),
+                        "selector",
+                        require_capacity_complete=False,
+                    )
+                    cust_mismatches.extend(
+                        _collect_topo_env_mismatches(
+                            cust_injected_topo,
+                            cust_expected_topo if cust_supported else {},
+                            "live host selector authorizes",
+                        )
+                    )
+                    cust_modes_with = _feasible_paired_outcomes_with_modes(
+                        cust_chips,
+                        ann,
+                        require_capacity_complete=False,
+                        all_domain_gens=cust_gens if cust_injected_topo else None,
+                        missing_obs=cust_missing_obs,
+                    )
+                    cust_matching_modes: List[Optional[int]] = []
+                    for pc, pi, md in cust_modes_with:
+                        p_sup_c = pc >= 1 and pi == 0 and (pc < 2 or not cust_missing_obs)
+                        p_topo = dict(
+                            kv.split("=", 1)
+                            for kv in _build_device_env(
+                                pc,
+                                cust_gens,
+                                single_host_env=True,
+                                include_bounds_env=p_sup_c,
+                                verified_visibility=None,
+                                omit_visible_env=True,
+                            )
+                            if "=" in kv
+                        )
+                        if _topo_env_matches(cust_injected_topo, p_topo):
+                            cust_matching_modes.append(md)
+                    cust_map_fallback_ok = bool(
+                        chip_id_map is None
+                        and ann.get("freetpu.dev/chip-id-source") == "chip-id-map"
+                        and cust_matching_modes
+                    )
+                    if cust_mismatches and not cust_map_fallback_ok:
+                        for c_err in cust_mismatches:
+                            errors.append(f"device {name!r}: {c_err}")
+                    else:
+                        if has_live_tpu7x and any(c.generation == "tpu7x" for c in cust_chips):
+                            cust_md = {md for md in cust_matching_modes if md is not None}
+                            if cust_md:
+                                allowed_tpu7x_modes &= cust_md
+                        def _cust_pred(
+                            lm: Optional[int],
+                            pm: Dict[str, frozenset[str]],
+                            *,
+                            _cust: List[DiscoveredChip] = list(cust_chips),
+                            _ann: Dict[str, Any] = ann,
+                            _gens: List[str] = list(cust_gens),
+                            _inj: Dict[str, str] = dict(cust_injected_topo),
+                            _miss_obs: bool = cust_missing_obs,
+                        ) -> bool:
+                            if (
+                                _ann.get("freetpu.dev/chip-id-source") != "chip-id-map"
+                                and any(c.generation == "tpu7x" for c in _cust)
+                                and lm != live_tpu7x_nomap_per_chip
+                            ):
+                                return False
+                            cc, ci, dom_counts = _eval_scope_layout(_cust, lm, pm)
+                            if _collect_capacity_mismatches(
+                                _ann,
+                                cc,
+                                ci,
+                                len(_cust),
+                                "selector",
+                                require_capacity_complete=False,
+                            ):
+                                return False
+                            if _inj:
+                                dom_list = sorted(v for v in dom_counts.values() if v > 0)
+                                p_sup = (
+                                    cc >= 1
+                                    and ci == 0
+                                    and (cc < 2 or not _miss_obs)
+                                    and _is_supported_all_domain_counts(cc, dom_list, _gens)
+                                )
+                                p_env = dict(
+                                    kv.split("=", 1)
+                                    for kv in _build_device_env(
+                                        cc,
+                                        _gens,
+                                        single_host_env=True,
+                                        include_bounds_env=p_sup,
+                                        verified_visibility=None,
+                                        omit_visible_env=True,
+                                    )
+                                    if "=" in kv
+                                )
+                                return _topo_env_matches(_inj, p_env)
+                            return True
+
+                        _add_scope_constraint(cust_chips, _cust_pred)
+                        if cust_mismatches:
+                            unverifiable.append(
+                                f"device {name!r}: map-dependent selector capacity "
+                                "cannot be verified without --chip-id-map"
+                            )
 
         # Revalidate any injected `TPU_VISIBLE_CHIPS` / `TPU_VISIBLE_DEVICES` env
         # masks against live verified runtime ordinals for this selector's PCI BDFs
         # so non-range slices whose chip IDs changed (e.g. `0,1,4,5` -> `2,3,6,7`)
         # are detected as stale instead of remaining published.
         injected_vis: Dict[str, str] = {}
+        dev_parsed_chips_vis: Optional[List[int]] = None
+        dev_parsed_devs_vis: Optional[List[int]] = None
         for env_src in (
             global_edits.get("env") if isinstance(global_edits, dict) else None,
             edits.get("env") if isinstance(edits, dict) else None,
@@ -3745,7 +6239,7 @@ def _verify_spec_against_host_detailed(
                     if isinstance(entry, str) and "=" in entry:
                         ek, ev = entry.split("=", 1)
                         if ek in ("TPU_VISIBLE_CHIPS", "TPU_VISIBLE_DEVICES"):
-                            injected_vis[ek] = ev.strip()
+                            injected_vis[ek] = ev
 
         if injected_vis and expected_live_bdfs and all(
             b in live_chips_by_bdf for b in expected_live_bdfs
@@ -3757,9 +6251,183 @@ def _verify_spec_against_host_detailed(
                 live_bdf_to_phys,
                 chip_id_map=chip_id_map,
                 host_pci_inventory=live_pci_inventory,
+                expected_fns_by_bdf=live_per_chip_by_bdf,
+                observed_domain_bdfs=merged_live_observed,
             )
+            def _parse_vis_ordinals(raw_list: str) -> Optional[List[int]]:
+                parts = [p.strip() for p in raw_list.split(",")]
+                if not parts:
+                    return None
+                vals: List[int] = []
+                for p in parts:
+                    v = _parse_ascii_uint(p)
+                    if v is None:
+                        return None
+                    vals.append(v)
+                if len(set(vals)) != len(vals):
+                    return None
+                return vals
+
             uses_explicit_chip_map_env = ann.get("freetpu.dev/chip-id-source") == "chip-id-map"
-            if live_vis is not None:
+            vis_structural_errors: List[str] = []
+            parsed_chips_vis = (
+                _parse_vis_ordinals(injected_vis["TPU_VISIBLE_CHIPS"])
+                if "TPU_VISIBLE_CHIPS" in injected_vis
+                else None
+            )
+            parsed_devs_vis = (
+                _parse_vis_ordinals(injected_vis["TPU_VISIBLE_DEVICES"])
+                if "TPU_VISIBLE_DEVICES" in injected_vis
+                else None
+            )
+            if "TPU_VISIBLE_CHIPS" in injected_vis and parsed_chips_vis is None:
+                vis_structural_errors.append(
+                    f"device {name!r}: invalid TPU_VISIBLE_CHIPS={injected_vis['TPU_VISIBLE_CHIPS']!r}"
+                )
+            if "TPU_VISIBLE_DEVICES" in injected_vis and parsed_devs_vis is None:
+                vis_structural_errors.append(
+                    f"device {name!r}: invalid TPU_VISIBLE_DEVICES={injected_vis['TPU_VISIBLE_DEVICES']!r}"
+                )
+            chiplets_set = {
+                max(
+                    TPU_CHIPLETS_PER_PKG.get(c.generation, 1),
+                    _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1),
+                )
+                for c in dev_live_chips
+            }
+            if not vis_structural_errors and len(chiplets_set) != 1:
+                vis_structural_errors.append(
+                    f"device {name!r}: cannot inject visibility ordinals across mixed-generation devices"
+                )
+            if not vis_structural_errors and len(chiplets_set) == 1:
+                chiplets = next(iter(chiplets_set))
+                req_cc_vis = not name.startswith("pci-")
+                if chip_id_map is None and uses_explicit_chip_map_env:
+                    feasible_outcomes_modes = _feasible_paired_outcomes_with_modes(
+                        dev_live_chips,
+                        ann,
+                        require_capacity_complete=req_cc_vis,
+                    )
+                else:
+                    lc, li = _count_complete_chips(
+                        dev_live_chips,
+                        live_bdf_to_phys,
+                        expected_fns_by_bdf=live_per_chip_by_bdf,
+                    )
+                    base_md: Optional[int] = (
+                        live_tpu7x_nomap_per_chip
+                        if (has_live_tpu7x and any(c.generation == "tpu7x" for c in dev_live_chips))
+                        else None
+                    )
+                    feasible_outcomes_modes = [(lc, li, base_md)]
+                rec_cc_raw = ann.get("freetpu.dev/chip-count")
+                rec_cc = _parse_ascii_uint(rec_cc_raw) if "freetpu.dev/chip-count" in ann else None
+                matching_vis_outcomes = [
+                    (cc, ci, md)
+                    for cc, ci, md in feasible_outcomes_modes
+                    if cc > 0 and ("freetpu.dev/chip-count" not in ann or rec_cc == cc)
+                ]
+                allowed_pkg_counts = {cc for cc, _ci, _md in matching_vis_outcomes}
+                if parsed_chips_vis is not None and not (
+                    1 <= len(parsed_chips_vis) <= len(dev_live_chips)
+                    and len(parsed_chips_vis) in allowed_pkg_counts
+                ):
+                    vis_structural_errors.append(
+                        f"device {name!r}: TPU_VISIBLE_CHIPS length {len(parsed_chips_vis)} "
+                        f"does not match selector chip count {sorted(allowed_pkg_counts)}"
+                    )
+                elif (
+                    parsed_chips_vis is not None
+                    and chiplets > 1
+                    and any(
+                        c_ord * chiplets + (chiplets - 1) > 65535
+                        for c_ord in parsed_chips_vis
+                    )
+                ):
+                    vis_structural_errors.append(
+                        f"device {name!r}: TPU_VISIBLE_CHIPS={injected_vis['TPU_VISIBLE_CHIPS']!r} "
+                        f"exceeds maximum derived TPU_VISIBLE_DEVICES ordinal 65535 "
+                        f"for chiplets-per-pkg={chiplets}"
+                    )
+                if parsed_devs_vis is not None:
+                    if len(parsed_devs_vis) % chiplets != 0 or not (
+                        1 <= len(parsed_devs_vis) // chiplets <= len(dev_live_chips)
+                        and (len(parsed_devs_vis) // chiplets) in allowed_pkg_counts
+                    ):
+                        vis_structural_errors.append(
+                            f"device {name!r}: TPU_VISIBLE_DEVICES length {len(parsed_devs_vis)} "
+                            f"incompatible with chiplets-per-pkg={chiplets} and chip count"
+                        )
+                    elif chiplets > 1 and parsed_chips_vis is None and any(
+                        parsed_devs_vis[i * chiplets + off]
+                        != (parsed_devs_vis[i * chiplets] // chiplets) * chiplets + off
+                        or parsed_devs_vis[i * chiplets] % chiplets != 0
+                        for i in range(len(parsed_devs_vis) // chiplets)
+                        for off in range(chiplets)
+                    ):
+                        vis_structural_errors.append(
+                            f"device {name!r}: TPU_VISIBLE_DEVICES={injected_vis['TPU_VISIBLE_DEVICES']!r} "
+                            "violates intra-package chiplet pairing"
+                        )
+                if parsed_chips_vis is not None and parsed_devs_vis is not None:
+                    expected_paired_devs = [
+                        c_ord * chiplets + off
+                        for c_ord in parsed_chips_vis
+                        for off in range(chiplets)
+                    ]
+                    if parsed_devs_vis != expected_paired_devs:
+                        vis_structural_errors.append(
+                            f"device {name!r}: TPU_VISIBLE_DEVICES={injected_vis['TPU_VISIBLE_DEVICES']!r} "
+                            f"does not match TPU_VISIBLE_CHIPS={injected_vis['TPU_VISIBLE_CHIPS']!r} "
+                            f"(expected {','.join(str(x) for x in expected_paired_devs)!r})"
+                        )
+                if not vis_structural_errors:
+                    dev_parsed_chips_vis = parsed_chips_vis
+                    dev_parsed_devs_vis = parsed_devs_vis
+                    vis_target_cc: Optional[int] = None
+                    if parsed_chips_vis is not None:
+                        vis_target_cc = len(parsed_chips_vis)
+                    elif parsed_devs_vis is not None:
+                        vis_target_cc = len(parsed_devs_vis) // chiplets
+                    if vis_target_cc is not None:
+                        if has_live_tpu7x and any(c.generation == "tpu7x" for c in dev_live_chips):
+                            vis_modes = {
+                                md
+                                for cc, _ci, md in matching_vis_outcomes
+                                if cc == vis_target_cc and md is not None
+                            }
+                            if vis_modes:
+                                allowed_tpu7x_modes &= vis_modes
+
+                        def _vis_pred(
+                            lm: Optional[int],
+                            pm: Dict[str, frozenset[str]],
+                            *,
+                            _dev_chips: List[DiscoveredChip] = list(dev_live_chips),
+                            _ann: Dict[str, Any] = ann,
+                            _target_cc: int = vis_target_cc,
+                            _req_cc: bool = req_cc_vis,
+                            _rec_cc: Optional[int] = rec_cc,
+                            _has_rec_cc: bool = "freetpu.dev/chip-count" in ann,
+                        ) -> bool:
+                            if (
+                                _ann.get("freetpu.dev/chip-id-source") != "chip-id-map"
+                                and any(c.generation == "tpu7x" for c in _dev_chips)
+                                and lm != live_tpu7x_nomap_per_chip
+                            ):
+                                return False
+                            cc, ci, _dom = _eval_scope_layout(_dev_chips, lm, pm)
+                            return (
+                                cc == _target_cc
+                                and (not _req_cc or ci == 0)
+                                and (not _has_rec_cc or _rec_cc == cc)
+                            )
+
+                        _add_scope_constraint(dev_live_chips, _vis_pred)
+
+            if vis_structural_errors:
+                errors.extend(vis_structural_errors)
+            elif live_vis is not None:
                 exp_chips, exp_devs = live_vis
                 expected_env_map = {
                     "TPU_VISIBLE_CHIPS": ",".join(str(x) for x in exp_chips),
@@ -3794,6 +6462,65 @@ def _verify_spec_against_host_detailed(
                     "verified against supplied --chip-id-map and live host topology"
                 )
 
+        if isinstance(name, str) and expected_live_bdfs and all(
+            b in live_chips_by_bdf for b in expected_live_bdfs
+        ):
+            scope_chips_vc = [live_chips_by_bdf[b] for b in expected_live_bdfs]
+            vc_chiplets_set = {
+                max(
+                    TPU_CHIPLETS_PER_PKG.get(c.generation, 1),
+                    _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1),
+                )
+                for c in scope_chips_vc
+            }
+            vc_chiplets = next(iter(vc_chiplets_set)) if len(vc_chiplets_set) == 1 else None
+            range_chip_set: Optional[frozenset[int]] = None
+            if _RANGE_SLICE_RE.match(name):
+                rp_vc = name.split("-", 1)
+                s_vc = _parse_ascii_uint(rp_vc[0])
+                e_vc = _parse_ascii_uint(rp_vc[1])
+                if (
+                    s_vc is not None
+                    and e_vc is not None
+                    and e_vc >= s_vc
+                    and (e_vc - s_vc + 1) <= len(expected_live_bdfs)
+                ):
+                    range_chip_set = frozenset(range(s_vc, e_vc + 1))
+            vis_chip_set: Optional[frozenset[int]] = (
+                frozenset(dev_parsed_chips_vis)
+                if dev_parsed_chips_vis is not None
+                else None
+            )
+            vis_dev_set: Optional[frozenset[int]] = (
+                frozenset(dev_parsed_devs_vis)
+                if dev_parsed_devs_vis is not None
+                else None
+            )
+            if (
+                range_chip_set is not None
+                and vis_chip_set is not None
+                and vis_chip_set != range_chip_set
+            ):
+                errors.append(
+                    f"device {name!r}: TPU_VISIBLE_CHIPS={injected_vis['TPU_VISIBLE_CHIPS']!r} "
+                    f"conflicts with numeric range slice bounds {name!r}"
+                )
+            elif vis_chip_set is None and range_chip_set is not None:
+                vis_chip_set = range_chip_set
+            if vc_chiplets is not None:
+                if vis_chip_set is not None and vis_dev_set is None:
+                    vis_dev_set = frozenset(
+                        p * vc_chiplets + off
+                        for p in vis_chip_set
+                        for off in range(vc_chiplets)
+                    )
+                elif vis_dev_set is not None and vis_chip_set is None:
+                    vis_chip_set = frozenset(d // vc_chiplets for d in vis_dev_set)
+            if vis_chip_set is not None or vis_dev_set is not None:
+                vis_claims.append(
+                    (name, frozenset(expected_live_bdfs), vis_chip_set, vis_dev_set)
+                )
+
         recorded_dev_dn = _parse_vfio_devnums_annotation(ann.get("freetpu.dev/vfio-devnums"))
         for cp in matched_group_paths:
             live_dn = live_devnums_by_container_path.get(cp)
@@ -3802,6 +6529,552 @@ def _verify_spec_against_host_detailed(
                     f"device {name!r}: stale or missing VFIO device number for {cp} "
                     f"(spec recorded {recorded_dev_dn.get(cp)!r}, host has {live_dn!r})"
                 )
+
+    def _scope_phys_dev_bounds(
+        bdfs_set: frozenset[str],
+        *,
+        for_outside: bool = False,
+    ) -> Tuple[int, int]:
+        """Upper-bound complete physical packages and logical devices inside `bdfs_set`."""
+        phys_ub = 0
+        devs_ub = 0
+        seen_forced_pkgs_b: set[frozenset[str]] = set()
+        free_v2_cnt = 0
+        free_t7x_cnt = 0
+        t7x_nomap_two_fn_fixed = bool(
+            chip_id_map is None and (live_tpu7x_nomap_per_chip == 2 or not mode1_allowed)
+        )
+        for b in bdfs_set:
+            c_b = live_chips_by_bdf.get(b)
+            if c_b is None:
+                phys_ub += 1
+                devs_ub += 1
+                continue
+            gen_b = c_b.generation
+            chip_mult = TPU_CHIPLETS_PER_PKG.get(gen_b, 1)
+            fn_mult = _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(gen_b, 1)
+            if b in inv_forced_packages:
+                f_pkg = inv_forced_packages[b]
+                if f_pkg not in seen_forced_pkgs_b:
+                    seen_forced_pkgs_b.add(f_pkg)
+                    if for_outside or f_pkg.issubset(bdfs_set):
+                        phys_ub += 1
+                devs_ub += 1
+                continue
+            if gen_b not in ("tpu7x", "v2-v3"):
+                phys_ub += 1
+                devs_ub += chip_mult
+            elif gen_b == "v2-v3":
+                free_v2_cnt += 1
+                devs_ub += max(chip_mult, fn_mult) // 2
+            else:
+                if chip_id_map is not None:
+                    per_fn_b = live_per_chip_by_bdf.get(b, 2)
+                    if per_fn_b == 1:
+                        phys_ub += 1
+                        devs_ub += chip_mult
+                    else:
+                        free_t7x_cnt += 1
+                        devs_ub += 1
+                elif t7x_nomap_two_fn_fixed:
+                    free_t7x_cnt += 1
+                    devs_ub += 1
+                else:
+                    phys_ub += 1
+                    devs_ub += chip_mult
+        phys_ub += (free_v2_cnt + 1) // 2 if for_outside else free_v2_cnt // 2
+        phys_ub += (free_t7x_cnt + 1) // 2 if for_outside else free_t7x_cnt // 2
+        return phys_ub, devs_ub
+
+    for ci, (n1, s1, c1, d1) in enumerate(vis_claims):
+        for n2, s2, c2, d2 in vis_claims[ci + 1 :]:
+            same_scope = s1 == s2
+            sub_12 = s1 < s2
+            sub_21 = s2 < s1
+            disjoint = s1.isdisjoint(s2)
+            chip_conflict = False
+            dev_conflict = False
+            inter_phys_ub = 0
+            inter_devs_ub = 0
+            out1_phys_ub = 0
+            out2_phys_ub = 0
+            out1_devs_ub = 0
+            out2_devs_ub = 0
+            if not disjoint and not same_scope and not sub_12 and not sub_21:
+                inter_phys_ub, inter_devs_ub = _scope_phys_dev_bounds(s1 & s2, for_outside=False)
+                out1_phys_ub, out1_devs_ub = _scope_phys_dev_bounds(s1 - s2, for_outside=True)
+                out2_phys_ub, out2_devs_ub = _scope_phys_dev_bounds(s2 - s1, for_outside=True)
+
+            if c1 is not None and c2 is not None:
+                if same_scope:
+                    if c1 != c2:
+                        chip_conflict = True
+                elif sub_12:
+                    if not c1.issubset(c2):
+                        chip_conflict = True
+                elif sub_21:
+                    if not c2.issubset(c1):
+                        chip_conflict = True
+                elif disjoint:
+                    if not c1.isdisjoint(c2):
+                        chip_conflict = True
+                else:
+                    min_sh_1 = max(0, len(c1) - out1_phys_ub)
+                    min_sh_2 = max(0, len(c2) - out2_phys_ub)
+                    inter_len_c = len(c1 & c2)
+                    if (
+                        inter_len_c < (min_sh_1 + min_sh_2 - inter_phys_ub)
+                        or inter_len_c > inter_phys_ub
+                    ):
+                        chip_conflict = True
+            if d1 is not None and d2 is not None:
+                if same_scope:
+                    if d1 != d2:
+                        dev_conflict = True
+                elif sub_12:
+                    if not d1.issubset(d2):
+                        dev_conflict = True
+                elif sub_21:
+                    if not d2.issubset(d1):
+                        dev_conflict = True
+                elif disjoint:
+                    if not d1.isdisjoint(d2):
+                        dev_conflict = True
+                else:
+                    if len(d1 & d2) > inter_devs_ub:
+                        dev_conflict = True
+                    elif c1 is None or c2 is None:
+                        min_sh_d1 = max(0, len(d1) - out1_devs_ub)
+                        min_sh_d2 = max(0, len(d2) - out2_devs_ub)
+                        if len(d1 & d2) < (min_sh_d1 + min_sh_d2 - inter_devs_ub):
+                            dev_conflict = True
+            if chip_conflict or dev_conflict:
+                errors.append(
+                    f"conflicting visible ordinal assumptions between selectors {n1!r} and {n2!r}"
+                )
+
+    def _kuhn_matches_all(adj: Dict[int, List[int]], n_slots: int) -> bool:
+        if len(adj) > n_slots:
+            return False
+        match_slot = [-1] * n_slots
+
+        def _dfs_k(u_ord: int, vis_slots: set[int]) -> bool:
+            for sl in adj[u_ord]:
+                if sl in vis_slots:
+                    continue
+                vis_slots.add(sl)
+                if match_slot[sl] == -1 or _dfs_k(match_slot[sl], vis_slots):
+                    match_slot[sl] = u_ord
+                    return True
+            return False
+
+        for u_ord in sorted(adj):
+            if not _dfs_k(u_ord, set()):
+                return False
+        return True
+
+    if vis_claims:
+        phys_units: List[Tuple[frozenset[str], bool, int]] = []
+        seen_fp_units: set[frozenset[str]] = set()
+        t7x_nomap_two_fn_u = bool(
+            chip_id_map is None and (live_tpu7x_nomap_per_chip == 2 or not mode1_allowed)
+        )
+        for c in live_chips:
+            if c.pci_bdf in inv_forced_packages:
+                f_pkg = inv_forced_packages[c.pci_bdf]
+                if f_pkg not in seen_fp_units:
+                    seen_fp_units.add(f_pkg)
+                    ch_u = TPU_CHIPLETS_PER_PKG.get(c.generation, 1)
+                    fn_u = _PCI_FUNCTIONS_PER_PHYSICAL_CHIP.get(c.generation, 1)
+                    phys_units.append((f_pkg, True, max(ch_u, fn_u)))
+            elif c.generation not in ("tpu7x", "v2-v3"):
+                phys_units.append((frozenset((c.pci_bdf,)), True, TPU_CHIPLETS_PER_PKG.get(c.generation, 1)))
+            else:
+                if c.generation == "tpu7x" and (
+                    (chip_id_map is not None and live_per_chip_by_bdf.get(c.pci_bdf, 2) == 1)
+                    or (chip_id_map is None and not t7x_nomap_two_fn_u)
+                ):
+                    d_cap = TPU_CHIPLETS_PER_PKG.get("tpu7x", 2)
+                else:
+                    d_cap = 1
+                phys_units.append((frozenset((c.pci_bdf,)), False, d_cap))
+
+        full_c_selectors: List[Tuple[frozenset[str], frozenset[int]]] = []
+        full_d_selectors: List[Tuple[frozenset[str], frozenset[int]]] = []
+        for _n, s_k, c_k, d_k in vis_claims:
+            s_exact = all(
+                (not u_b.issubset(s_k)) or is_exact
+                for u_b, is_exact, _dc in phys_units
+            )
+            if s_exact:
+                exact_comp = sum(1 for u_b, _ie, _dc in phys_units if u_b.issubset(s_k))
+                exact_devs = sum(dc for u_b, _ie, dc in phys_units if u_b.issubset(s_k))
+                if c_k is not None and exact_comp == len(c_k):
+                    full_c_selectors.append((s_k, c_k))
+                if d_k is not None and exact_devs == len(d_k):
+                    full_d_selectors.append((s_k, d_k))
+
+        all_c_ords = sorted({o for _n, _s, c_k, _d in vis_claims if c_k for o in c_k})
+        if all_c_ords:
+            c_adj: Dict[int, List[int]] = {}
+            for o in all_c_ords:
+                req_scopes = [s_k for _n, s_k, c_k, _d in vis_claims if c_k is not None and o in c_k]
+                c_adj[o] = [
+                    ui
+                    for ui, (u_b, _ie, _dc) in enumerate(phys_units)
+                    if all(u_b.issubset(s_k) for s_k in req_scopes)
+                    and all(o in fs_c for fs_s, fs_c in full_c_selectors if u_b.issubset(fs_s))
+                ]
+            if not _kuhn_matches_all(c_adj, len(phys_units)):
+                errors.append(
+                    "conflicting visible ordinal assumptions across spec selectors "
+                    "(physical chip ordinals have no valid multi-selector assignment)"
+                )
+
+        all_d_ords = sorted({o for _n, _s, _c, d_k in vis_claims if d_k for o in d_k})
+        if all_d_ords:
+            dev_slot_units: List[frozenset[str]] = []
+            for u_b, _ie, d_cap in phys_units:
+                for _ in range(d_cap):
+                    dev_slot_units.append(u_b)
+            d_adj: Dict[int, List[int]] = {}
+            for o in all_d_ords:
+                req_scopes_d = [s_k for _n, s_k, _c, d_k in vis_claims if d_k is not None and o in d_k]
+                d_adj[o] = [
+                    si
+                    for si, u_b in enumerate(dev_slot_units)
+                    if all(u_b.issubset(s_k) for s_k in req_scopes_d)
+                    and all(o in fs_d for fs_s, fs_d in full_d_selectors if u_b.issubset(fs_s))
+                ]
+            if not _kuhn_matches_all(d_adj, len(dev_slot_units)):
+                errors.append(
+                    "conflicting visible ordinal assumptions across spec selectors "
+                    "(logical device ordinals have no valid multi-selector assignment)"
+                )
+
+    def _has_consistent_host_layout() -> str:
+        def _matching_count_small(n_items: int) -> int:
+            a, b = 1, 1
+            for k in range(2, n_items + 1):
+                a, b = b, b + (k - 1) * a
+            return b
+
+        def _enum_matchings(items: Tuple[str, ...]) -> List[Dict[str, frozenset[str]]]:
+            if len(items) < 2:
+                return [{}]
+            first = items[0]
+            rest = items[1:]
+            res = _enum_matchings(rest)
+            for p_idx, partner in enumerate(rest):
+                rem = rest[:p_idx] + rest[p_idx + 1 :]
+                pair = frozenset((first, partner))
+                for sub in _enum_matchings(rem):
+                    merged_pm = dict(sub)
+                    merged_pm[first] = pair
+                    merged_pm[partner] = pair
+                    res.append(merged_pm)
+            return res
+
+        def _pair_list_pm(
+            pairs_list: Sequence[Tuple[str, str]],
+        ) -> Dict[str, frozenset[str]]:
+            pm: Dict[str, frozenset[str]] = {}
+            for u, v in pairs_list:
+                pr = frozenset((u, v))
+                pm[u] = pr
+                pm[v] = pr
+            return pm
+
+        all_bk_keys = sorted(free_buckets)
+        bucket_sets = {bk: frozenset(free_buckets[bk]) for bk in all_bk_keys}
+        zero_preds: List[Callable[[Optional[int], Dict[str, frozenset[str]]], bool]] = []
+        sym_global_preds: List[
+            Callable[[Optional[int], Dict[str, frozenset[str]]], bool]
+        ] = []
+        comp_parent = {bk: bk for bk in all_bk_keys}
+
+        def _find_comp(x: Tuple[str, Tuple[str, Optional[int], str]]) -> Tuple[str, Tuple[str, Optional[int], str]]:
+            while comp_parent[x] != x:
+                comp_parent[x] = comp_parent[comp_parent[x]]
+                x = comp_parent[x]
+            return x
+
+        def _union_comp(
+            a: Tuple[str, Tuple[str, Optional[int], str]],
+            b: Tuple[str, Tuple[str, Optional[int], str]],
+        ) -> None:
+            ra, rb = _find_comp(a), _find_comp(b)
+            if ra != rb:
+                comp_parent[rb] = ra
+
+        raw_sub_preds: List[
+            Tuple[
+                List[Tuple[str, Tuple[str, Optional[int], str]]],
+                frozenset[str],
+                Callable[[Optional[int], Dict[str, frozenset[str]]], bool],
+            ]
+        ] = []
+        for s_bdfs, pred in scope_constraints:
+            touched = [bk for bk in all_bk_keys if s_bdfs & bucket_sets[bk]]
+            # Any singleton scope (<= 1 BDF, e.g. `pci-*`) cannot contain a
+            # 2-function pair, so partner maps never affect it; keep it in
+            # `zero_preds` so per-BDF singletons never defeat symmetry reduction.
+            if not touched or len(s_bdfs) <= 1:
+                zero_preds.append(pred)
+            elif all(bucket_sets[bk].issubset(s_bdfs) for bk in touched):
+                sym_global_preds.append(pred)
+            else:
+                for bk in touched[1:]:
+                    _union_comp(touched[0], bk)
+                raw_sub_preds.append((touched, s_bdfs, pred))
+
+        comp_buckets: Dict[
+            Tuple[str, Tuple[str, Optional[int], str]],
+            List[Tuple[str, Tuple[str, Optional[int], str]]],
+        ] = {}
+        for bk in all_bk_keys:
+            comp_buckets.setdefault(_find_comp(bk), []).append(bk)
+
+        comp_preds_map: Dict[
+            Tuple[str, Tuple[str, Optional[int], str]],
+            List[
+                Tuple[
+                    frozenset[str],
+                    Callable[[Optional[int], Dict[str, frozenset[str]]], bool],
+                ]
+            ],
+        ] = {ck: [] for ck in comp_buckets}
+        for touched, s_bdfs, pred in raw_sub_preds:
+            comp_preds_map[_find_comp(touched[0])].append((s_bdfs, pred))
+
+        def _solve_component(
+            comp_bks: Sequence[Tuple[str, Tuple[str, Optional[int], str]]],
+            lm: Optional[int],
+            comp_preds: Sequence[
+                Tuple[
+                    frozenset[str],
+                    Callable[[Optional[int], Dict[str, frozenset[str]]], bool],
+                ]
+            ],
+        ) -> Tuple[Dict[Tuple[int, ...], Dict[str, frozenset[str]]], bool]:
+            active_bks = [
+                bk
+                for bk in comp_bks
+                if not (bk[0] == "tpu7x" and lm == 1) and len(free_buckets[bk]) >= 2
+            ]
+            if not active_bks:
+                if all(p(lm, {}) for _sb, p in comp_preds):
+                    return {(): {}}, False
+                return {}, False
+            bk_idx_map = {bk: i for i, bk in enumerate(active_bks)}
+            comp_prod = 1
+            for bk in active_bks:
+                comp_prod *= _matching_count_small(len(free_buckets[bk]))
+                if comp_prod > 4096:
+                    break
+            if comp_prod <= 4096:
+                acc_s: List[Tuple[List[int], Dict[str, frozenset[str]]]] = [
+                    ([0] * len(active_bks), {})
+                ]
+                for bk in active_bks:
+                    bi = bk_idx_map[bk]
+                    items = tuple(free_buckets[bk])
+                    part_maps = (
+                        _enum_matchings(items)
+                        if comp_preds
+                        else [
+                            _pair_list_pm(
+                                [(items[2 * j], items[2 * j + 1]) for j in range(pc)]
+                            )
+                            for pc in range(len(items) // 2 + 1)
+                        ]
+                    )
+                    nxt_s: List[Tuple[List[int], Dict[str, frozenset[str]]]] = []
+                    for p_part in part_maps:
+                        pc = len(p_part) // 2
+                        for cnts, pm in acc_s:
+                            nc = list(cnts)
+                            nc[bi] = pc
+                            nm = dict(pm)
+                            nm.update(p_part)
+                            nxt_s.append((nc, nm))
+                    acc_s = nxt_s
+                out_reps: Dict[Tuple[int, ...], Dict[str, frozenset[str]]] = {}
+                for cnts, pm in acc_s:
+                    kt = tuple(cnts)
+                    if kt not in out_reps and all(p(lm, pm) for _sb, p in comp_preds):
+                        out_reps[kt] = pm
+                return out_reps, False
+
+            # > 4096 component states: exact signature-symmetry collapsing backtracking.
+            sig_by_bdf: Dict[str, Tuple[int, ...]] = {}
+            ordered_items: Dict[
+                Tuple[str, Tuple[str, Optional[int], str]], Tuple[str, ...]
+            ] = {}
+            for bk in active_bks:
+                for b in free_buckets[bk]:
+                    sig_by_bdf[b] = tuple(
+                        pi for pi, (sb, _fn) in enumerate(comp_preds) if b in sb
+                    )
+                ordered_items[bk] = tuple(
+                    sorted(
+                        free_buckets[bk],
+                        key=lambda b: (not bool(sig_by_bdf[b]), sig_by_bdf[b], b),
+                    )
+                )
+            bt_results: Dict[Tuple[int, ...], Dict[str, frozenset[str]]] = {}
+            bt_work = [20000]
+            bt_exhausted = [False]
+
+            def _bt(
+                bi_pos: int,
+                rem: Tuple[str, ...],
+                cur_pm: Dict[str, frozenset[str]],
+                cur_cnts: List[int],
+            ) -> None:
+                if bt_work[0] <= 0:
+                    bt_exhausted[0] = True
+                    return
+                bt_work[0] -= 1
+                if bi_pos >= len(active_bks):
+                    kt = tuple(cur_cnts)
+                    if kt not in bt_results and all(
+                        p(lm, cur_pm) for _sb, p in comp_preds
+                    ):
+                        bt_results[kt] = dict(cur_pm)
+                    return
+                next_rem = (
+                    ordered_items[active_bks[bi_pos + 1]]
+                    if bi_pos + 1 < len(active_bks)
+                    else ()
+                )
+                if len(rem) < 2:
+                    _bt(bi_pos + 1, next_rem, cur_pm, cur_cnts)
+                    return
+                rem_sigs = {sig_by_bdf[b] for b in rem}
+                if len(rem_sigs) == 1:
+                    base_c = cur_cnts[bi_pos]
+                    for pc in range(len(rem) // 2 + 1):
+                        added = _pair_list_pm(
+                            [(rem[2 * j], rem[2 * j + 1]) for j in range(pc)]
+                        )
+                        cur_pm.update(added)
+                        cur_cnts[bi_pos] = base_c + pc
+                        _bt(bi_pos + 1, next_rem, cur_pm, cur_cnts)
+                        for rk in added:
+                            cur_pm.pop(rk, None)
+                        if bt_exhausted[0]:
+                            break
+                    cur_cnts[bi_pos] = base_c
+                    return
+                first = rem[0]
+                rest = rem[1:]
+                _bt(bi_pos, rest, cur_pm, cur_cnts)
+                if bt_exhausted[0]:
+                    return
+                tried_sigs: set[Tuple[int, ...]] = set()
+                for p_i, partner in enumerate(rest):
+                    if bt_exhausted[0]:
+                        break
+                    psig = sig_by_bdf[partner]
+                    if psig in tried_sigs:
+                        continue
+                    tried_sigs.add(psig)
+                    pair = frozenset((first, partner))
+                    cur_pm[first] = pair
+                    cur_pm[partner] = pair
+                    cur_cnts[bi_pos] += 1
+                    _bt(bi_pos, rest[:p_i] + rest[p_i + 1 :], cur_pm, cur_cnts)
+                    cur_cnts[bi_pos] -= 1
+                    cur_pm.pop(first, None)
+                    cur_pm.pop(partner, None)
+
+            _bt(0, ordered_items[active_bks[0]], {}, [0] * len(active_bks))
+            return bt_results, bt_exhausted[0]
+
+        cand_modes: List[Optional[int]]
+        if has_live_tpu7x:
+            cand_modes = [
+                m
+                for m in sorted(allowed_tpu7x_modes)
+                if (m != 1 or mode1_allowed)
+            ]
+        else:
+            cand_modes = [None]
+
+        comp_keys_sorted = sorted(comp_buckets)
+        any_exhausted = False
+        for lm in cand_modes:
+            if not all(p(lm, {}) for p in zero_preds):
+                continue
+            comp_rep_lists: List[List[Dict[str, frozenset[str]]]] = []
+            possible = True
+            for ck in comp_keys_sorted:
+                solved, comp_exh = _solve_component(
+                    comp_buckets[ck], lm, comp_preds_map[ck]
+                )
+                if comp_exh:
+                    any_exhausted = True
+                if not solved:
+                    possible = False
+                    break
+                comp_rep_lists.append(list(solved.values()))
+            if not possible:
+                continue
+            if not sym_global_preds:
+                return "consistent"
+            comp_rep_lists.sort(key=len)
+            global_work = [20000]
+            global_exhausted = [False]
+
+            def _dfs_global(
+                comp_pos: int, cur_gpm: Dict[str, frozenset[str]]
+            ) -> bool:
+                if global_work[0] <= 0:
+                    global_exhausted[0] = True
+                    return False
+                if comp_pos >= len(comp_rep_lists):
+                    global_work[0] -= 1
+                    return all(gp(lm, cur_gpm) for gp in sym_global_preds)
+                for c_pm in comp_rep_lists[comp_pos]:
+                    if global_work[0] <= 0:
+                        global_exhausted[0] = True
+                        return False
+                    if c_pm:
+                        cur_gpm.update(c_pm)
+                    if _dfs_global(comp_pos + 1, cur_gpm):
+                        return True
+                    if c_pm:
+                        for rk in c_pm:
+                            cur_gpm.pop(rk, None)
+                    if global_exhausted[0]:
+                        return False
+                return False
+
+            if _dfs_global(0, {}):
+                return "consistent"
+            if global_exhausted[0]:
+                any_exhausted = True
+        return "budget_exhausted" if any_exhausted else "contradiction"
+
+    tpu7x_mode_conflict = has_live_tpu7x and not allowed_tpu7x_modes
+    if tpu7x_mode_conflict:
+        errors.append(
+            "conflicting Ironwood tpu7x PCI layout assumptions across spec selectors "
+            "(1-fn and 2-fn layouts cannot hold simultaneously on live host)"
+        )
+    elif chip_id_map is None and scope_constraints:
+        layout_status = _has_consistent_host_layout()
+        if layout_status == "budget_exhausted":
+            unverifiable.append(
+                "cross-selector chip-pairing verification exceeded search budget; "
+                "supply --chip-id-map to verify"
+            )
+        elif layout_status != "consistent":
+            errors.append(
+                "conflicting chip-pairing or capacity assumptions across spec selectors "
+                "(no single physical chip assignment satisfies all selectors simultaneously)"
+            )
 
     return errors, unverifiable
 
@@ -3815,6 +7088,8 @@ def verify_spec_against_host(
     vfio_mode: str = "auto",
     chip_id_map: Optional[Dict[str, int]] = None,
     observed_domain_bdfs: Optional[Dict[Tuple[str, Optional[int], str], set[str]]] = None,
+    observed_generations: Optional[Sequence[str]] = None,
+    observed_tpu7x_two_fn: bool = False,
 ) -> List[str]:
     """Revalidate all effective global and per-device CDI nodes against live host VFIO/iommufd state."""
     confirmed, unverifiable = _verify_spec_against_host_detailed(
@@ -3825,6 +7100,8 @@ def verify_spec_against_host(
         vfio_mode=vfio_mode,
         chip_id_map=chip_id_map,
         observed_domain_bdfs=observed_domain_bdfs,
+        observed_generations=observed_generations,
+        observed_tpu7x_two_fn=observed_tpu7x_two_fn,
     )
     return confirmed + unverifiable
 
@@ -3881,6 +7158,9 @@ def reconcile_cdi_spec(
     chip_id_map: Optional[Dict[str, int]] = None,
     omit_visible_env: bool = False,
     observed_domain_bdfs: Optional[Dict[Tuple[str, Optional[int], str], set[str]]] = None,
+    observed_bdf_generations: Optional[Dict[str, str]] = None,
+    observed_generations: Optional[set[str] | Sequence[str]] = None,
+    observed_tpu7x_two_fn: bool = False,
 ) -> Tuple[bool, str]:
     """Generate, validate, and atomically publish a live CDI spec, invalidating stale files on error."""
     if not isinstance(kind, str) or not _CDI_KIND_RE.match(kind):
@@ -3892,21 +7172,26 @@ def reconcile_cdi_spec(
     if vfio_mode not in VFIO_MODES:
         return False, f"Invalid vfio_mode {vfio_mode!r} (existing spec preserved)"
 
-    # Carry forward boot-observed PCI domain inventory from any existing spec at
-    # `output_path` (and caller-provided sync state) so PCI function hot-unplug /
-    # link-down inside a single-domain host (e.g. v6e-8 dropping to 4 PCI devices)
-    # cannot republish an unverified 4-chip slice or fabricated `2,2,1` bounds.
-    prior_observed: Dict[Tuple[str, Optional[int], str], set[str]] = {
-        k: set(v) for k, v in (observed_domain_bdfs or {}).items()
+    # Keep caller-managed in-memory `sync` observations separate from disk
+    # history so persisted specs without a verified boot-id match never
+    # promote `tpu7x` topology into fresh discovery or host validation.
+    disk_domains, disk_gens, disk_gen_names, disk_two_fn, disk_pos_boot = (
+        _load_disk_same_boot_history(output_path)
+    )
+    caller_observed: _ObservedDomainBdfs = _ObservedDomainBdfs(
+        {k: set(v) for k, v in (observed_domain_bdfs or {}).items()},
+        tpu7x_two_fn=bool(
+            observed_tpu7x_two_fn
+            or getattr(observed_domain_bdfs, "tpu7x_two_fn", False)
+        ),
+    )
+    caller_gens: Dict[str, str] = dict(observed_bdf_generations or {})
+    caller_gen_names: set[str] = {
+        str(g).strip()
+        for g in (observed_generations or ())
+        if isinstance(g, str) and str(g).strip()
     }
-    for d_k, bdfs_s in _load_same_boot_observed_domains(output_path).items():
-        prior_observed.setdefault(d_k, set()).update(bdfs_s)
-    # Persist recovered same-boot PCI inventory into caller-managed sync state
-    # BEFORE discovery can fail and unlink `output_path`, so a failed tick 1
-    # (e.g. 0 VFIO nodes) never erases previously observed endpoints before tick 2.
-    if observed_domain_bdfs is not None:
-        for d_k, bdfs_s in prior_observed.items():
-            observed_domain_bdfs.setdefault(d_k, set()).update(bdfs_s)
+    caller_gen_names.update(g for g in caller_gens.values() if g)
 
     try:
         chips, vfio_container, full_pci_inventory = _discover_tpu_chips_with_inventory(
@@ -3916,11 +7201,50 @@ def reconcile_cdi_spec(
             iommu_dev_path=iommu_dev_path,
             vfio_mode=vfio_mode,
         )
+        live_bridges = _scan_pcie_bridge_roots(sysfs_root)
+        f_disk_doms, f_disk_gens, f_disk_gen_names, f_disk_two_fn = (
+            _filter_disk_history_for_inventory(
+                disk_domains,
+                disk_gens,
+                disk_gen_names,
+                disk_two_fn,
+                disk_pos_boot,
+                full_pci_inventory,
+                chip_id_map=chip_id_map,
+                bridge_bus_to_roots=live_bridges,
+            )
+        )
+        prior_observed: _ObservedDomainBdfs = _ObservedDomainBdfs(
+            {k: set(v) for k, v in caller_observed.items()},
+            tpu7x_two_fn=bool(caller_observed.tpu7x_two_fn or f_disk_two_fn),
+        )
+        for d_k, bdfs_s in f_disk_doms.items():
+            prior_observed.setdefault(d_k, set()).update(bdfs_s)
+        prior_observed_gens: Dict[str, str] = dict(caller_gens)
+        for b_k, g_v in f_disk_gens.items():
+            prior_observed_gens.setdefault(b_k, g_v)
+        prior_observed_gen_names = set(caller_gen_names) | set(f_disk_gen_names)
+        prior_tpu7x_two_fn = bool(caller_observed.tpu7x_two_fn or f_disk_two_fn)
+
         merged_observed = _merge_observed_domain_bdfs(prior_observed, full_pci_inventory)
-        if observed_domain_bdfs is not None:
-            observed_domain_bdfs.clear()
-            for d_k, bdfs_s in merged_observed.items():
-                observed_domain_bdfs[d_k] = set(bdfs_s)
+        merged_observed_gens = dict(prior_observed_gens)
+        merged_observed_gen_names = set(prior_observed_gen_names)
+        verify_observed = _merge_observed_domain_bdfs(caller_observed, full_pci_inventory)
+        verify_gen_names = set(caller_gen_names)
+        if disk_pos_boot:
+            for d_k, bdfs_s in f_disk_doms.items():
+                verify_observed.setdefault(d_k, set()).update(bdfs_s)
+            verify_gen_names.update(f_disk_gen_names)
+        verify_two_fn = bool(caller_observed.tpu7x_two_fn or f_disk_two_fn)
+
+        for inv_c in full_pci_inventory:
+            merged_observed_gens[inv_c.pci_bdf] = inv_c.generation
+            merged_observed_gen_names.add(inv_c.generation)
+            verify_gen_names.add(inv_c.generation)
+        if observed_bdf_generations is not None:
+            observed_bdf_generations.update(merged_observed_gens)
+        if isinstance(observed_generations, set):
+            observed_generations.update(merged_observed_gen_names)
         spec = build_cdi_spec(
             chips,
             vfio_container,
@@ -3932,8 +7256,27 @@ def reconcile_cdi_spec(
             omit_visible_env=omit_visible_env,
             host_pci_inventory=full_pci_inventory,
             observed_domain_bdfs=merged_observed,
-            bridge_bus_to_roots=_scan_pcie_bridge_roots(sysfs_root),
+            observed_bdf_generations=merged_observed_gens,
+            observed_generations=sorted(merged_observed_gen_names),
+            bridge_bus_to_roots=live_bridges,
+            observed_tpu7x_two_fn=prior_tpu7x_two_fn,
         )
+        built_two_fn = bool(
+            prior_tpu7x_two_fn or _extract_observed_tpu7x_two_fn_from_spec(spec)
+        )
+        if isinstance(merged_observed, _ObservedDomainBdfs):
+            merged_observed.tpu7x_two_fn = built_two_fn
+        if isinstance(verify_observed, _ObservedDomainBdfs):
+            verify_observed.tpu7x_two_fn = bool(
+                verify_two_fn or _extract_observed_tpu7x_two_fn_from_spec(spec)
+            )
+        if observed_domain_bdfs is not None:
+            observed_domain_bdfs.clear()
+            for d_k, bdfs_s in merged_observed.items():
+                observed_domain_bdfs[d_k] = set(bdfs_s)
+            if isinstance(observed_domain_bdfs, _ObservedDomainBdfs):
+                observed_domain_bdfs.tpu7x_two_fn = built_two_fn
+        verify_two_fn = bool(verify_two_fn or _extract_observed_tpu7x_two_fn_from_spec(spec))
     except Exception as exc:  # noqa: BLE001
         removed, cleanup_err = _invalidate_spec(output_path)
         suffix = _format_invalidation_suffix(output_path, removed, cleanup_err)
@@ -3949,7 +7292,9 @@ def reconcile_cdi_spec(
                 iommu_dev_path=iommu_dev_path,
                 vfio_mode=vfio_mode,
                 chip_id_map=chip_id_map,
-                observed_domain_bdfs=merged_observed,
+                observed_domain_bdfs=verify_observed,
+                observed_generations=sorted(verify_gen_names),
+                observed_tpu7x_two_fn=verify_two_fn,
             )
         )
     if errors:
@@ -4354,11 +7699,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             return 1
 
-        prior_gen_observed: Dict[Tuple[str, Optional[int], str], set[str]] = (
-            _load_same_boot_observed_domains(args.output)
-            if not args.stdout and not args.allow_missing_vfio
-            else {}
-        )
+        if not args.stdout and not args.allow_missing_vfio:
+            (
+                disk_gen_observed,
+                disk_gen_observed_gens,
+                disk_gen_observed_names,
+                disk_gen_tpu7x_two_fn,
+                disk_gen_pos_boot,
+            ) = _load_disk_same_boot_history(args.output)
+        else:
+            disk_gen_observed = {}
+            disk_gen_observed_gens = {}
+            disk_gen_observed_names = set()
+            disk_gen_tpu7x_two_fn = False
+            disk_gen_pos_boot = False
         try:
             chips, vfio_container, full_pci_inventory = _discover_tpu_chips_with_inventory(
                 sysfs_root=args.sysfs_root,
@@ -4367,9 +7721,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 iommu_dev_path=args.iommu_dev,
                 vfio_mode=args.vfio_mode,
             )
+            gen_bridges = _scan_pcie_bridge_roots(args.sysfs_root)
+            (
+                prior_gen_observed,
+                prior_gen_observed_gens,
+                prior_gen_observed_gen_names,
+                prior_gen_tpu7x_two_fn,
+            ) = _filter_disk_history_for_inventory(
+                disk_gen_observed,
+                disk_gen_observed_gens,
+                disk_gen_observed_names,
+                disk_gen_tpu7x_two_fn,
+                disk_gen_pos_boot,
+                full_pci_inventory,
+                chip_id_map=parsed_chip_map,
+                bridge_bus_to_roots=gen_bridges,
+            )
             merged_gen_observed = _merge_observed_domain_bdfs(
                 prior_gen_observed, full_pci_inventory
             )
+            merged_gen_observed_gens = dict(prior_gen_observed_gens)
+            merged_gen_observed_gen_names = set(prior_gen_observed_gen_names)
+            for inv_c in full_pci_inventory:
+                merged_gen_observed_gens[inv_c.pci_bdf] = inv_c.generation
+                merged_gen_observed_gen_names.add(inv_c.generation)
             spec = build_cdi_spec(
                 chips,
                 vfio_container,
@@ -4381,7 +7756,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 omit_visible_env=args.omit_visible_env,
                 host_pci_inventory=full_pci_inventory,
                 observed_domain_bdfs=merged_gen_observed,
-                bridge_bus_to_roots=_scan_pcie_bridge_roots(args.sysfs_root),
+                observed_bdf_generations=merged_gen_observed_gens,
+                observed_generations=sorted(merged_gen_observed_gen_names),
+                bridge_bus_to_roots=gen_bridges,
+                observed_tpu7x_two_fn=prior_gen_tpu7x_two_fn,
             )
         except Exception as exc:  # noqa: BLE001
             if not args.stdout and not args.allow_missing_vfio:
@@ -4405,6 +7783,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         vfio_mode=args.vfio_mode,
                         chip_id_map=parsed_chip_map,
                         observed_domain_bdfs=merged_gen_observed,
+                        observed_generations=sorted(merged_gen_observed_gen_names),
+                        observed_tpu7x_two_fn=prior_gen_tpu7x_two_fn,
                     )
                 )
             if errors:
@@ -4559,8 +7939,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         last_msg = ""
         interval = max(1.0, float(args.interval))
-        sync_observed_domains: Dict[Tuple[str, Optional[int], str], set[str]] = (
-            _load_same_boot_observed_domains(args.output)
+        (
+            sync_doms_raw,
+            sync_observed_gens,
+            sync_observed_gen_names,
+            sync_two_fn,
+            _sync_pos_boot,
+        ) = _load_disk_same_boot_history(args.output)
+        sync_observed_domains = _ObservedDomainBdfs(
+            {k: set(v) for k, v in sync_doms_raw.items()},
+            tpu7x_two_fn=sync_two_fn,
         )
         while not stop_requested:
             tick_chip_map = parsed_chip_map
@@ -4602,6 +7990,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     chip_id_map=tick_chip_map,
                     omit_visible_env=args.omit_visible_env,
                     observed_domain_bdfs=sync_observed_domains,
+                    observed_bdf_generations=sync_observed_gens,
+                    observed_generations=sync_observed_gen_names,
                 )
             except Exception as exc:  # noqa: BLE001
                 removed, cleanup_err = _invalidate_spec(args.output)

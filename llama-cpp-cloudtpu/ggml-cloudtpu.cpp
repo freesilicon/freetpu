@@ -40,7 +40,7 @@ struct cloudtpu_env_config {
     int mock_devices = 1;
     cloudtpu::MockTopologyProfile mock_profile = cloudtpu::MockTopologyProfile::AUTO;
     bool mock_scramble_device_order = false;
-    int spmd_chips = 1;       // 1 = default per-chip devices, 0 = opt-in auto (all rt.device_count()), >1 = explicit SPMD chip count
+    std::string spmd_chips_raw;  // empty = default per-chip (1), "auto" = all, or positive int
     int spmd_min_rows = 256;  // Minimum weight rows/cols to shard across SPMD chips
     int max_fuse_ops = 4096;  // Max ops per fused StableHLO subgraph
     int verbose = 0;
@@ -87,15 +87,8 @@ static cloudtpu_env_config load_env_config() {
     if (const char* v = std::getenv("CLOUDTPU_MOCK_SCRAMBLE_ORDER")) {
         cfg.mock_scramble_device_order = (std::atoi(v) != 0);
     }
-    if (const char* v = std::getenv("CLOUDTPU_SPMD_CHIPS")) {
-        if (std::strcmp(v, "auto") == 0 || std::strcmp(v, "AUTO") == 0) {
-            cfg.spmd_chips = 0;
-        } else {
-            const int parsed = std::atoi(v);
-            if (parsed >= 1) {
-                cfg.spmd_chips = parsed;
-            }
-        }
+    if (const char* v = std::getenv("CLOUDTPU_SPMD_CHIPS"); v && *v != '\0') {
+        cfg.spmd_chips_raw = v;
     }
     if (const char* v = std::getenv("CLOUDTPU_SPMD_MIN_ROWS")) {
         const int parsed = std::atoi(v);
@@ -210,26 +203,9 @@ static cloudtpu_env_config load_env_config() {
 }
 
 static int resolve_spmd_chips(const cloudtpu_env_config& env, const cloudtpu::PjrtRuntime& rt) {
-    const int avail = rt.device_count();
-    if (avail <= 0) {
-        throw std::runtime_error("no PJRT devices available");
-    }
-    if (env.spmd_chips <= 0) {
-        // Explicit CLOUDTPU_SPMD_CHIPS=auto uses all available chips (up to 16).
-        return std::min(avail, 16);
-    }
-    if (env.spmd_chips > 16) {
-        throw std::runtime_error(
-            "CLOUDTPU_SPMD_CHIPS=" + std::to_string(env.spmd_chips) +
-            " exceeds supported SPMD maximum (16); available PJRT devices=" +
-            std::to_string(avail));
-    }
-    if (env.spmd_chips > avail) {
-        throw std::runtime_error(
-            "CLOUDTPU_SPMD_CHIPS=" + std::to_string(env.spmd_chips) +
-            " exceeds available PJRT devices (" + std::to_string(avail) + ")");
-    }
-    return env.spmd_chips;
+    return cloudtpu::resolve_spmd_chips_spec(
+        env.spmd_chips_raw.empty() ? nullptr : env.spmd_chips_raw.c_str(),
+        rt.device_count());
 }
 
 struct cloudtpu_hot_env_cache {
@@ -5858,7 +5834,6 @@ ggml_backend_t ggml_backend_cloudtpu_init_device(int device_index) {
     ctx->device_index = dc->device_index;
     ctx->spmd_chips = spmd;
     ctx->env = env;
-    ctx->env.spmd_chips = spmd;
 
     if (env.verbose > 0) {
         const auto& info = rt.device_info(dc->device_index);

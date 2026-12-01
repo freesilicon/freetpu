@@ -3,19 +3,20 @@
 #include "ot_vliw.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <dirent.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
 #ifdef __linux__
-#include <dirent.h>
-#include <fcntl.h>
 #include <linux/vfio.h>
 #include <sys/ioctl.h>
 #endif
@@ -24,11 +25,199 @@ namespace ot {
 
 bool parse_hex_u64(const std::string& text, uint64_t* out) {
   if (!out || text.empty()) return false;
+  const char* p = text.c_str();
+  while (*p != '\0' && std::isspace(static_cast<unsigned char>(*p))) ++p;
+  if (*p == '\0' || *p == '-' || *p == '+') return false;
   char* end = nullptr;
   errno = 0;
-  unsigned long long v = std::strtoull(text.c_str(), &end, 0);
-  if (errno != 0 || end == text.c_str() || (end && *end != '\0')) return false;
+  unsigned long long v = std::strtoull(p, &end, 0);
+  if (errno != 0 || end == p) return false;
+  while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) ++end;
+  if (*end != '\0') return false;
   *out = static_cast<uint64_t>(v);
+  return true;
+}
+
+bool parse_mock_device_id(const char* raw, uint16_t* out) {
+  if (!raw || !out || raw[0] == '\0') return false;
+  uint64_t parsed = 0;
+  if (!parse_hex_u64(raw, &parsed) || parsed == 0 || parsed > 0xffffULL) return false;
+  *out = static_cast<uint16_t>(parsed);
+  return true;
+}
+
+bool resolve_mock_profile(MockProfileSpec* out, std::string* err) {
+  if (!out) return false;
+  *out = MockProfileSpec{};
+  auto parse_mock_chip_env = [](const char* s) -> ot_chip_gen_t {
+    if (!s || !s[0]) return OT_CHIP_UNKNOWN;
+    if (std::strcmp(s, "tpu7x") == 0 || std::strcmp(s, "ironwood") == 0 ||
+        std::strcmp(s, "v7x") == 0) {
+      return OT_CHIP_TPU7X;
+    }
+    if (std::strcmp(s, "v6e") == 0 || std::strcmp(s, "trillium") == 0) {
+      return OT_CHIP_V6E;
+    }
+    if (std::strcmp(s, "v5e") == 0 || std::strcmp(s, "v5lite") == 0) {
+      return OT_CHIP_V5E;
+    }
+    return OT_CHIP_UNKNOWN;
+  };
+
+  bool has_topo_env = false;
+  bool has_named_topo = false;
+  bool single_fn_only = false;
+  bool two_fn_topo = false;
+  bool is_tpu7x_4t_family = false;
+  bool is_tpu7x_1t = false;
+  ot_chip_gen_t topo_gen = OT_CHIP_UNKNOWN;
+  uint16_t topo_did = 0x0063u;
+  size_t pci_funcs = 1;
+  size_t chiplets_per_func = 1;
+
+  if (const char* topo_env = std::getenv("OPENTPU_MOCK_TOPOLOGY")) {
+    if (topo_env[0] != '\0') {
+      has_topo_env = true;
+      if (std::strcmp(topo_env, "tpu7x-1t") == 0 || std::strcmp(topo_env, "tpu7x_1t") == 0) {
+        has_named_topo = true;
+        is_tpu7x_1t = true;
+        topo_gen = OT_CHIP_TPU7X;
+        topo_did = 0x0075u;
+        pci_funcs = 1;
+        chiplets_per_func = 2;
+      } else if (std::strcmp(topo_env, "tpu7x-4t-2fn") == 0 ||
+                 std::strcmp(topo_env, "tpu7x_4t_2fn") == 0) {
+        has_named_topo = true;
+        two_fn_topo = true;
+        is_tpu7x_4t_family = true;
+        topo_gen = OT_CHIP_TPU7X;
+        topo_did = 0x0076u;
+        pci_funcs = 8;
+        chiplets_per_func = 1;
+      } else if (std::strcmp(topo_env, "tpu7x-4t") == 0 || std::strcmp(topo_env, "tpu7x_4t") == 0 ||
+                 std::strcmp(topo_env, "tpu7x-4t-single") == 0 ||
+                 std::strcmp(topo_env, "tpu7x_4t_single") == 0) {
+        has_named_topo = true;
+        is_tpu7x_4t_family = true;
+        single_fn_only = (std::strcmp(topo_env, "tpu7x-4t-single") == 0 ||
+                          std::strcmp(topo_env, "tpu7x_4t_single") == 0);
+        topo_gen = OT_CHIP_TPU7X;
+        topo_did = 0x0075u;
+        pci_funcs = 4;
+        chiplets_per_func = 2;
+      } else if (std::strcmp(topo_env, "v6e-8") == 0 || std::strcmp(topo_env, "v6e_8") == 0) {
+        has_named_topo = true;
+        topo_gen = OT_CHIP_V6E;
+        topo_did = 0x006fu;
+        pci_funcs = 8;
+        chiplets_per_func = 1;
+      } else if (std::strcmp(topo_env, "v5e-1") == 0 || std::strcmp(topo_env, "v5e_1") == 0) {
+        has_named_topo = true;
+        topo_gen = OT_CHIP_V5E;
+        topo_did = 0x0063u;
+        pci_funcs = 1;
+        chiplets_per_func = 1;
+      }
+    }
+  }
+
+  bool has_did_env = false;
+  bool did_parsed_ok = false;
+  bool did_supported = false;
+  uint16_t env_did = 0;
+  ot_chip_gen_t did_gen = OT_CHIP_UNKNOWN;
+  if (const char* did_env = std::getenv("OPENTPU_MOCK_DEVICE_ID")) {
+    if (did_env[0] != '\0') {
+      has_did_env = true;
+      if (parse_mock_device_id(did_env, &env_did)) {
+        did_parsed_ok = true;
+        ot_device_geometry_t did_geom = {};
+        if (chip_geometry_for_device_id(env_did, &did_geom) &&
+            did_geom.chip_gen != OT_CHIP_UNKNOWN) {
+          did_supported = true;
+          did_gen = static_cast<ot_chip_gen_t>(did_geom.chip_gen);
+        }
+      }
+    }
+  }
+
+  bool has_chip_env = false;
+  ot_chip_gen_t chip_gen = OT_CHIP_UNKNOWN;
+  if (const char* chip_env = std::getenv("OPENTPU_MOCK_CHIP")) {
+    if (chip_env[0] != '\0') {
+      has_chip_env = true;
+      chip_gen = parse_mock_chip_env(chip_env);
+    }
+  }
+
+  if (has_topo_env && !has_named_topo) {
+    if (err) *err = "unrecognized OPENTPU_MOCK_TOPOLOGY value";
+    return false;
+  }
+  if (has_chip_env && chip_gen == OT_CHIP_UNKNOWN) {
+    if (err) *err = "unrecognized OPENTPU_MOCK_CHIP value";
+    return false;
+  }
+  if (has_did_env && !did_parsed_ok) {
+    if (err) *err = "invalid OPENTPU_MOCK_DEVICE_ID value";
+    return false;
+  }
+  if (has_did_env && !did_supported) {
+    if (err) *err = "unsupported OPENTPU_MOCK_DEVICE_ID value";
+    return false;
+  }
+  if (has_named_topo && has_did_env && did_gen != topo_gen) {
+    if (err) *err = "OPENTPU_MOCK_TOPOLOGY conflicts with OPENTPU_MOCK_DEVICE_ID chip generation";
+    return false;
+  }
+  if (has_named_topo && has_chip_env && chip_gen != topo_gen) {
+    if (err) *err = "OPENTPU_MOCK_TOPOLOGY conflicts with OPENTPU_MOCK_CHIP chip generation";
+    return false;
+  }
+  if (has_did_env && has_chip_env &&
+      (did_gen == OT_CHIP_UNKNOWN || chip_gen == OT_CHIP_UNKNOWN || did_gen != chip_gen)) {
+    if (err) *err = "OPENTPU_MOCK_DEVICE_ID conflicts with OPENTPU_MOCK_CHIP chip generation";
+    return false;
+  }
+  if (single_fn_only && has_did_env && env_did == 0x0076u) {
+    if (err) *err = "OPENTPU_MOCK_TOPOLOGY=tpu7x-4t-single conflicts with 2-fn device ID 0x0076";
+    return false;
+  }
+
+  uint16_t mock_did = 0x0063u;
+  if (has_did_env && did_parsed_ok) {
+    mock_did = env_did;
+  } else if (has_named_topo) {
+    mock_did = topo_did;
+  } else if (has_chip_env) {
+    if (chip_gen == OT_CHIP_TPU7X) mock_did = 0x0075u;
+    else if (chip_gen == OT_CHIP_V6E) mock_did = 0x006fu;
+    else mock_did = 0x0063u;
+  }
+
+  ot_device_geometry_t mock_geom = {};
+  (void)chip_geometry_for_device_id(mock_did, &mock_geom);
+  if (mock_did == 0x0076u) {
+    two_fn_topo = true;
+    if (is_tpu7x_4t_family) {
+      pci_funcs = 8;
+      chiplets_per_func = 1;
+    } else if (is_tpu7x_1t || !has_named_topo) {
+      pci_funcs = 2;
+      chiplets_per_func = 1;
+    }
+  } else if (!has_named_topo) {
+    chiplets_per_func =
+        mock_geom.logical_chiplets_per_pci_func > 0 ? mock_geom.logical_chiplets_per_pci_func : 1u;
+  }
+
+  out->device_id = mock_did;
+  out->chip_gen = static_cast<ot_chip_gen_t>(mock_geom.chip_gen);
+  out->pci_funcs = pci_funcs;
+  out->chiplets_per_func = chiplets_per_func;
+  out->is_tpu7x_two_fn = two_fn_topo;
+  out->has_named_topo = has_named_topo;
+  out->single_fn_only = single_fn_only;
   return true;
 }
 
@@ -407,12 +596,49 @@ bool VfioTransport::register_fork_cleanup(std::string* err) {
   return true;
 }
 
+static std::string sysfs_read_line(const std::string& path) {
+  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return "";
+  char buf[256];
+  ssize_t n = ::read(fd, buf, sizeof(buf));
+  ::close(fd);
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf)) return "";
+  if (std::memchr(buf, '\0', static_cast<size_t>(n)) != nullptr) return "";
+  buf[n] = '\0';
+  std::string s(buf);
+  while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) {
+    s.pop_back();
+  }
+  return s;
+}
+
+static std::string sysfs_read_link_base(const std::string& path) {
+  char buf[512];
+  ssize_t n = ::readlink(path.c_str(), buf, sizeof(buf) - 1);
+  if (n <= 0) return "";
+  buf[n] = '\0';
+  std::string s(buf);
+  auto pos = s.rfind('/');
+  return (pos == std::string::npos) ? s : s.substr(pos + 1);
+}
+
+static bool is_supported_vfio_device_id(uint16_t device_id) {
+  // Only TPU v5e (0x1ae0:0x0063) has a validated VFIO ring/DMA transport.
+  // Documented TPU v6e (0x1ae0:0x006f) is rejected until its transport is validated.
+  return device_id == 0x0063u;
+}
+
+static bool is_tpu_accelerator_pci_class(uint64_t cls) {
+  const uint64_t base_cls = (cls >> 16) & 0xffULL;
+  return base_cls == 0xffULL || base_cls == 0x12ULL || base_cls == 0x0bULL || base_cls == 0x08ULL;
+}
+
 #ifdef __linux__
 static inline void dma_wmb() {
 #if defined(__aarch64__)
   asm volatile("dsb oshst" ::: "memory");
 #elif defined(__arm__)
-  asm volatile("dsb ost" ::: "memory");
+  asm volatile("dsb oshst" ::: "memory");
 #elif defined(__x86_64__) || defined(__i386__)
   asm volatile("sfence" ::: "memory");
 #else
@@ -430,37 +656,6 @@ static inline void dma_rmb() {
 #else
   __atomic_thread_fence(__ATOMIC_ACQUIRE);
 #endif
-}
-
-static bool is_supported_vfio_device_id(uint16_t device_id) {
-  // Only TPU v5e (0x1ae0:0x0063) has a validated VFIO ring/DMA transport.
-  // Documented TPU v6e (0x1ae0:0x006f) is rejected until its transport is validated.
-  return device_id == 0x0063u;
-}
-
-static std::string sysfs_read_line(const std::string& path) {
-  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return "";
-  char buf[256];
-  ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
-  ::close(fd);
-  if (n <= 0) return "";
-  buf[n] = '\0';
-  std::string s(buf);
-  while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) {
-    s.pop_back();
-  }
-  return s;
-}
-
-static std::string sysfs_read_link_base(const std::string& path) {
-  char buf[512];
-  ssize_t n = ::readlink(path.c_str(), buf, sizeof(buf) - 1);
-  if (n <= 0) return "";
-  buf[n] = '\0';
-  std::string s(buf);
-  auto pos = s.rfind('/');
-  return (pos == std::string::npos) ? s : s.substr(pos + 1);
 }
 
 static void read_sysfs_pci_bars(const std::string& res_path,
@@ -538,12 +733,26 @@ bool enumerate_linux_tpus(std::vector<PciDiscoveryEntry>* out, std::string* err)
 }
 
 static bool discover_linux_tpu(const char* preferred_bdf, PciDiscoveryEntry* out, std::string* err) {
-  DIR* dir = ::opendir("/sys/bus/pci/devices");
+  return discover_vfio_tpu_in_sysfs("/sys/bus/pci/devices", preferred_bdf, out, err);
+}
+#else
+bool enumerate_linux_tpus(std::vector<PciDiscoveryEntry>* out, std::string* err) {
+  if (out) out->clear();
+  if (err) *err = "Linux sysfs enumeration unavailable on this host";
+  return false;
+}
+#endif
+
+bool discover_vfio_tpu_in_sysfs(const char* sysfs_pci_root, const char* preferred_bdf,
+                                PciDiscoveryEntry* out, std::string* err) {
+  if (!out || !sysfs_pci_root || sysfs_pci_root[0] == '\0') return false;
+  DIR* dir = ::opendir(sysfs_pci_root);
   if (!dir) {
-    if (err) *err = "Failed to open /sys/bus/pci/devices";
+    if (err) *err = std::string("Failed to open ") + sysfs_pci_root + ": " + std::strerror(errno);
     return false;
   }
 
+  const std::string root_str(sysfs_pci_root);
   bool found = false;
   struct dirent* ent = nullptr;
   while ((ent = ::readdir(dir)) != nullptr) {
@@ -552,7 +761,7 @@ static bool discover_linux_tpu(const char* preferred_bdf, PciDiscoveryEntry* out
     if (preferred_bdf && preferred_bdf[0] != '\0' && bdf != preferred_bdf) {
       continue;
     }
-    std::string base = "/sys/bus/pci/devices/" + bdf;
+    std::string base = root_str + "/" + bdf;
     uint64_t vid = 0, did = 0, cls = 0;
     parse_hex_u64(sysfs_read_line(base + "/vendor"), &vid);
     parse_hex_u64(sysfs_read_line(base + "/device"), &did);
@@ -560,18 +769,21 @@ static bool discover_linux_tpu(const char* preferred_bdf, PciDiscoveryEntry* out
     std::string drv = sysfs_read_link_base(base + "/driver");
     std::string grp_str = sysfs_read_link_base(base + "/iommu_group");
 
-    if (drv == "vfio-pci" && vid == 0x1ae0ULL && cls == 0xff0000ULL && !grp_str.empty()) {
+    if (drv == "vfio-pci" && vid == 0x1ae0ULL && is_tpu_accelerator_pci_class(cls) &&
+        !grp_str.empty()) {
       char* end = nullptr;
       errno = 0;
       unsigned long grp_val = std::strtoul(grp_str.c_str(), &end, 10);
       if (errno != 0 || end == grp_str.c_str() || *end != '\0') continue;
-      if (!is_supported_vfio_device_id(static_cast<uint16_t>(did))) {
+      if (!is_supported_vfio_device_id(static_cast<uint16_t>(did)) || cls != 0xff0000ULL) {
         if (preferred_bdf && preferred_bdf[0] != '\0') {
           if (err) {
-            char msg[160];
-            std::snprintf(msg, sizeof(msg),
-                          "Unsupported TPU PCI device %s (0x%04x:0x%04x); only validated v5e (0x1ae0:0x0063) is supported",
-                          bdf.c_str(), static_cast<unsigned>(vid), static_cast<unsigned>(did));
+            char msg[192];
+            std::snprintf(
+                msg, sizeof(msg),
+                "Unsupported TPU PCI device %s (0x%04x:0x%04x class=0x%06x); only validated v5e (0x1ae0:0x0063 class=0xff0000) is supported",
+                bdf.c_str(), static_cast<unsigned>(vid),
+                static_cast<unsigned>(did), static_cast<unsigned>(cls));
             *err = msg;
           }
           ::closedir(dir);
@@ -596,12 +808,123 @@ static bool discover_linux_tpu(const char* preferred_bdf, PciDiscoveryEntry* out
   }
   return found;
 }
-#else
-bool enumerate_linux_tpus(std::vector<PciDiscoveryEntry>* out, std::string* err) {
-  if (out) out->clear();
-  if (err) *err = "Linux sysfs enumeration unavailable on this host";
+
+static bool parse_sysfs_chip_id_u16(const std::string& raw, int64_t* out) {
+  if (!out || raw.empty()) return false;
+  auto is_trim = [](unsigned char ch) -> bool {
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+  };
+  size_t pos = 0;
+  const size_t n = raw.size();
+  while (pos < n && is_trim(static_cast<unsigned char>(raw[pos]))) ++pos;
+  const size_t dstart = pos;
+  unsigned long long cid_val = 0;
+  while (pos < n && raw[pos] >= '0' && raw[pos] <= '9') {
+    cid_val = cid_val * 10ULL + static_cast<unsigned long long>(raw[pos] - '0');
+    if (cid_val > 65535ULL) return false;
+    ++pos;
+  }
+  const size_t digits = pos - dstart;
+  if (digits == 0 || digits > 5) return false;
+  while (pos < n && is_trim(static_cast<unsigned char>(raw[pos]))) ++pos;
+  if (pos != n) return false;
+  *out = static_cast<int64_t>(cid_val);
+  return true;
+}
+
+bool probe_tpu7x_two_fn_layout_from_sysfs(const char* sysfs_pci_root) {
+  if (!sysfs_pci_root || sysfs_pci_root[0] == '\0') return false;
+  DIR* dir = ::opendir(sysfs_pci_root);
+  if (!dir) return false;
+  struct Entry {
+    std::string bdf;
+    std::string slot;
+    std::string dom_key;
+    int64_t chip_id = -1;
+  };
+  std::vector<Entry> entries;
+  struct dirent* ent = nullptr;
+  while ((ent = ::readdir(dir)) != nullptr) {
+    if (ent->d_name[0] == '.') continue;
+    const std::string bdf(ent->d_name);
+    const std::string base = std::string(sysfs_pci_root) + "/" + bdf;
+    uint64_t vid = 0;
+    uint64_t did = 0;
+    if (!parse_hex_u64(sysfs_read_line(base + "/vendor"), &vid) || vid != 0x1ae0ULL) continue;
+    if (!parse_hex_u64(sysfs_read_line(base + "/device"), &did)) continue;
+    if (did != 0x0075ULL && did != 0x0076ULL) continue;
+    if (did == 0x0076ULL ||
+        (bdf.size() >= 2 && bdf[bdf.size() - 2] == '.' && bdf.back() != '0')) {
+      ::closedir(dir);
+      return true;
+    }
+    Entry e;
+    e.bdf = bdf;
+    const size_t dot = bdf.rfind('.');
+    e.slot = (dot != std::string::npos) ? bdf.substr(0, dot) : bdf;
+
+    // Resolve PCIe root complex from canonical sysfs path (/sys/devices/pciXXXX:XX/...).
+    std::string root;
+    char resolved_buf[4096] = {};
+    if (::realpath(base.c_str(), resolved_buf)) {
+      std::string rp(resolved_buf);
+      size_t pos = 0;
+      while (pos < rp.size()) {
+        size_t next = rp.find('/', pos);
+        std::string comp = (next == std::string::npos) ? rp.substr(pos) : rp.substr(pos, next - pos);
+        if (comp.size() == 10 && comp.compare(0, 3, "pci") == 0 && comp[7] == ':') {
+          root = comp.substr(3);
+          break;
+        }
+        if (next == std::string::npos) break;
+        pos = next + 1;
+      }
+    }
+    if (root.empty()) {
+      const size_t c1 = bdf.find(':');
+      const size_t c2 = (c1 != std::string::npos) ? bdf.find(':', c1 + 1) : std::string::npos;
+      root = (c2 != std::string::npos) ? bdf.substr(0, c2) : bdf;
+    }
+
+    std::string numa_str = sysfs_read_line(base + "/numa_node");
+    std::string numa_key = "pcie";
+    if (!numa_str.empty()) {
+      char* nend = nullptr;
+      errno = 0;
+      long nval = std::strtol(numa_str.c_str(), &nend, 10);
+      if (errno == 0 && nend != numa_str.c_str() && *nend == '\0' && nval >= 0 && nval <= 65535L) {
+        numa_key = "numa:" + std::to_string(nval);
+      }
+    }
+    e.dom_key = numa_key + "|" + root;
+
+    int64_t cid_val = -1;
+    if (parse_sysfs_chip_id_u16(sysfs_read_line(base + "/chip_id"), &cid_val)) {
+      e.chip_id = cid_val;
+    }
+    entries.push_back(std::move(e));
+  }
+  ::closedir(dir);
+
+  if (entries.size() > 4u) return true;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    for (size_t j = i + 1; j < entries.size(); ++j) {
+      if (entries[i].slot == entries[j].slot) return true;
+      if (entries[i].chip_id >= 0 && entries[i].chip_id == entries[j].chip_id &&
+          entries[i].dom_key == entries[j].dom_key) {
+        return true;
+      }
+    }
+  }
   return false;
 }
+
+#ifdef __linux__
+bool probe_linux_tpu7x_two_fn_layout() {
+  return probe_tpu7x_two_fn_layout_from_sysfs("/sys/bus/pci/devices");
+}
+#else
+bool probe_linux_tpu7x_two_fn_layout() { return false; }
 #endif
 
 bool VfioTransport::is_owner_process() const {
@@ -617,39 +940,21 @@ bool VfioTransport::open_device(const ot_config_t& cfg, ot_device_info_t* info, 
 
   if (cfg.mock_mode) {
     is_mock = true;
-    uint16_t mock_did = 0x0063u;
-    const char* did_env = std::getenv("OPENTPU_MOCK_DEVICE_ID");
-    if (did_env && did_env[0] != '\0') {
-      uint64_t parsed = 0;
-      if (parse_hex_u64(did_env, &parsed) && parsed <= 0xffffULL) {
-        mock_did = static_cast<uint16_t>(parsed);
-      }
-    } else if (const char* topo_env = std::getenv("OPENTPU_MOCK_TOPOLOGY")) {
-      if (std::strcmp(topo_env, "tpu7x-1t") == 0 || std::strcmp(topo_env, "tpu7x_1t") == 0 ||
-          std::strcmp(topo_env, "tpu7x-4t") == 0 || std::strcmp(topo_env, "tpu7x_4t") == 0 ||
-          std::strcmp(topo_env, "tpu7x-4t-single") == 0 ||
-          std::strcmp(topo_env, "tpu7x_4t_single") == 0) {
-        mock_did = 0x0075u;
-      } else if (std::strcmp(topo_env, "v6e-8") == 0 || std::strcmp(topo_env, "v6e_8") == 0) {
-        mock_did = 0x006fu;
-      } else if (std::strcmp(topo_env, "v5e-1") == 0 || std::strcmp(topo_env, "v5e_1") == 0) {
-        mock_did = 0x0063u;
-      } else if (const char* chip_env = std::getenv("OPENTPU_MOCK_CHIP")) {
-        if (std::strcmp(chip_env, "tpu7x") == 0 || std::strcmp(chip_env, "ironwood") == 0 ||
-            std::strcmp(chip_env, "v7x") == 0) {
-          mock_did = 0x0075u;
-        } else if (std::strcmp(chip_env, "v6e") == 0 || std::strcmp(chip_env, "trillium") == 0) {
-          mock_did = 0x006fu;
-        }
-      }
-    } else if (const char* chip_env = std::getenv("OPENTPU_MOCK_CHIP")) {
-      if (std::strcmp(chip_env, "tpu7x") == 0 || std::strcmp(chip_env, "ironwood") == 0 ||
-          std::strcmp(chip_env, "v7x") == 0) {
-        mock_did = 0x0075u;
-      } else if (std::strcmp(chip_env, "v6e") == 0 || std::strcmp(chip_env, "trillium") == 0) {
-        mock_did = 0x006fu;
-      }
+    MockProfileSpec mock_spec = {};
+    if (!resolve_mock_profile(&mock_spec, err)) {
+      return false;
     }
+    const char* req_bdf = (cfg.bdf && cfg.bdf[0]) ? cfg.bdf : "0000:00:05.0";
+    const size_t req_len = std::strlen(req_bdf);
+    const bool req_non_zero_fn =
+        req_len >= 2 && req_bdf[req_len - 2] == '.' && req_bdf[req_len - 1] != '0';
+    if (mock_spec.single_fn_only && req_non_zero_fn) {
+      if (err) {
+        *err = "OPENTPU_MOCK_TOPOLOGY=tpu7x-4t-single conflicts with non-zero PCI function BDF";
+      }
+      return false;
+    }
+    uint16_t mock_did = mock_spec.device_id;
     ot_device_geometry_t geom = {};
     (void)chip_geometry_for_device_id(mock_did, &geom);
 

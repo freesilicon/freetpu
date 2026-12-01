@@ -17,7 +17,8 @@ Usage: 02_libopentpu_vfio_probe.sh [--out-dir DIR] [--live-vfio] [--dry-run] [--
 Verifies libopentpu clean-room build, multi-gen HAL geometry, and MAPS_LIBTPU=0 / MAPS_LIBPYTHON=0 capture.
 Live /dev/vfio/* device probing requires explicit --live-vfio on Linux and only accepts either:
   - PASS with MAPS_LIBTPU=0 and MAPS_LIBPYTHON=0 verified, or
-  - Explicit pre-reset refusal ("Refusing to reset/program unsupported VFIO PCI device")
+  - Explicit pre-open/pre-reset refusal ("Unsupported TPU PCI device" or
+    "Refusing to reset/program unsupported VFIO PCI device")
     with MAPS_LIBTPU=0 and MAPS_LIBPYTHON=0 verified.
 EOF
 }
@@ -122,7 +123,8 @@ if [[ "${MOCK_MODE}" -eq 1 || "${LIVE_VFIO}" -eq 0 || ( "$(uname -s)" != "Linux"
   exit 0
 fi
 
-first_vfio_tpu_bdf=""
+first_vfio_0xff_bdf=""
+first_vfio_accel_bdf=""
 for dev_path in "${PCI_SYSFS_DIR}"/*; do
   [[ -r "${dev_path}/vendor" && -L "${dev_path}/driver" ]] || continue
   vid="$(tr '[:upper:]' '[:lower:]' < "${dev_path}/vendor" 2>/dev/null || true)"
@@ -134,10 +136,15 @@ for dev_path in "${PCI_SYSFS_DIR}"/*; do
     *) continue ;;
   esac
   if [[ "${vid}" == "0x1ae0" && "${drv}" == "vfio-pci" ]]; then
-    first_vfio_tpu_bdf="$(basename "${dev_path}")"
-    break
+    cand_bdf="$(basename "${dev_path}")"
+    if [[ "${cls}" == "0xff0000" && -z "${first_vfio_0xff_bdf}" ]]; then
+      first_vfio_0xff_bdf="${cand_bdf}"
+    elif [[ -z "${first_vfio_accel_bdf}" ]]; then
+      first_vfio_accel_bdf="${cand_bdf}"
+    fi
   fi
 done
+first_vfio_tpu_bdf="${first_vfio_0xff_bdf:-${first_vfio_accel_bdf}}"
 
 probe_cmd=("${SMOKE_BIN}")
 if [[ -n "${first_vfio_tpu_bdf}" ]]; then
@@ -156,7 +163,10 @@ fi
 
 if [[ "${probe_rc}" -eq 0 ]]; then
   log "LIVE_VFIO_PROBE_STATUS=PASS"
-elif [[ "${probe_rc}" -eq 1 ]] && printf '%s\n' "${probe_out}" | grep -Fq "Refusing to reset/program unsupported VFIO PCI device"; then
+elif [[ "${probe_rc}" -eq 1 ]] && (
+  printf '%s\n' "${probe_out}" | grep -Eq 'Unsupported TPU PCI device .*only validated' ||
+  printf '%s\n' "${probe_out}" | grep -Fq "Refusing to reset/program unsupported VFIO PCI device"
+); then
   log "LIVE_VFIO_PROBE_STATUS=EXPECTED_UNVALIDATED_DEVICE_REFUSAL (exit=${probe_rc})"
 else
   log "LIVE_VFIO_PROBE_STATUS=UNEXPECTED_FAILURE (exit=${probe_rc})"

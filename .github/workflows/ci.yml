@@ -56,6 +56,12 @@ jobs:
           CLOUDTPU_MOCK=1 "$LLAMA_BUILD/bin/test-backend-ops" test -b CLOUDTPU -o ADD
           CLOUDTPU_MOCK=1 "$LLAMA_BUILD/bin/test-backend-ops" test -b CLOUDTPU -o RMS_NORM
           CLOUDTPU_MOCK=1 "$LLAMA_BUILD/bin/test-backend-ops" test -b CLOUDTPU -o SCALE
+          for bad_spmd in 1x 9 17; do
+            if CLOUDTPU_MOCK=1 CLOUDTPU_MOCK_PROFILE=tpu7x-4t CLOUDTPU_MOCK_DEVICES=8 CLOUDTPU_SPMD_CHIPS="$bad_spmd" "$LLAMA_BUILD/bin/test-backend-ops" test -b CLOUDTPU -o ADD; then
+              echo "ERROR: test-backend-ops unexpectedly accepted CLOUDTPU_SPMD_CHIPS=$bad_spmd" >&2
+              exit 1
+            fi
+          done
 
       - name: Build & test libopenbuenos (Make)
         run: |
@@ -109,6 +115,8 @@ jobs:
           python3 ops/tpu-cdi/freetpu_cdi.py --help >/dev/null
           python3 ops/tpu-exporter/test_tpu_exporter.py -v
           python3 ops/tpu-cdi/test_freetpu_cdi.py -v
+          for s in tools/ironwood-day1/*.sh; do bash -n "$s"; done
+          python3 tools/ironwood-day1/test_ironwood_day1.py -v
 
       - name: Run FreeTPU Router self-tests
         run: |

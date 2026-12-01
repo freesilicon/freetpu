@@ -6134,6 +6134,35 @@ void test_ggml_cgraph_odd_s4_shard_n() {
 #endif
 }
 
+void test_ggml_cloudtpu_rejects_invalid_spmd_env(const char* argv0) {
+#if !defined(_WIN32) && defined(CLOUDTPU_HAS_GGML)
+    std::fflush(stdout);
+    std::fflush(stderr);
+    for (const char* bad_val : {"1x", "9", "17"}) {
+        const pid_t pid = fork();
+        CHECK_TRUE(pid >= 0, "fork for fresh-process invalid CLOUDTPU_SPMD_CHIPS rejection test");
+        if (pid == 0) {
+            setenv("CLOUDTPU_MOCK", "1", 1);
+            setenv("CLOUDTPU_MOCK_PROFILE", "tpu7x-4t", 1);
+            setenv("CLOUDTPU_MOCK_DEVICES", "8", 1);
+            setenv("CLOUDTPU_SPMD_CHIPS", bad_val, 1);
+            if (argv0 && argv0[0] != '\0') {
+                const char* args[] = {argv0, "--check-invalid-spmd-init", nullptr};
+                execvp(argv0, const_cast<char* const*>(args));
+            }
+            ggml_backend_t be = ggml_backend_cloudtpu_init();
+            _exit(be == nullptr ? 0 : 1);
+        }
+        int status = 0;
+        CHECK_TRUE(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                   "fresh-process CLOUDTPU_SPMD_CHIPS invalid width must fail closed");
+    }
+    std::printf("  [PASS] ggml-cloudtpu fresh-process init rejects invalid CLOUDTPU_SPMD_CHIPS ('1x', '9', '17')\n");
+#else
+    (void)argv0;
+#endif
+}
+
 void test_ggml_cgraph_reshaped_host_cpy_and_q4_bitcast_view() {
 #if !defined(_WIN32)
     // 1) Bucketed CPY into a reshaped host view [1,1,5,32] over host root [1,5,4,8]
@@ -7461,9 +7490,39 @@ void test_freetile_mosaic_lowering(cloudtpu::PjrtRuntime& rt) {
 
     std::printf("  [PASS] FreeTile Mosaic lowering (Q4_K_I4 S4/U4/F32-scales, Q4_0_I4 U4, Q6_K_SPLIT, fallback & dialect guard)\n");
 }
+
+void test_resolve_spmd_chips_spec_standalone() {
+    auto expect_throw = [](const char* raw, int avail, const char* msg) {
+        bool threw = false;
+        try {
+            (void)cloudtpu::resolve_spmd_chips_spec(raw, avail);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK_TRUE(threw, msg);
+    };
+    CHECK_TRUE(cloudtpu::resolve_spmd_chips_spec(nullptr, 8) == 1, "unset CLOUDTPU_SPMD_CHIPS defaults to 1");
+    CHECK_TRUE(cloudtpu::resolve_spmd_chips_spec("", 8) == 1, "empty CLOUDTPU_SPMD_CHIPS defaults to 1");
+    CHECK_TRUE(cloudtpu::resolve_spmd_chips_spec("auto", 8) == 8, "auto uses all 8 available devices");
+    CHECK_TRUE(cloudtpu::resolve_spmd_chips_spec("AUTO", 8) == 8, "AUTO uses all 8 available devices");
+    CHECK_TRUE(cloudtpu::resolve_spmd_chips_spec("4", 8) == 4, "valid explicit SPMD width 4 accepted");
+    expect_throw("1x", 8, "malformed '1x' rejected instead of atoi()==1");
+    expect_throw("0", 8, "width 0 rejected");
+    expect_throw("-1", 8, "negative width rejected");
+    expect_throw(" 2", 8, "leading whitespace rejected");
+    expect_throw("9", 8, "width 9 > avail=8 rejected");
+    expect_throw("17", 16, "width 17 > max 16 rejected");
+    std::printf("  [PASS] cloudtpu::resolve_spmd_chips_spec (standalone + strict width checks)\n");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef CLOUDTPU_HAS_GGML
+    if (argc == 2 && std::strcmp(argv[1], "--check-invalid-spmd-init") == 0) {
+        ggml_backend_t be = ggml_backend_cloudtpu_init();
+        return (be == nullptr) ? 0 : 1;
+    }
+#endif
     bool fp8_parity_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fp8-parity-only") == 0) {
@@ -7555,12 +7614,14 @@ int main(int argc, char** argv) {
     test_one_graph_spmd_kv_donation(4);
     test_continuous_batching_padded_buckets();
     test_freetile_mosaic_lowering(rt);
+    test_resolve_spmd_chips_spec_standalone();
 #ifdef CLOUDTPU_HAS_GGML
     test_ggml_cgraph_odd_s4_shard_n();
     test_ggml_cgraph_reshaped_host_cpy_and_q4_bitcast_view();
     test_ggml_cgraph_one_graph_decode();
     test_ggml_cgraph_continuous_batching_buckets();
     test_ggml_cgraph_freetile_mosaic_fallback();
+    test_ggml_cloudtpu_rejects_invalid_spmd_env(argv[0]);
 #endif
 
     const size_t py_maps = cloudtpu::count_libpython_mappings();

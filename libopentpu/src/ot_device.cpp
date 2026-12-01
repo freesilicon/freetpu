@@ -500,6 +500,27 @@ ot_status_t ot_context_create(const ot_config_t* config, ot_context_t** out_ctx)
     delete ctx;
     return OT_ERR_DEVICE;
   }
+  // Anchor cfg.bdf to context-owned info.bdf so callers passing temporary/stack BDF buffers
+  // (e.g. multi-device PJRT mock enumeration) never leave ctx->cfg.bdf dangling.
+  ctx->cfg.bdf = (ctx->info.bdf[0] != '\0') ? ctx->info.bdf : nullptr;
+
+  if (ctx->info.chip_gen == OT_CHIP_TPU7X) {
+    const size_t bdf_len = std::strlen(ctx->info.bdf);
+    const bool non_zero_fn = bdf_len >= 2 &&
+                             ctx->info.bdf[bdf_len - 2] == '.' &&
+                             ctx->info.bdf[bdf_len - 1] != '0';
+    if (ctx->info.device_id == 0x0076u || non_zero_fn) {
+      ctx->logical_chiplets_per_pci_func_override = 1u;
+    } else if (cfg.mock_mode) {
+      ot::MockProfileSpec mock_spec = {};
+      std::string mock_err;
+      if (ot::resolve_mock_profile(&mock_spec, &mock_err) && mock_spec.is_tpu7x_two_fn) {
+        ctx->logical_chiplets_per_pci_func_override = 1u;
+      }
+    } else if (ot::probe_linux_tpu7x_two_fn_layout()) {
+      ctx->logical_chiplets_per_pci_func_override = 1u;
+    }
+  }
 
   if (!cfg.mock_mode) {
     ctx->info.is_prebooted = 0u;
@@ -572,6 +593,10 @@ ot_status_t ot_chip_geometry_for_device_id(uint16_t pci_device_id, ot_device_geo
 ot_status_t ot_device_get_geometry(const ot_context_t* ctx, ot_device_geometry_t* out_geom) {
   if (!ctx || !out_geom) return OT_ERR_INVALID_ARG;
   if (ot::chip_geometry_for_device_id(ctx->info.device_id, out_geom)) {
+    if (ctx->info.chip_gen == OT_CHIP_TPU7X &&
+        ctx->logical_chiplets_per_pci_func_override > 0) {
+      out_geom->logical_chiplets_per_pci_func = ctx->logical_chiplets_per_pci_func_override;
+    }
     return OT_OK;
   }
   std::memset(out_geom, 0, sizeof(*out_geom));
@@ -581,7 +606,10 @@ ot_status_t ot_device_get_geometry(const ot_context_t* ctx, ot_device_geometry_t
   out_geom->vmem_bytes_per_logical_chiplet = ctx->info.vmem_bytes;
   out_geom->smem_bytes_per_logical_chiplet = ctx->info.smem_bytes;
   out_geom->num_mxus_per_logical_chiplet = ctx->info.num_mxus;
-  out_geom->logical_chiplets_per_pci_func = (ctx->info.chip_gen == OT_CHIP_TPU7X) ? 2u : 1u;
+  out_geom->logical_chiplets_per_pci_func =
+      ctx->logical_chiplets_per_pci_func_override > 0
+          ? ctx->logical_chiplets_per_pci_func_override
+          : ((ctx->info.chip_gen == OT_CHIP_TPU7X) ? 2u : 1u);
   return OT_OK;
 }
 
@@ -698,14 +726,14 @@ bool chip_geometry_for_device_id(uint16_t device_id, ot_device_geometry_t* out) 
       out->vmem_bytes_per_logical_chiplet = 128ULL << 20;
       out->smem_bytes_per_logical_chiplet = 1ULL << 20;
       return true;
-    case 0x0075u:  // Ironwood tpu7x (dual-chiplet, 256x256 MXU + (4,1) FP8 inner tile, 96 GiB HBM, 64 MiB VMEM/chiplet)
-    case 0x0076u:  // Documented Cloud TPU v7x (Ironwood) guest VM VFIO PCI Device ID
+    case 0x0075u:  // Provisional Ironwood tpu7x ID pending Day-1 lspci (1-fn dual-chiplet default: 2 chiplets/fn, 96 GiB/chiplet, 64 MiB VMEM/chiplet)
+    case 0x0076u:  // Provisional Ironwood tpu7x ID pending Day-1 lspci (2-fn candidate: 1 chiplet/fn, 96 GiB/chiplet)
       out->chip_gen = OT_CHIP_TPU7X;
       out->mxu_rows = 256u;
       out->mxu_cols = 256u;
       out->fp8_inner_rows = 4u;
       out->fp8_inner_cols = 1u;
-      out->logical_chiplets_per_pci_func = 2u;
+      out->logical_chiplets_per_pci_func = (device_id == 0x0076u) ? 1u : 2u;
       out->num_mxus_per_logical_chiplet = 2u;
       out->supports_native_fp8 = 1u;
       out->hbm_bytes_per_logical_chiplet = 96ULL << 30;

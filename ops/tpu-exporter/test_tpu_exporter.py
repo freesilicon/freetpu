@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -7256,6 +7258,2324 @@ TPU Runtime Utilization
         self.assertEqual(tpu_exporter.TPU_HBM_GIB_PER_LOGICAL_DEVICE["tpu7x"], 96)
         self.assertEqual(tpu_exporter.TPU_CHIPLETS_PER_PKG["v6e"], 1)
         self.assertEqual(tpu_exporter.TPU_HBM_GIB_PER_LOGICAL_DEVICE["v6e"], 32)
+
+        def _sum_hbm_total_prom_bytes(prom_text: str) -> Tuple[int, List[int]]:
+            vals: List[int] = []
+            for ln in prom_text.splitlines():
+                if ln.startswith("freetpu_tpu_hbm_total_bytes{"):
+                    vals.append(int(ln.rsplit(" ", 1)[1]))
+            return sum(vals), vals
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. 4-function (4 x 1-fn dual-chiplet) 0x0075 host: each PCI function
+            #    represents a 192 GiB package (2 chiplets x 96 GiB) -> 768 GiB total
+            #    in both snapshot fields and rendered Prometheus output.
+            pf4_sysfs, pf4_dev, pf4_proc = _make_mock_pci_tree(
+                root / "pf4",
+                devices=[
+                    {
+                        "bdf": bdf,
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": str(idx),
+                        "chip_id": str(idx),
+                    }
+                    for idx, bdf in enumerate(
+                        (
+                            "0000:00:04.0",
+                            "0000:00:05.0",
+                            "0000:80:00.0",
+                            "0000:80:01.0",
+                        )
+                    )
+                ],
+                create_vfio_nodes=[str(i) for i in range(4)],
+            )
+            with _mock_vfio_char_lstat():
+                pf4_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=pf4_sysfs,
+                    dev_root=pf4_dev,
+                    proc_root=pf4_proc,
+                    tpu_info_bin=None,
+                    runtime_metrics_addr="",
+                    shm_root=root / "no-shm",
+                )
+            self.assertEqual(len(pf4_snap.devices), 4)
+            self.assertEqual(
+                [d.hbm_nominal_bytes for d in pf4_snap.devices],
+                [192 * 1024**3] * 4,
+            )
+            self.assertEqual(
+                [d.hbm_total_bytes for d in pf4_snap.devices],
+                [192 * 1024**3] * 4,
+            )
+            self.assertEqual(
+                sum(d.hbm_total_bytes or 0 for d in pf4_snap.devices),
+                768 * 1024**3,
+            )
+            pf4_prom = tpu_exporter.format_prometheus_metrics(pf4_snap)
+            self._assert_valid_prometheus_text(pf4_prom)
+            self.assertIn("freetpu_tpu_devices_discovered 4", pf4_prom)
+            pf4_sum, pf4_vals = _sum_hbm_total_prom_bytes(pf4_prom)
+            self.assertEqual(pf4_vals, [192 * 1024**3] * 4)
+            self.assertEqual(pf4_sum, 768 * 1024**3)
+
+            # 2. 8-function (4 x 2-fn) 0x0075 multifunction host: each PCI function
+            #    exposes 1 logical chiplet (96 GiB) -> 8 x 96 GiB = 768 GiB total.
+            pf8_sysfs, pf8_dev, pf8_proc = _make_mock_pci_tree(
+                root / "pf8",
+                devices=[
+                    {
+                        "bdf": f"0000:00:0{4 + (i // 2):x}.{i % 2}",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": str(i),
+                    }
+                    for i in range(8)
+                ],
+                create_vfio_nodes=[str(i) for i in range(8)],
+            )
+            with _mock_vfio_char_lstat():
+                pf8_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=pf8_sysfs,
+                    dev_root=pf8_dev,
+                    proc_root=pf8_proc,
+                    tpu_info_bin=None,
+                    runtime_metrics_addr="",
+                    shm_root=root / "no-shm",
+                )
+            self.assertEqual(len(pf8_snap.devices), 8)
+            self.assertEqual(
+                [d.hbm_nominal_bytes for d in pf8_snap.devices],
+                [96 * 1024**3] * 8,
+            )
+            pf8_prom = tpu_exporter.format_prometheus_metrics(pf8_snap)
+            self._assert_valid_prometheus_text(pf8_prom)
+            self.assertIn("freetpu_tpu_devices_discovered 8", pf8_prom)
+            pf8_sum, pf8_vals = _sum_hbm_total_prom_bytes(pf8_prom)
+            self.assertEqual(pf8_vals, [96 * 1024**3] * 8)
+            self.assertEqual(pf8_sum, 768 * 1024**3)
+
+            # 3. 4 x 1-fn 0x0075 with mapped 8-chiplet runtime telemetry keeps
+            #    package hbm_total_bytes at 192 GiB (4 x 192 = 768 GiB, never clobbered
+            #    to single-chiplet 96 GiB).
+            pf4_cli = root / "mock-pf4-8chip-tpu-info.sh"
+            pf4_rows = "\n".join(
+                f"| {i:<9} | 12.0 GiB / 96.0 GiB       | [##........] 12.5% | 10.0%              | 25.0%                 |"
+                for i in range(8)
+            )
+            pf4_cli.write_text(
+                "#!/bin/sh\n"
+                "cat <<'EOF'\n"
+                "TPU Device Status\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "| Device ID | Memory Usage (Used/Total) | Memory Bar Gauge   | HBM Bandwidth Util | TensorCore Duty Cycle |\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                f"{pf4_rows}\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "EOF\n",
+                encoding="utf-8",
+            )
+            pf4_cli.chmod(0o755)
+            pf4_map = {
+                "0000:00:04.0": "0",
+                "0000:00:05.0": "2",
+                "0000:80:00.0": "4",
+                "0000:80:01.0": "6",
+            }
+            with _mock_vfio_char_lstat():
+                pf4_rt_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=pf4_sysfs,
+                    dev_root=pf4_dev,
+                    proc_root=pf4_proc,
+                    tpu_info_bin=str(pf4_cli),
+                    runtime_metrics_addr="",
+                    shm_root=root / "no-shm",
+                    chip_id_map=pf4_map,
+                )
+            self.assertEqual(
+                [d.hbm_total_bytes for d in pf4_rt_snap.devices],
+                [192 * 1024**3] * 4,
+            )
+            self.assertEqual(
+                sum(d.hbm_total_bytes or 0 for d in pf4_rt_snap.devices),
+                768 * 1024**3,
+            )
+
+            # 4. Partial 4-row runtime output for 4 x 1-fn 0x0075 (expects 8 logical
+            #    devices): both sidecar (4-row gRPC -> Python fallback) and host mode
+            #    (4-row CLI -> Python/gRPC fallback) keep trying until 8 rows arrive,
+            #    while package `hbm_total_bytes` stays 192 GiB per PCI function.
+            eight_rows = {
+                str(i): tpu_exporter._TpuInfoRow(
+                    chip_key=str(i),
+                    hbm_used_bytes=4 * 1024**3,
+                    hbm_total_bytes=96 * 1024**3,
+                    hbm_bw_util_percent=5.0,
+                    duty_cycle_percent=10.0,
+                    in_util_table=True,
+                )
+                for i in range(8)
+            }
+            four_rows = {str(i): eight_rows[str(i)] for i in range(4)}
+
+            with (
+                _mock_vfio_char_lstat(),
+                mock.patch.object(
+                    tpu_exporter,
+                    "_query_grpc_runtime_metrics",
+                    return_value=(True, None, four_rows),
+                ) as spy_grpc,
+                mock.patch.object(
+                    tpu_exporter,
+                    "_query_tpu_info_python_metrics",
+                    return_value=(True, None, eight_rows),
+                ) as spy_py,
+            ):
+                pf4_fb_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=pf4_sysfs,
+                    dev_root=pf4_dev,
+                    proc_root=pf4_proc,
+                    tpu_info_bin=str(pf4_cli),
+                    skip_pid_scan=True,
+                    runtime_metrics_addr="127.0.0.1:8431",
+                    shm_root=root / "no-shm",
+                    chip_id_map=pf4_map,
+                )
+            self.assertEqual(spy_grpc.call_count, 1)
+            self.assertEqual(spy_py.call_count, 1)
+            self.assertEqual(len(pf4_fb_snap.runtime_utilization), 8)
+            self.assertEqual(
+                [d.hbm_total_bytes for d in pf4_fb_snap.devices],
+                [192 * 1024**3] * 4,
+            )
+
+            pf4_partial_cli = root / "mock-pf4-partial4-tpu-info.sh"
+            pf4_partial_rows = "\n".join(
+                f"| {i:<9} | 12.0 GiB / 96.0 GiB       | [##........] 12.5% | 10.0%              | 25.0%                 |"
+                for i in range(4)
+            )
+            pf4_partial_cli.write_text(
+                "#!/bin/sh\n"
+                "cat <<'EOF'\n"
+                "TPU Device Status\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "| Device ID | Memory Usage (Used/Total) | Memory Bar Gauge   | HBM Bandwidth Util | TensorCore Duty Cycle |\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                f"{pf4_partial_rows}\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "EOF\n",
+                encoding="utf-8",
+            )
+            pf4_partial_cli.chmod(0o755)
+            with (
+                _mock_vfio_char_lstat(),
+                mock.patch.object(
+                    tpu_exporter,
+                    "_query_tpu_info_python_metrics",
+                    return_value=(True, None, eight_rows),
+                ) as spy_host_py,
+            ):
+                pf4_host_fb_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=pf4_sysfs,
+                    dev_root=pf4_dev,
+                    proc_root=pf4_proc,
+                    tpu_info_bin=str(pf4_partial_cli),
+                    runtime_metrics_addr="127.0.0.1:8431",
+                    shm_root=root / "no-shm",
+                    chip_id_map=pf4_map,
+                )
+            self.assertEqual(spy_host_py.call_count, 1)
+            self.assertEqual(len(pf4_host_fb_snap.runtime_utilization), 8)
+            self.assertEqual(
+                [d.hbm_total_bytes for d in pf4_host_fb_snap.devices],
+                [192 * 1024**3] * 4,
+            )
+
+            # 5. `.1`-only 0x0075 orphans fall back to single-chiplet (96 GiB/fn);
+            #    sentinel "-1" sysfs chip_id and canonical "00" vs "0" still resolve
+            #    dual-chiplet (192 GiB/fn) cleanly.
+            dot1_sysfs, dot1_dev, dot1_proc = _make_mock_pci_tree(
+                root / "dot1",
+                devices=[
+                    {
+                        "bdf": bdf,
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": str(idx),
+                        "chip_id": str(idx),
+                    }
+                    for idx, bdf in enumerate(
+                        (
+                            "0000:00:04.1",
+                            "0000:00:05.1",
+                            "0000:80:00.1",
+                            "0000:80:01.1",
+                        )
+                    )
+                ],
+                create_vfio_nodes=[str(i) for i in range(4)],
+            )
+            with _mock_vfio_char_lstat():
+                dot1_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=dot1_sysfs,
+                    dev_root=dot1_dev,
+                    proc_root=dot1_proc,
+                    tpu_info_bin=None,
+                    runtime_metrics_addr="",
+                    shm_root=root / "no-shm",
+                )
+            self.assertEqual(
+                [d.hbm_nominal_bytes for d in dot1_snap.devices],
+                [96 * 1024**3] * 4,
+            )
+
+            sent_sysfs, sent_dev, sent_proc = _make_mock_pci_tree(
+                root / "sentinel",
+                devices=[
+                    {
+                        "bdf": bdf,
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": str(idx),
+                        "chip_id": cid,
+                    }
+                    for idx, (bdf, cid) in enumerate(
+                        (
+                            ("0000:00:04.0", "-1"),
+                            ("0000:00:05.0", "-1"),
+                            ("0000:80:00.0", "00"),
+                            ("0000:80:01.0", "01"),
+                        )
+                    )
+                ],
+                create_vfio_nodes=[str(i) for i in range(4)],
+            )
+            with _mock_vfio_char_lstat():
+                sent_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=sent_sysfs,
+                    dev_root=sent_dev,
+                    proc_root=sent_proc,
+                    tpu_info_bin=None,
+                    runtime_metrics_addr="",
+                    shm_root=root / "no-shm",
+                )
+            self.assertEqual(
+                [d.hbm_nominal_bytes for d in sent_snap.devices],
+                [192 * 1024**3] * 4,
+            )
+
+            # 6. Two PCIe roots sharing NUMA node 0 keep distinct root domains (768 GiB);
+            #    two downstream buses under one root link cleanly to 2-fn (384 GiB).
+            roots_sys, roots_dev, roots_proc = _make_mock_pci_tree(
+                root / "two_roots_numa0",
+                devices=[
+                    {
+                        "bdf": bdf,
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": str(idx),
+                        "numa_node": "0",
+                        "chip_id": str(idx % 2),
+                    }
+                    for idx, bdf in enumerate(
+                        (
+                            "0000:00:04.0",
+                            "0000:00:05.0",
+                            "0000:80:00.0",
+                            "0000:80:01.0",
+                        )
+                    )
+                ],
+                create_vfio_nodes=[str(i) for i in range(4)],
+            )
+            with _mock_vfio_char_lstat():
+                roots_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=roots_sys,
+                    dev_root=roots_dev,
+                    proc_root=roots_proc,
+                    tpu_info_bin=None,
+                    runtime_metrics_addr="",
+                    shm_root=root / "no-shm",
+                )
+            self.assertEqual(
+                [d.hbm_nominal_bytes for d in roots_snap.devices],
+                [192 * 1024**3] * 4,
+            )
+
+            # Two downstream switch buses under single PCIe root pci0000:00 (`numa_node=-1`).
+            br_root = root / "bridged_root"
+            br_sys = br_root / "sys"
+            br_dev = br_root / "dev"
+            br_proc = br_root / "proc"
+            (br_sys / "bus" / "pci" / "devices").mkdir(parents=True, exist_ok=True)
+            (br_sys / "kernel" / "iommu_groups").mkdir(parents=True, exist_ok=True)
+            (br_dev / "vfio").mkdir(parents=True, exist_ok=True)
+            br_proc.mkdir(parents=True, exist_ok=True)
+            for idx, (bdf, sub_bus, cid) in enumerate(
+                [
+                    ("0000:01:00.0", "0000:00:01.0", "0"),
+                    ("0000:02:00.0", "0000:00:02.0", "0"),
+                    ("0000:03:00.0", "0000:00:03.0", "1"),
+                    ("0000:04:00.0", "0000:00:04.0", "1"),
+                ]
+            ):
+                ep = br_sys / "devices" / "pci0000:00" / sub_bus / bdf
+                ep.mkdir(parents=True, exist_ok=True)
+                (ep / "vendor").write_text("0x1ae0\n", encoding="utf-8")
+                (ep / "device").write_text("0x0075\n", encoding="utf-8")
+                (ep / "subsystem_device").write_text("0x0000\n", encoding="utf-8")
+                (ep / "numa_node").write_text("-1\n", encoding="utf-8")
+                (ep / "chip_id").write_text(f"{cid}\n", encoding="utf-8")
+                drv = br_sys / "bus" / "pci" / "drivers" / "vfio-pci"
+                drv.mkdir(parents=True, exist_ok=True)
+                (ep / "driver").symlink_to(drv)
+                grp_dir = br_sys / "kernel" / "iommu_groups" / str(idx)
+                (grp_dir / "devices").mkdir(parents=True, exist_ok=True)
+                (grp_dir / "devices" / bdf).symlink_to(ep)
+                (ep / "iommu_group").symlink_to(grp_dir)
+                (br_dev / "vfio" / str(idx)).write_text("", encoding="utf-8")
+                (br_sys / "bus" / "pci" / "devices" / bdf).symlink_to(ep)
+            (br_dev / "vfio" / "vfio").write_text("", encoding="utf-8")
+            with _mock_vfio_char_lstat():
+                br_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=br_sys,
+                    dev_root=br_dev,
+                    proc_root=br_proc,
+                    tpu_info_bin=None,
+                    runtime_metrics_addr="",
+                    shm_root=root / "no-shm",
+                )
+            self.assertEqual(
+                [d.hbm_nominal_bytes for d in br_snap.devices],
+                [96 * 1024**3] * 4,
+            )
+
+            # 7. Canonicalized `0,00` and `1,01` sysfs IDs collapse to shared pairs,
+            #    physical_chip_map / tpu7x_pci_layout="2fn" matches CDI 384 GiB, and
+            #    `0,2,4,6` mapped packages missing device 7 trigger fallback!
+            pad_sys, pad_dev, pad_proc = _make_mock_pci_tree(
+                root / "pad_ids",
+                devices=[
+                    {
+                        "bdf": bdf,
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": str(idx),
+                        "chip_id": cid,
+                    }
+                    for idx, (bdf, cid) in enumerate(
+                        [
+                            ("0000:00:04.0", "0"),
+                            ("0000:00:05.0", "00"),
+                            ("0000:00:06.0", "1"),
+                            ("0000:00:07.0", "01"),
+                        ]
+                    )
+                ],
+                create_vfio_nodes=["0", "1", "2", "3"],
+            )
+            with _mock_vfio_char_lstat():
+                pad_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=pad_sys,
+                    dev_root=pad_dev,
+                    proc_root=pad_proc,
+                    tpu_info_bin=None,
+                    runtime_metrics_addr="",
+                    shm_root=root / "no-shm",
+                )
+            self.assertTrue(all(d.runtime_chip_id is None for d in pad_snap.devices))
+            self.assertEqual(
+                [d.hbm_nominal_bytes for d in pad_snap.devices],
+                [96 * 1024**3] * 4,
+            )
+
+            nosid_sys, nosid_dev, nosid_proc = _make_mock_pci_tree(
+                root / "nosid_4fn",
+                devices=[
+                    {
+                        "bdf": f"0000:00:0{4 + i:x}.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": str(i),
+                    }
+                    for i in range(4)
+                ],
+                create_vfio_nodes=["0", "1", "2", "3"],
+            )
+            with _mock_vfio_char_lstat():
+                pmap_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=nosid_sys,
+                    dev_root=nosid_dev,
+                    proc_root=nosid_proc,
+                    tpu_info_bin=None,
+                    runtime_metrics_addr="",
+                    shm_root=root / "no-shm",
+                    physical_chip_map={
+                        "0000:00:04.0": 0,
+                        "0000:00:05.0": 0,
+                        "0000:00:06.0": 1,
+                        "0000:00:07.0": 1,
+                    },
+                )
+                l2_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=nosid_sys,
+                    dev_root=nosid_dev,
+                    proc_root=nosid_proc,
+                    tpu_info_bin=None,
+                    runtime_metrics_addr="",
+                    shm_root=root / "no-shm",
+                    tpu7x_pci_layout="2fn",
+                )
+            self.assertEqual(
+                [d.hbm_nominal_bytes for d in pmap_snap.devices],
+                [96 * 1024**3] * 4,
+            )
+            self.assertEqual(
+                [d.hbm_nominal_bytes for d in l2_snap.devices],
+                [96 * 1024**3] * 4,
+            )
+
+            base_even_map = {
+                "0000:00:04.0": "0",
+                "0000:00:05.0": "2",
+                "0000:80:00.0": "4",
+                "0000:80:01.0": "6",
+            }
+            missing7_rows = {
+                str(cid): tpu_exporter._TpuInfoRow(
+                    chip_key=str(cid),
+                    hbm_used_bytes=4 * 1024**3,
+                    hbm_total_bytes=96 * 1024**3,
+                    hbm_bw_util_percent=5.0,
+                    duty_cycle_percent=10.0,
+                    in_util_table=True,
+                )
+                for cid in (0, 1, 2, 3, 4, 5, 6, 8)
+            }
+            with (
+                _mock_vfio_char_lstat(),
+                mock.patch.object(
+                    tpu_exporter,
+                    "_query_grpc_runtime_metrics",
+                    return_value=(True, None, missing7_rows),
+                ) as spy_even_grpc,
+                mock.patch.object(
+                    tpu_exporter,
+                    "_query_tpu_info_python_metrics",
+                    return_value=(True, None, eight_rows),
+                ) as spy_even_py,
+            ):
+                miss7_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=pf4_sysfs,
+                    dev_root=pf4_dev,
+                    proc_root=pf4_proc,
+                    tpu_info_bin=str(pf4_cli),
+                    skip_pid_scan=True,
+                    runtime_metrics_addr="127.0.0.1:8431",
+                    shm_root=root / "no-shm",
+                    chip_id_map=base_even_map,
+                )
+            self.assertEqual(spy_even_grpc.call_count, 1)
+            self.assertEqual(spy_even_py.call_count, 1)
+            self.assertTrue(
+                {str(i) for i in range(8)}.issubset(
+                    {r.runtime_chip for r in miss7_snap.runtime_utilization}
+                )
+            )
+
+            # 8. Reject negative `-1` and conflicting D2D-pair logical IDs (`0` & `1`),
+            #    physical_chip_map deterministically attributes all 8 chiplets (0..7)
+            #    to 4 packages, single entry `3` expects `(2,3)`, CLI `"00"` canonicalizes
+            #    to `"0"`, and unrelated absent BDF does not flip 4x1-fn layout.
+            with self.assertRaises(ValueError):
+                tpu_exporter.validate_chip_id_map(
+                    pf4_rt_snap.devices, {"0000:00:04.0": "-1"}
+                )
+            with self.assertRaises(ValueError):
+                tpu_exporter.validate_chip_id_map(
+                    pf4_rt_snap.devices,
+                    {"0000:00:04.0": "0", "0000:00:05.0": "1"},
+                )
+
+            phys_map = {
+                "0000:00:04.0": 0,
+                "0000:00:05.0": 1,
+                "0000:80:00.0": 2,
+                "0000:80:01.0": 3,
+            }
+            with _mock_vfio_char_lstat():
+                phys_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=pf4_sysfs,
+                    dev_root=pf4_dev,
+                    proc_root=pf4_proc,
+                    tpu_info_bin=str(pf4_cli),
+                    runtime_metrics_addr="",
+                    shm_root=root / "no-shm",
+                    physical_chip_map=phys_map,
+                )
+            rt_bdf_map = {
+                r.runtime_chip: r.mapped_pci_bdf for r in phys_snap.runtime_utilization
+            }
+            self.assertEqual(rt_bdf_map["0"], "0000:00:04.0")
+            self.assertEqual(rt_bdf_map["1"], "0000:00:04.0")
+            self.assertEqual(rt_bdf_map["6"], "0000:80:01.0")
+            self.assertEqual(rt_bdf_map["7"], "0000:80:01.0")
+            self.assertEqual(
+                [d.hbm_used_bytes for d in phys_snap.devices],
+                [24 * 1024**3] * 4,
+            )
+
+            single_3_expected = tpu_exporter._expected_runtime_ids_for_devices(
+                pf4_rt_snap.devices,
+                set(),
+                {"0000:80:01.0": "3"},
+                dual_chiplet_pkg_bdfs={d.pci_bdf for d in pf4_rt_snap.devices},
+            )
+            self.assertEqual(single_3_expected, {"2", "3"})
+
+            dup_zero_cli = root / "mock-dup00-tpu-info.sh"
+            dup_zero_rows = "\n".join(
+                f"| {cid:<9} | 12.0 GiB / 96.0 GiB       | [##........] 12.5% | 10.0%              | 25.0%                 |"
+                for cid in ("00", "0", "1", "2", "3", "4", "5", "6")
+            )
+            dup_zero_cli.write_text(
+                "#!/bin/sh\n"
+                "cat <<'EOF'\n"
+                "TPU Device Status\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "| Device ID | Memory Usage (Used/Total) | Memory Bar Gauge   | HBM Bandwidth Util | TensorCore Duty Cycle |\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                f"{dup_zero_rows}\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "EOF\n",
+                encoding="utf-8",
+            )
+            dup_zero_cli.chmod(0o755)
+            parsed_dup = tpu_exporter.parse_tpu_info_output(
+                dup_zero_cli.read_text(encoding="utf-8").split("<<'EOF'\n", 1)[1].rsplit("\nEOF", 1)[0]
+            )
+            self.assertEqual(len(parsed_dup), 7)
+            self.assertFalse(
+                tpu_exporter._has_complete_utilization(
+                    parsed_dup, expected_runtime_ids=None, min_expected_rows=8
+                )
+            )
+
+            with _mock_vfio_char_lstat():
+                unrel_abs_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=pf4_sysfs,
+                    dev_root=pf4_dev,
+                    proc_root=pf4_proc,
+                    tpu_info_bin=None,
+                    runtime_metrics_addr="",
+                    shm_root=root / "no-shm",
+                    physical_chip_map={"0000:c0:00.0": 9},
+                )
+            self.assertEqual(
+                [d.hbm_nominal_bytes for d in unrel_abs_snap.devices],
+                [192 * 1024**3] * 4,
+            )
+
+            # Round-4 regressions:
+            # (a) CLI startup passes --physical-chip-map and --tpu7x-pci-layout to validate_chip_id_map.
+            pf4_bdfs = [d.pci_bdf for d in pf4_snap.devices]
+            cli4_map = json.dumps({bdf: i for i, bdf in enumerate(pf4_bdfs)})
+            cli4_phys = json.dumps({bdf: i // 2 for i, bdf in enumerate(pf4_bdfs)})
+            with _mock_vfio_char_lstat(), mock.patch.object(sys, "stdout", new_callable=io.StringIO):
+                rc_2fn = tpu_exporter.main(
+                    [
+                        "--sysfs-root",
+                        str(pf4_sysfs),
+                        "--dev-root",
+                        str(pf4_dev),
+                        "--proc-root",
+                        str(pf4_proc),
+                        "--tpu-info-bin",
+                        "",
+                        "--runtime-metrics-addr",
+                        "",
+                        "--shm-root",
+                        str(root / "no-shm"),
+                        "--chip-id-map",
+                        cli4_map,
+                        "--tpu7x-pci-layout",
+                        "2fn",
+                        "--once",
+                    ]
+                )
+                rc_phys = tpu_exporter.main(
+                    [
+                        "--sysfs-root",
+                        str(pf4_sysfs),
+                        "--dev-root",
+                        str(pf4_dev),
+                        "--proc-root",
+                        str(pf4_proc),
+                        "--tpu-info-bin",
+                        "",
+                        "--runtime-metrics-addr",
+                        "",
+                        "--shm-root",
+                        str(root / "no-shm"),
+                        "--chip-id-map",
+                        cli4_map,
+                        "--physical-chip-map",
+                        cli4_phys,
+                        "--once",
+                    ]
+                )
+            self.assertEqual(rc_2fn, 0)
+            self.assertEqual(rc_phys, 0)
+
+            # (b) Same-bus and bridged absent mapped partners drop 1-fn dual-chiplet 192->96 GiB.
+            sb_sysfs, sb_dev, sb_proc = _make_mock_pci_tree(
+                root / "sb_abs_env",
+                devices=[
+                    {
+                        "bdf": "0000:00:04.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": "0",
+                        "numa_node": "0",
+                    }
+                ],
+                create_vfio_nodes=["0"],
+            )
+            sb_devs = tpu_exporter.discover_tpu_devices(
+                sysfs_root=sb_sysfs,
+                dev_root=sb_dev,
+                physical_chip_map={"0000:00:04.0": 0, "0000:00:05.0": 0},
+            )
+            self.assertEqual([d.hbm_nominal_bytes for d in sb_devs], [96 * 1024**3])
+            br_sysfs, br_dev, br_proc = _make_mock_pci_tree(
+                root / "br_abs_env",
+                devices=[
+                    {
+                        "bdf": "0000:04:00.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": "0",
+                        "numa_node": "0",
+                    }
+                ],
+                create_vfio_nodes=["0"],
+            )
+            br_rp = br_sysfs / "devices" / "pci0000:00" / "0000:00:01.0"
+            br_rp.mkdir(parents=True, exist_ok=True)
+            (br_rp / "secondary_bus_number").write_text("0x04\n", encoding="utf-8")
+            (br_rp / "subordinate_bus_number").write_text("0x04\n", encoding="utf-8")
+            src_ep = br_sysfs / "bus" / "pci" / "devices" / "0000:04:00.0"
+            dst_ep = br_rp / "0000:04:00.0"
+            shutil.move(str(src_ep), str(dst_ep))
+            src_ep.symlink_to(dst_ep)
+            igrp_ep = br_sysfs / "kernel" / "iommu_groups" / "0" / "devices" / "0000:04:00.0"
+            igrp_ep.unlink()
+            igrp_ep.symlink_to(dst_ep)
+            (br_sysfs / "bus" / "pci" / "devices" / "0000:00:01.0").symlink_to(br_rp)
+            br_dev_node = br_sysfs / "devices" / "pci0000:00" / "0000:00:02.0"
+            br_dev_node.mkdir(parents=True, exist_ok=True)
+            (br_dev_node / "secondary_bus_number").write_text("0x05\n", encoding="utf-8")
+            (br_dev_node / "subordinate_bus_number").write_text("0x05\n", encoding="utf-8")
+            (br_sysfs / "bus" / "pci" / "devices" / "0000:00:02.0").symlink_to(br_dev_node)
+            br_devs = tpu_exporter.discover_tpu_devices(
+                sysfs_root=br_sysfs,
+                dev_root=br_dev,
+                physical_chip_map={"0000:04:00.0": 0, "0000:05:00.0": 0},
+            )
+            self.assertEqual(br_devs[0].pcie_root, "0000:00")
+            self.assertEqual([d.hbm_nominal_bytes for d in br_devs], [96 * 1024**3])
+
+            # (c) Physical ID 32768 exceeds bounded logical runtime IDs (<= 65535), omitted from expected IDs.
+            self.assertEqual(
+                tpu_exporter._expected_runtime_ids_for_devices(
+                    pf4_rt_snap.devices,
+                    set(),
+                    None,
+                    dual_chiplet_pkg_bdfs={d.pci_bdf for d in pf4_rt_snap.devices},
+                    physical_chip_map={
+                        pf4_rt_snap.devices[0].pci_bdf: 32765,
+                        pf4_rt_snap.devices[3].pci_bdf: 32768,
+                    },
+                ),
+                {"65530", "65531"},
+            )
+
+            # (d) Malformed utilization keys ('000000', '-1', '²', '65536') excluded from coverage.
+            for bad_k in ("000000", "-1", "²", "65536"):
+                bad_rows_txt = "\n".join(
+                    f"| {cid:<9} | 12.0 GiB / 96.0 GiB       | [##........] 12.5% | 10.0%              | 25.0%                 |"
+                    for cid in ("0", "1", "2", "3", "4", "5", "6", bad_k)
+                )
+                parsed_bad = tpu_exporter.parse_tpu_info_output(
+                    "TPU Device Status\n"
+                    "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                    "| Device ID | Memory Usage (Used/Total) | Memory Bar Gauge   | HBM Bandwidth Util | TensorCore Duty Cycle |\n"
+                    "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                    f"{bad_rows_txt}\n"
+                    "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                )
+                self.assertFalse(
+                    tpu_exporter._has_complete_utilization(parsed_bad, min_expected_rows=8)
+                )
+
+            # (e) Expanded D2D pair vs single-device runtime ID collision checked in one ownership table.
+            mix_sysfs, mix_dev, mix_proc = _make_mock_pci_tree(
+                root / "mix_d2d_v5e_env",
+                devices=[
+                    {
+                        "bdf": "0000:00:04.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": "0",
+                        "numa_node": "0",
+                    },
+                    {
+                        "bdf": "0000:80:00.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0063",
+                        "driver": "vfio-pci",
+                        "iommu_group": "1",
+                        "numa_node": "1",
+                    },
+                ],
+                create_vfio_nodes=["0", "1"],
+            )
+            mix_devs = tpu_exporter.discover_tpu_devices(sysfs_root=mix_sysfs, dev_root=mix_dev)
+            with self.assertRaises(ValueError):
+                tpu_exporter.validate_chip_id_map(
+                    mix_devs, {"0000:00:04.0": "0", "0000:80:00.0": "1"}
+                )
+            col_cli = root / "mock-collision-tpu-info.sh"
+            col_cli.write_text(
+                "#!/bin/sh\n"
+                "cat <<'EOF'\n"
+                "TPU Device Status\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "| Device ID | Memory Usage (Used/Total) | Memory Bar Gauge   | HBM Bandwidth Util | TensorCore Duty Cycle |\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "| 0         | 10.0 GiB / 96.0 GiB       | [##........] 10.4% | 10.0%              | 25.0%                 |\n"
+                "| 1         | 12.0 GiB / 96.0 GiB       | [##........] 12.5% | 10.0%              | 25.0%                 |\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "EOF\n",
+                encoding="utf-8",
+            )
+            col_cli.chmod(0o755)
+            with _mock_vfio_char_lstat():
+                with self.assertRaises(ValueError):
+                    tpu_exporter.collect_snapshot(
+                        sysfs_root=mix_sysfs,
+                        dev_root=mix_dev,
+                        proc_root=mix_proc,
+                        tpu_info_bin=str(col_cli),
+                        runtime_metrics_addr="",
+                        shm_root=root / "no-shm",
+                        physical_chip_map={"0000:00:04.0": 0},
+                        chip_id_map={"0000:80:00.0": "1"},
+                    )
+                with mock.patch.object(tpu_exporter, "validate_chip_id_map"):
+                    col_snap = tpu_exporter.collect_snapshot(
+                        sysfs_root=mix_sysfs,
+                        dev_root=mix_dev,
+                        proc_root=mix_proc,
+                        tpu_info_bin=str(col_cli),
+                        runtime_metrics_addr="",
+                        shm_root=root / "no-shm",
+                        physical_chip_map={"0000:00:04.0": 0},
+                        chip_id_map={"0000:80:00.0": "1"},
+                    )
+            # Neither device steals colliding row '1' and runtime row '1' stays unmapped.
+            self.assertIsNone(col_snap.devices[0].hbm_used_bytes)
+            self.assertIsNone(col_snap.devices[1].hbm_used_bytes)
+            self.assertIsNone(
+                next(r for r in col_snap.runtime_utilization if r.runtime_chip == "1").mapped_pci_bdf
+            )
+
+            # (f) Direct BDF / exclusive VFIO utilization row on 1-fn Ironwood retains attribution.
+            bdf_row_cli = root / "mock-direct-bdf-tpu-info.sh"
+            bdf_row_cli.write_text(
+                "#!/bin/sh\n"
+                "cat <<'EOF'\n"
+                "TPU Device Status\n"
+                "+--------------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "| Device ID    | Memory Usage (Used/Total) | Memory Bar Gauge   | HBM Bandwidth Util | TensorCore Duty Cycle |\n"
+                "+--------------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "| 0000:00:04.0 | 48.0 GiB / 192.0 GiB      | [###.......] 25.0% | 15.0%              | 50.0%                 |\n"
+                "+--------------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "EOF\n",
+                encoding="utf-8",
+            )
+            bdf_row_cli.chmod(0o755)
+            with _mock_vfio_char_lstat():
+                bdf_row_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=sb_sysfs,
+                    dev_root=sb_dev,
+                    proc_root=sb_proc,
+                    tpu_info_bin=str(bdf_row_cli),
+                    runtime_metrics_addr="",
+                    shm_root=root / "no-shm",
+                )
+            self.assertEqual(bdf_row_snap.devices[0].hbm_used_bytes, 48 * 1024**3)
+            self.assertEqual(
+                next(
+                    r
+                    for r in bdf_row_snap.runtime_utilization
+                    if r.runtime_chip == "0000:00:04.0"
+                ).mapped_pci_bdf,
+                "0000:00:04.0",
+            )
+
+            # Round 5 exporter regressions:
+            # (g) End-to-end bridged collect_snapshot resolves PCIe root before validate_chip_id_map & HBM accounting.
+            with _mock_vfio_char_lstat():
+                br_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=br_sysfs,
+                    dev_root=br_dev,
+                    proc_root=br_proc,
+                    tpu_info_bin="",
+                    shm_root=root / "no-shm",
+                    physical_chip_map={"0000:04:00.0": 0, "0000:05:00.0": 0},
+                )
+            self.assertEqual([d.hbm_nominal_bytes for d in br_snap.devices], [96 * 1024**3])
+            self.assertEqual([d.pcie_root for d in br_snap.devices], ["0000:00"])
+
+            # (h) Folded legacy 0x0027 sibling_pci_bdfs excluded when inferring 1-fn Ironwood pairs alongside 0x0075.
+            leg_sysfs, leg_dev, _leg_proc = _make_mock_pci_tree(
+                root / "leg_sibling_bdf",
+                devices=[
+                    {
+                        "bdf": "0000:00:04.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0027",
+                        "driver": "vfio-pci",
+                        "iommu_group": "0",
+                        "numa_node": "0",
+                    },
+                    {
+                        "bdf": "0000:00:04.1",
+                        "vendor": "0x1ae0",
+                        "device": "0x0027",
+                        "driver": "vfio-pci",
+                        "iommu_group": "1",
+                        "numa_node": "0",
+                    },
+                    {
+                        "bdf": "0000:00:05.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": "2",
+                        "numa_node": "0",
+                    },
+                ],
+                create_vfio_nodes=["0", "1", "2"],
+            )
+            leg_devs = tpu_exporter.discover_tpu_devices(
+                sysfs_root=leg_sysfs,
+                dev_root=leg_dev,
+                physical_chip_map={
+                    "0000:00:04.0": 0,
+                    "0000:00:04.1": 0,
+                    "0000:00:05.0": 0,
+                },
+            )
+            self.assertEqual(
+                leg_devs[0].sibling_pci_bdfs,
+                ["0000:00:04.0", "0000:00:04.1"],
+            )
+            self.assertEqual(leg_devs[1].pci_bdf, "0000:00:05.0")
+            self.assertEqual(leg_devs[1].hbm_nominal_bytes, 192 * 1024**3)
+            self.assertEqual(
+                tpu_exporter._tpu7x_dual_chiplet_pkg_bdfs(
+                    leg_devs,
+                    physical_chip_map={
+                        "0000:00:04.0": 0,
+                        "0000:00:04.1": 0,
+                        "0000:00:05.0": 0,
+                    },
+                ),
+                {"0000:00:05.0"},
+            )
+
+            # (i) Incomplete gRPC (7 chiplet rows 0..6 + package BDF row) falls back to full 0..7 CLI rows;
+            #     and dual BDF + exclusive VFIO rows merge onto one package BDF on 1-fn Ironwood.
+            grpc_partial_with_pkg_bdf = {
+                str(cid): tpu_exporter._TpuInfoRow(
+                    chip_key=str(cid),
+                    hbm_used_bytes=12 * 1024**3,
+                    hbm_total_bytes=96 * 1024**3,
+                    duty_cycle_percent=25.0,
+                    in_util_table=True,
+                )
+                for cid in range(7)
+            }
+            grpc_partial_with_pkg_bdf["0000:00:07.0"] = tpu_exporter._TpuInfoRow(
+                chip_key="0000:00:07.0",
+                hbm_used_bytes=24 * 1024**3,
+                hbm_total_bytes=192 * 1024**3,
+                duty_cycle_percent=25.0,
+                in_util_table=True,
+            )
+            cli_full_8 = (
+                "TPU Device Status\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "| Device ID | Memory Usage (Used/Total) | Memory Bar Gauge   | HBM Bandwidth Util | TensorCore Duty Cycle |\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                + "\n".join(
+                    f"| {cid:<9} | 20.0 GiB / 96.0 GiB       | [##........] 20.8% | 10.0%              | 40.0%                 |"
+                    for cid in range(8)
+                )
+                + "\n+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+            )
+            with (
+                _mock_vfio_char_lstat(),
+                mock.patch.object(
+                    tpu_exporter,
+                    "_query_grpc_runtime_metrics",
+                    return_value=(True, None, grpc_partial_with_pkg_bdf),
+                ),
+                mock.patch.object(
+                    tpu_exporter,
+                    "_run_tpu_info",
+                    return_value=(
+                        True,
+                        None,
+                        tpu_exporter.parse_tpu_info_output(cli_full_8),
+                    ),
+                ) as mock_cli_fall,
+            ):
+                fb_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=pf4_sysfs,
+                    dev_root=pf4_dev,
+                    proc_root=pf4_proc,
+                    tpu_info_bin="tpu-info",
+                    tpu_info_timeout_s=2.0,
+                    runtime_metrics_addr="127.0.0.1:8431",
+                    shm_root=root / "no-shm",
+                    chip_id_map=pf4_map,
+                )
+            self.assertEqual(mock_cli_fall.call_count, 1)
+            self.assertEqual(
+                [d.hbm_used_bytes for d in fb_snap.devices],
+                [24 * 1024**3, 24 * 1024**3, 24 * 1024**3, 32 * 1024**3],
+            )
+
+            grpc_bdf_duty = {
+                "0000:00:04.0": tpu_exporter._TpuInfoRow(
+                    chip_key="0000:00:04.0",
+                    duty_cycle_percent=66.0,
+                    in_util_table=True,
+                )
+            }
+            cli_vfio_hbm = (
+                "TPU Device Status\n"
+                "+------------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "| Device ID  | Memory Usage (Used/Total) | Memory Bar Gauge   | HBM Bandwidth Util | TensorCore Duty Cycle |\n"
+                "+------------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "| /dev/vfio/0| 50.0 GiB / 192.0 GiB      | [###.......] 26.0% | N/A                | N/A                   |\n"
+                "+------------+---------------------------+--------------------+--------------------+-----------------------+\n"
+            )
+            with (
+                _mock_vfio_char_lstat(),
+                mock.patch.object(
+                    tpu_exporter,
+                    "_query_grpc_runtime_metrics",
+                    return_value=(True, None, grpc_bdf_duty),
+                ),
+                mock.patch.object(
+                    tpu_exporter,
+                    "_run_tpu_info",
+                    return_value=(
+                        True,
+                        None,
+                        tpu_exporter.parse_tpu_info_output(cli_vfio_hbm),
+                    ),
+                ),
+            ):
+                alias_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=sb_sysfs,
+                    dev_root=sb_dev,
+                    proc_root=sb_proc,
+                    tpu_info_bin="tpu-info",
+                    tpu_info_timeout_s=2.0,
+                    runtime_metrics_addr="127.0.0.1:8431",
+                    shm_root=root / "no-shm",
+                )
+            self.assertEqual(alias_snap.devices[0].hbm_used_bytes, 50 * 1024**3)
+            self.assertEqual(alias_snap.devices[0].duty_cycle_percent, 66.0)
+            self.assertEqual(len(alias_snap.runtime_utilization), 1)
+            self.assertEqual(alias_snap.runtime_utilization[0].mapped_pci_bdf, "0000:00:04.0")
+
+            # (j) Non-exclusive IOMMU group (shared with non-TPU PCI device) rejected for /dev/vfio/<g> mapping & attribution.
+            ne_sysfs, ne_dev, ne_proc = _make_mock_pci_tree(
+                root / "non_excl_vfio",
+                devices=[
+                    {
+                        "bdf": "0000:00:04.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": "7",
+                        "numa_node": "0",
+                    }
+                ],
+                create_vfio_nodes=["7"],
+            )
+            extra_dev = ne_sysfs / "devices" / "0000:00:05.0"
+            extra_dev.mkdir(parents=True, exist_ok=True)
+            (ne_sysfs / "kernel" / "iommu_groups" / "7" / "devices" / "0000:00:05.0").symlink_to(
+                extra_dev
+            )
+            ne_devs = tpu_exporter.discover_tpu_devices(sysfs_root=ne_sysfs, dev_root=ne_dev)
+            self.assertFalse(ne_devs[0].vfio_group_exclusive)
+            with self.assertRaisesRegex(ValueError, "non-exclusive VFIO group"):
+                tpu_exporter.validate_chip_id_map(ne_devs, {"/dev/vfio/7": "0"})
+            with (
+                _mock_vfio_char_lstat(),
+                mock.patch.object(
+                    tpu_exporter,
+                    "_query_grpc_runtime_metrics",
+                    return_value=(
+                        True,
+                        None,
+                        {
+                            "/dev/vfio/7": tpu_exporter._TpuInfoRow(
+                                chip_key="/dev/vfio/7",
+                                hbm_used_bytes=10 * 1024**3,
+                                hbm_total_bytes=192 * 1024**3,
+                                duty_cycle_percent=10.0,
+                                in_util_table=True,
+                            )
+                        },
+                    ),
+                ),
+            ):
+                ne_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=ne_sysfs,
+                    dev_root=ne_dev,
+                    proc_root=ne_proc,
+                    tpu_info_bin="tpu-info",
+                    tpu_info_timeout_s=2.0,
+                    runtime_metrics_addr="127.0.0.1:8431",
+                    shm_root=root / "no-shm",
+                )
+            self.assertIsNone(ne_snap.devices[0].hbm_used_bytes)
+            self.assertIsNone(ne_snap.runtime_utilization[0].mapped_pci_bdf)
+
+            # (k) Unified ownership collision on chiplet 2 ALSO marks D2D sibling 3 ambiguous,
+            #     and `_verified_row_alias_map` retains explicit BDF rows on colliding v5e.
+            r6_col_sysfs, r6_col_dev, r6_col_proc = _make_mock_pci_tree(
+                root / "r6_col_sib",
+                devices=[
+                    {
+                        "bdf": "0000:00:04.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": "0",
+                        "numa_node": "0",
+                        "chip_id": "2",
+                    },
+                    {
+                        "bdf": "0000:80:00.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0063",
+                        "driver": "vfio-pci",
+                        "iommu_group": "1",
+                        "numa_node": "1",
+                        "chip_id": "2",
+                    },
+                    {
+                        "bdf": "0000:80:01.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0063",
+                        "driver": "vfio-pci",
+                        "iommu_group": "2",
+                        "numa_node": "1",
+                        "chip_id": "3",
+                    },
+                ],
+                create_vfio_nodes=["0", "1", "2"],
+            )
+            r6_col_grpc = {
+                "3": tpu_exporter._TpuInfoRow(
+                    chip_key="3",
+                    hbm_used_bytes=10 * 1024**3,
+                    hbm_total_bytes=16 * 1024**3,
+                    duty_cycle_percent=50.0,
+                    in_util_table=True,
+                ),
+                "0000:80:01.0": tpu_exporter._TpuInfoRow(
+                    chip_key="0000:80:01.0",
+                    hbm_used_bytes=11 * 1024**3,
+                    hbm_total_bytes=16 * 1024**3,
+                    duty_cycle_percent=77.0,
+                    in_util_table=True,
+                ),
+            }
+            with (
+                _mock_vfio_char_lstat(),
+                mock.patch.object(
+                    tpu_exporter,
+                    "_query_grpc_runtime_metrics",
+                    return_value=(True, None, r6_col_grpc),
+                ),
+                mock.patch.object(
+                    tpu_exporter, "_run_tpu_info", return_value=(False, "disabled", {})
+                ),
+            ):
+                for map_kwargs in (
+                    {"physical_chip_map": {"0000:00:04.0": 1}},
+                    {"chip_id_map": {"0000:00:04.0": "2"}},
+                ):
+                    r6_col_snap = tpu_exporter.collect_snapshot(
+                        sysfs_root=r6_col_sysfs,
+                        dev_root=r6_col_dev,
+                        proc_root=r6_col_proc,
+                        tpu_info_bin="tpu-info",
+                        tpu_info_timeout_s=2.0,
+                        runtime_metrics_addr="127.0.0.1:8431",
+                        shm_root=root / "no-shm",
+                        **map_kwargs,
+                    )
+                    self.assertIsNone(r6_col_snap.devices[0].hbm_used_bytes)
+                    self.assertIsNone(r6_col_snap.devices[1].hbm_used_bytes)
+                    self.assertEqual(r6_col_snap.devices[2].duty_cycle_percent, 77.0)
+                    self.assertEqual(r6_col_snap.devices[2].hbm_used_bytes, 11 * 1024**3)
+                    self.assertIsNone(
+                        next(
+                            r for r in r6_col_snap.runtime_utilization if r.runtime_chip == "3"
+                        ).mapped_pci_bdf
+                    )
+
+            # (l) `_has_complete_utilization`: ignores unknown /dev/vfio/999 AND counts verified unmapped BDF on mixed host.
+            self.assertFalse(
+                tpu_exporter._has_complete_utilization(
+                    {
+                        "/dev/vfio/999": tpu_exporter._TpuInfoRow(
+                            chip_key="/dev/vfio/999",
+                            hbm_used_bytes=1024,
+                            hbm_total_bytes=1024,
+                            duty_cycle_percent=1.0,
+                            in_util_table=True,
+                        )
+                    },
+                    min_expected_rows=1,
+                    verified_row_aliases={"0000:00:04.0": "0000:00:04.0"},
+                )
+            )
+            self.assertTrue(
+                tpu_exporter._has_complete_utilization(
+                    {
+                        "0": tpu_exporter._TpuInfoRow(
+                            chip_key="0",
+                            hbm_used_bytes=1024,
+                            hbm_total_bytes=1024,
+                            duty_cycle_percent=1.0,
+                            in_util_table=True,
+                        ),
+                        "0000:00:05.0": tpu_exporter._TpuInfoRow(
+                            chip_key="0000:00:05.0",
+                            hbm_used_bytes=1024,
+                            hbm_total_bytes=1024,
+                            duty_cycle_percent=2.0,
+                            in_util_table=True,
+                        ),
+                    },
+                    expected_runtime_ids={"0"},
+                    min_expected_rows=2,
+                    verified_row_aliases={
+                        "0000:00:04.0": "0",
+                        "0": "0",
+                        "0000:00:05.0": "0000:00:05.0",
+                    },
+                )
+            )
+
+            # (m) Empty /sys/kernel/iommu_groups/<g>/devices dir fails exclusivity cleanly.
+            empty_grp_sys, empty_grp_dev, _ = _make_mock_pci_tree(
+                root / "empty_iommu_grp_devs",
+                devices=[
+                    {
+                        "bdf": "0000:00:04.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": "8",
+                        "numa_node": "0",
+                    }
+                ],
+                create_vfio_nodes=["8"],
+            )
+            shutil.rmtree(empty_grp_sys / "kernel" / "iommu_groups" / "8" / "devices")
+            (empty_grp_sys / "kernel" / "iommu_groups" / "8" / "devices").mkdir(parents=True)
+            eg_devs = tpu_exporter.discover_tpu_devices(
+                sysfs_root=empty_grp_sys, dev_root=empty_grp_dev
+            )
+            self.assertFalse(eg_devs[0].vfio_group_exclusive)
+
+            # (n) Summed chiplet HBM + package BDF duty/bandwidth readings combine without dropping package duty/bw.
+            combo_grpc = {
+                "0": tpu_exporter._TpuInfoRow(
+                    chip_key="0",
+                    hbm_used_bytes=10 * 1024**3,
+                    hbm_total_bytes=96 * 1024**3,
+                    in_util_table=True,
+                ),
+                "1": tpu_exporter._TpuInfoRow(
+                    chip_key="1",
+                    hbm_used_bytes=20 * 1024**3,
+                    hbm_total_bytes=96 * 1024**3,
+                    in_util_table=True,
+                ),
+                "0000:00:04.0": tpu_exporter._TpuInfoRow(
+                    chip_key="0000:00:04.0",
+                    hbm_total_bytes=192 * 1024**3,
+                    duty_cycle_percent=65.0,
+                    hbm_bw_util_percent=42.0,
+                    in_util_table=True,
+                ),
+            }
+            with (
+                _mock_vfio_char_lstat(),
+                mock.patch.object(
+                    tpu_exporter,
+                    "_query_grpc_runtime_metrics",
+                    return_value=(True, None, combo_grpc),
+                ),
+            ):
+                combo_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=sb_sysfs,
+                    dev_root=sb_dev,
+                    proc_root=sb_proc,
+                    tpu_info_bin="tpu-info",
+                    tpu_info_timeout_s=2.0,
+                    runtime_metrics_addr="127.0.0.1:8431",
+                    shm_root=root / "no-shm",
+                    physical_chip_map={"0000:00:04.0": 0},
+                )
+            self.assertEqual(combo_snap.devices[0].hbm_used_bytes, 30 * 1024**3)
+            self.assertEqual(combo_snap.devices[0].duty_cycle_percent, 65.0)
+            self.assertEqual(combo_snap.devices[0].hbm_bandwidth_utilization_percent, 42.0)
+
+            # (o) Orphaned 0x0076 reporting chip_id="1" reserves plausible logical IDs {0,1,2,3}
+            #     so colocated unmapped v6e reporting chip_id="2" does not steal runtime row "2".
+            orp_sysfs, orp_dev, orp_proc = _make_mock_pci_tree(
+                root / "r7_orphan_76",
+                devices=[
+                    {
+                        "bdf": "0000:00:04.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0076",
+                        "driver": "vfio-pci",
+                        "iommu_group": "0",
+                        "numa_node": "0",
+                        "chip_id": "1",
+                    },
+                    {
+                        "bdf": "0000:80:00.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x006f",
+                        "driver": "vfio-pci",
+                        "iommu_group": "1",
+                        "numa_node": "1",
+                        "chip_id": "2",
+                    },
+                ],
+                create_vfio_nodes=["0", "1"],
+            )
+            orp_grpc = {
+                "2": tpu_exporter._TpuInfoRow(
+                    chip_key="2",
+                    hbm_used_bytes=22 * 1024**3,
+                    hbm_total_bytes=32 * 1024**3,
+                    duty_cycle_percent=55.0,
+                    in_util_table=True,
+                ),
+            }
+            with (
+                _mock_vfio_char_lstat(),
+                mock.patch.object(
+                    tpu_exporter,
+                    "_query_grpc_runtime_metrics",
+                    return_value=(True, None, orp_grpc),
+                ),
+                mock.patch.object(
+                    tpu_exporter, "_run_tpu_info", return_value=(False, "disabled", {})
+                ),
+            ):
+                orp_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=orp_sysfs,
+                    dev_root=orp_dev,
+                    proc_root=orp_proc,
+                    tpu_info_bin="tpu-info",
+                    tpu_info_timeout_s=2.0,
+                    runtime_metrics_addr="127.0.0.1:8431",
+                    shm_root=root / "no-shm",
+                )
+            self.assertIsNone(orp_snap.devices[1].runtime_chip_id)
+            self.assertIsNone(orp_snap.devices[1].hbm_used_bytes)
+            self.assertIsNone(
+                next(r for r in orp_snap.runtime_utilization if r.runtime_chip == "2").mapped_pci_bdf
+            )
+
+            # (p) Contradictory physical_chip_map and chip_id_map rejected on 2-fn 0x0076 pair.
+            _make_mock_pci_tree(
+                root / "r7_phys_contra",
+                devices=[
+                    {
+                        "bdf": "0000:00:04.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0076",
+                        "driver": "vfio-pci",
+                        "iommu_group": "0",
+                        "numa_node": "0",
+                    },
+                    {
+                        "bdf": "0000:00:04.1",
+                        "vendor": "0x1ae0",
+                        "device": "0x0076",
+                        "driver": "vfio-pci",
+                        "iommu_group": "1",
+                        "numa_node": "0",
+                    },
+                ],
+                create_vfio_nodes=["0", "1"],
+            )
+            c_sysfs = root / "r7_phys_contra" / "sys"
+            c_dev = root / "r7_phys_contra" / "dev"
+            c_devs = tpu_exporter.discover_tpu_devices(sysfs_root=c_sysfs, dev_root=c_dev)
+            with self.assertRaises(ValueError):
+                tpu_exporter.validate_chip_id_map(
+                    c_devs,
+                    {"0000:00:04.0": "0", "0000:00:04.1": "1"},
+                    physical_chip_map={"0000:00:04.0": 4, "0000:00:04.1": 4},
+                )
+            _c_res, c_amb, _c_pairs, _c_amb_p = tpu_exporter._collect_unified_logical_ownership(
+                c_devs,
+                set(),
+                {"0000:00:04.0": "0", "0000:00:04.1": "1"},
+                set(),
+                physical_chip_map={"0000:00:04.0": 4, "0000:00:04.1": 4},
+            )
+            self.assertTrue({"0", "1", "8", "9"}.issubset(c_amb))
+
+            # (q) _has_complete_utilization preserves verified BDF coverage when extra numeric row "7" is added.
+            r7_rows = {
+                "0": tpu_exporter._TpuInfoRow(
+                    chip_key="0", hbm_used_bytes=1, hbm_total_bytes=2, duty_cycle_percent=10.0, in_util_table=True
+                ),
+                "0000:00:05.0": tpu_exporter._TpuInfoRow(
+                    chip_key="0000:00:05.0", hbm_used_bytes=1, hbm_total_bytes=2, duty_cycle_percent=10.0, in_util_table=True
+                ),
+                "0000:00:06.0": tpu_exporter._TpuInfoRow(
+                    chip_key="0000:00:06.0", hbm_used_bytes=1, hbm_total_bytes=2, duty_cycle_percent=10.0, in_util_table=True
+                ),
+            }
+            r7_aliases = {"0": "0", "0000:00:05.0": "0000:00:05.0", "0000:00:06.0": "0000:00:06.0"}
+            self.assertTrue(
+                tpu_exporter._has_complete_utilization(
+                    r7_rows,
+                    expected_runtime_ids={"0"},
+                    min_expected_rows=3,
+                    verified_row_aliases=r7_aliases,
+                )
+            )
+            r7_rows_extra = dict(r7_rows)
+            r7_rows_extra["7"] = tpu_exporter._TpuInfoRow(
+                chip_key="7", hbm_used_bytes=1, hbm_total_bytes=2, duty_cycle_percent=10.0, in_util_table=True
+            )
+            self.assertTrue(
+                tpu_exporter._has_complete_utilization(
+                    r7_rows_extra,
+                    expected_runtime_ids={"0"},
+                    min_expected_rows=3,
+                    verified_row_aliases=r7_aliases,
+                )
+            )
+
+            # (r) Incomplete kernel IOMMU group listing only a bridge yields healthy=False and non-exclusive.
+            br_only_sys, br_only_dev, _ = _make_mock_pci_tree(
+                root / "r7_iommu_bridge_only",
+                devices=[
+                    {
+                        "bdf": "0000:00:04.0",
+                        "vendor": "0x1ae0",
+                        "device": "0x0075",
+                        "driver": "vfio-pci",
+                        "iommu_group": "9",
+                        "numa_node": "0",
+                    }
+                ],
+                create_vfio_nodes=["9"],
+            )
+            iommu_devs_dir = br_only_sys / "kernel" / "iommu_groups" / "9" / "devices"
+            for item in list(iommu_devs_dir.iterdir()):
+                item.unlink()
+            bridge_node = br_only_sys / "bus" / "pci" / "devices" / "0000:00:01.0"
+            bridge_node.mkdir(parents=True)
+            (bridge_node / "class").write_text("0x060400\n", encoding="utf-8")
+            (bridge_node / "driver").symlink_to("pcieport")
+            (iommu_devs_dir / "0000:00:01.0").symlink_to(bridge_node)
+            with _mock_vfio_char_lstat():
+                br_only_devs = tpu_exporter.discover_tpu_devices(
+                    sysfs_root=br_only_sys, dev_root=br_only_dev
+                )
+            self.assertFalse(br_only_devs[0].healthy)
+            self.assertFalse(br_only_devs[0].vfio_group_exclusive)
+
+            # (s) Proved per-core 0x0076 slot (2,3) + orphaned slot (0) reserves sibling "1" against v6e sysfs "1".
+            osib_sys, osib_dev, osib_proc = _make_mock_pci_tree(
+                root / "r8_orphan_sib",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0", "chip_id": "2"},
+                    {"bdf": "0000:00:04.1", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1", "chip_id": "3"},
+                    {"bdf": "0000:00:05.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "2", "chip_id": "0"},
+                    {"bdf": "0000:80:00.0", "vendor": "0x1ae0", "device": "0x006f", "driver": "vfio-pci", "iommu_group": "3", "chip_id": "1"},
+                ],
+                create_vfio_nodes=["0", "1", "2", "3"],
+            )
+            osib_grpc = {
+                "1": tpu_exporter._TpuInfoRow(
+                    chip_key="1", hbm_used_bytes=9 * 1024**3, hbm_total_bytes=32 * 1024**3, duty_cycle_percent=40.0, in_util_table=True
+                ),
+            }
+            with (
+                _mock_vfio_char_lstat(),
+                mock.patch.object(tpu_exporter, "_query_grpc_runtime_metrics", return_value=(True, None, osib_grpc)),
+                mock.patch.object(tpu_exporter, "_run_tpu_info", return_value=(False, "disabled", {})),
+            ):
+                osib_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=osib_sys, dev_root=osib_dev, proc_root=osib_proc,
+                    tpu_info_bin="tpu-info", tpu_info_timeout_s=2.0,
+                    runtime_metrics_addr="127.0.0.1:8431", shm_root=root / "no-shm",
+                )
+            self.assertIsNone(osib_snap.devices[3].runtime_chip_id)
+            self.assertIsNone(osib_snap.devices[3].hbm_used_bytes)
+
+            # (t) Slot-level physical_chip_map vs sibling chip_id_map + conflicting sysfs physical ID (1,1 vs phys 4).
+            with self.assertRaises(ValueError):
+                tpu_exporter.validate_chip_id_map(
+                    c_devs,
+                    {"0000:00:04.1": "1"},
+                    physical_chip_map={"0000:00:04.0": 4},
+                )
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=c_sysfs, dev_root=c_dev, proc_root=root / "no-proc",
+                    tpu_info_bin="tpu-info", tpu_info_timeout_s=2.0,
+                    chip_id_map={"0000:00:04.1": "1"},
+                    physical_chip_map={"0000:00:04.0": 4},
+                    runtime_metrics_addr="127.0.0.1:8431", shm_root=root / "no-shm",
+                )
+            _s_res, s_amb, _s_p, _s_ap = tpu_exporter._collect_unified_logical_ownership(
+                c_devs, set(), {"0000:00:04.1": "1"}, set(),
+                physical_chip_map={"0000:00:04.0": 4},
+            )
+            self.assertTrue({"0", "1", "8", "9"}.issubset(s_amb))
+            conf_sys, conf_dev, conf_proc = _make_mock_pci_tree(
+                root / "r8_sysfs_vs_phys",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0", "chip_id": "1"},
+                    {"bdf": "0000:00:04.1", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1", "chip_id": "1"},
+                    {"bdf": "0000:80:00.0", "vendor": "0x1ae0", "device": "0x006f", "driver": "vfio-pci", "iommu_group": "2", "chip_id": "2"},
+                ],
+                create_vfio_nodes=["0", "1", "2"],
+            )
+            conf_grpc = {
+                "2": tpu_exporter._TpuInfoRow(
+                    chip_key="2", hbm_used_bytes=12 * 1024**3, hbm_total_bytes=32 * 1024**3, duty_cycle_percent=50.0, in_util_table=True
+                ),
+            }
+            with (
+                _mock_vfio_char_lstat(),
+                mock.patch.object(tpu_exporter, "_query_grpc_runtime_metrics", return_value=(True, None, conf_grpc)),
+                mock.patch.object(tpu_exporter, "_run_tpu_info", return_value=(False, "disabled", {})),
+            ):
+                conf_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=conf_sys, dev_root=conf_dev, proc_root=conf_proc,
+                    tpu_info_bin="tpu-info", tpu_info_timeout_s=2.0,
+                    physical_chip_map={"0000:00:04.0": 4, "0000:00:04.1": 4},
+                    runtime_metrics_addr="127.0.0.1:8431", shm_root=root / "no-shm",
+                )
+            self.assertIsNone(conf_snap.devices[2].runtime_chip_id)
+            self.assertIsNone(conf_snap.devices[2].hbm_used_bytes)
+
+            # (u) `_has_complete_utilization(..., verified_row_aliases=None)` stays monotonic with extra numeric row.
+            r8_noalias_rows = {
+                "0000:00:04.0": tpu_exporter._TpuInfoRow(chip_key="0000:00:04.0", hbm_used_bytes=1, hbm_total_bytes=2, duty_cycle_percent=10.0, in_util_table=True),
+                "0000:00:05.0": tpu_exporter._TpuInfoRow(chip_key="0000:00:05.0", hbm_used_bytes=1, hbm_total_bytes=2, duty_cycle_percent=10.0, in_util_table=True),
+            }
+            self.assertTrue(tpu_exporter._has_complete_utilization(r8_noalias_rows, min_expected_rows=2))
+            r8_noalias_rows["7"] = tpu_exporter._TpuInfoRow(chip_key="7", hbm_used_bytes=1, hbm_total_bytes=2, duty_cycle_percent=10.0, in_util_table=True)
+            self.assertTrue(tpu_exporter._has_complete_utilization(r8_noalias_rows, min_expected_rows=2))
+
+            # (v) Conflicting sysfs physical ID (1,1) + explicit physical=4 & logical=8,9 retains {2,3} reservation against v6e "2".
+            with (
+                _mock_vfio_char_lstat(),
+                mock.patch.object(tpu_exporter, "_query_grpc_runtime_metrics", return_value=(True, None, conf_grpc)),
+                mock.patch.object(tpu_exporter, "_run_tpu_info", return_value=(False, "disabled", {})),
+            ):
+                conf_both_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=conf_sys, dev_root=conf_dev, proc_root=conf_proc,
+                    tpu_info_bin="tpu-info", tpu_info_timeout_s=2.0,
+                    physical_chip_map={"0000:00:04.0": 4, "0000:00:04.1": 4},
+                    chip_id_map={"0000:00:04.0": "8", "0000:00:04.1": "9"},
+                    runtime_metrics_addr="127.0.0.1:8431", shm_root=root / "no-shm",
+                )
+            self.assertEqual(conf_both_snap.devices[0].runtime_chip_id, "8")
+            self.assertEqual(conf_both_snap.devices[1].runtime_chip_id, "9")
+            self.assertIsNone(conf_both_snap.devices[2].runtime_chip_id)
+            self.assertIsNone(conf_both_snap.devices[2].hbm_used_bytes)
+
+            # (w) Slot physical mapping still constrains 04.1 when sibling 04.0 is absent from PCI sysfs.
+            abs0_sys, abs0_dev, abs0_proc = _make_mock_pci_tree(
+                root / "r9_abs_sib0",
+                devices=[
+                    {"bdf": "0000:00:04.1", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1"},
+                ],
+                create_vfio_nodes=["1"],
+            )
+            abs0_devs = tpu_exporter.discover_tpu_devices(sysfs_root=abs0_sys, dev_root=abs0_dev)
+            with self.assertRaises(ValueError):
+                tpu_exporter.validate_chip_id_map(
+                    abs0_devs, {"0000:00:04.1": "1"}, physical_chip_map={"0000:00:04.0": 4}
+                )
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=abs0_sys, dev_root=abs0_dev, proc_root=abs0_proc,
+                    tpu_info_bin="tpu-info", tpu_info_timeout_s=2.0,
+                    chip_id_map={"0000:00:04.1": "1"},
+                    physical_chip_map={"0000:00:04.0": 4},
+                    runtime_metrics_addr="127.0.0.1:8431", shm_root=root / "no-shm",
+                )
+
+            # (x) Cross-package chip_id_map on proved 0x0076 sibling slot rejected even without physical_chip_map.
+            with self.assertRaises(ValueError):
+                tpu_exporter.validate_chip_id_map(
+                    c_devs, {"0000:00:04.0": "0", "0000:00:04.1": "2"}
+                )
+            _x_res, x_amb, _x_p, _x_ap = tpu_exporter._collect_unified_logical_ownership(
+                c_devs, set(), {"0000:00:04.0": "0", "0000:00:04.1": "2"}, set()
+            )
+            self.assertTrue({"0", "1", "2", "3"}.issubset(x_amb))
+
+            # Round-10 regressions:
+            # (y) Proved 2-fn slot 04 mapped to 0 reserves sibling row 1 against outside slot 05->1,
+            # and separate-slot 0x0075 functions sharing sysfs chip_id=1 reject cross-package maps 0,4.
+            y_sys, y_dev, y_proc = _make_mock_pci_tree(
+                root / "r10_slot_reserve",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0"},
+                    {"bdf": "0000:00:04.1", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1"},
+                    {"bdf": "0000:00:05.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "2"},
+                ],
+                create_vfio_nodes=["0", "1", "2"],
+            )
+            y_devs = tpu_exporter.discover_tpu_devices(sysfs_root=y_sys, dev_root=y_dev)
+            with self.assertRaises(ValueError):
+                tpu_exporter.validate_chip_id_map(
+                    y_devs, {"0000:00:04.0": "0", "0000:00:05.0": "1"}
+                )
+            _y_res, y_amb, _y_p, _y_ap = tpu_exporter._collect_unified_logical_ownership(
+                y_devs, set(), {"0000:00:04.0": "0", "0000:00:05.0": "1"}, set()
+            )
+            self.assertIn("1", y_amb)
+
+            sep_sib_sys, sep_sib_dev, sep_sib_proc = _make_mock_pci_tree(
+                root / "r10_sep_slot_siblings",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0075", "driver": "vfio-pci", "iommu_group": "0", "chip_id": "1"},
+                    {"bdf": "0000:00:05.0", "vendor": "0x1ae0", "device": "0x0075", "driver": "vfio-pci", "iommu_group": "1", "chip_id": "1"},
+                ],
+                create_vfio_nodes=["0", "1"],
+            )
+            sep_sib_devs = tpu_exporter.discover_tpu_devices(sysfs_root=sep_sib_sys, dev_root=sep_sib_dev)
+            with self.assertRaises(ValueError):
+                tpu_exporter.validate_chip_id_map(
+                    sep_sib_devs, {"0000:00:04.0": "0", "0000:00:05.0": "4"}
+                )
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=sep_sib_sys, dev_root=sep_sib_dev, proc_root=sep_sib_proc,
+                    tpu_info_bin=None, chip_id_map={"0000:00:04.0": "0", "0000:00:05.0": "4"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+
+            # (z) 1-fn Ironwood reporting sysfs chip_id=1 retains claim on {2,3} against v6e sysfs chip_id=2.
+            mix_1fn_sys, mix_1fn_dev, mix_1fn_proc = _make_mock_pci_tree(
+                root / "r10_1fn_vs_v6e",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0075", "driver": "vfio-pci", "iommu_group": "0", "chip_id": "1"},
+                    {"bdf": "0000:00:05.0", "vendor": "0x1ae0", "device": "0x006f", "driver": "vfio-pci", "iommu_group": "1", "chip_id": "2"},
+                ],
+                create_vfio_nodes=["0", "1"],
+            )
+            mix_1fn_grpc = {
+                "2": tpu_exporter._TpuInfoRow(
+                    chip_key="2", hbm_used_bytes=3 * 1024**3, hbm_total_bytes=32 * 1024**3, duty_cycle_percent=20.0, in_util_table=True
+                ),
+            }
+            with (
+                _mock_vfio_char_lstat(),
+                mock.patch.object(tpu_exporter, "_query_grpc_runtime_metrics", return_value=(True, None, mix_1fn_grpc)),
+                mock.patch.object(tpu_exporter, "_run_tpu_info", return_value=(False, "disabled", {})),
+            ):
+                mix_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=mix_1fn_sys, dev_root=mix_1fn_dev, proc_root=mix_1fn_proc,
+                    tpu_info_bin="tpu-info", tpu_info_timeout_s=2.0,
+                    runtime_metrics_addr="127.0.0.1:8431", shm_root=root / "no-shm",
+                )
+            self.assertIsNone(mix_snap.devices[1].runtime_chip_id)
+            self.assertIsNone(mix_snap.devices[1].hbm_used_bytes)
+
+            # (aa) Hot-unplugged 04.0 still catches conflicting 04.0->0, 04.1->2 in chip_id_map on 0x0076 04.1.
+            with self.assertRaises(ValueError):
+                tpu_exporter.validate_chip_id_map(
+                    abs0_devs, {"0000:00:04.0": "0", "0000:00:04.1": "2"}
+                )
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=abs0_sys, dev_root=abs0_dev, proc_root=abs0_proc,
+                    tpu_info_bin=None, chip_id_map={"0000:00:04.0": "0", "0000:00:04.1": "2"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+
+            # (ab) Physical map alone (slot conflict or >2 functions on one package) rejected at startup and snapshot.
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=y_sys, dev_root=y_dev, proc_root=y_proc,
+                    tpu_info_bin=None, physical_chip_map={"0000:00:04.0": 0, "0000:00:04.1": 4},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=y_sys, dev_root=y_dev, proc_root=y_proc,
+                    tpu_info_bin=None,
+                    physical_chip_map={"0000:00:04.0": 4, "0000:00:04.1": 4, "0000:00:05.0": 4},
+                    chip_id_map={"0000:00:05.0": "8"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            with _mock_vfio_char_lstat():
+                self.assertEqual(
+                    tpu_exporter.main(
+                        [
+                            "--sysfs-root", str(y_sys),
+                            "--dev-root", str(y_dev),
+                            "--proc-root", str(y_proc),
+                            "--physical-chip-map", '{"0000:00:04.0":0,"0000:00:04.1":4}',
+                        ]
+                    ),
+                    1,
+                )
+
+            # (ac) Contradictory BDF + VFIO alias keys targeting one exclusive device rejected.
+            with self.assertRaises(ValueError):
+                tpu_exporter.validate_chip_id_map(
+                    y_devs,
+                    {
+                        "0000:00:04.0": "0",
+                        "/dev/vfio/0": "2",
+                        "0000:00:04.1": "1",
+                    },
+                )
+
+            # Round-11 regressions:
+            # (ad) Complete 2-fn slot 04.{0,1} excludes members from cross-slot sysfs pairing (7,8,7).
+            ad_sys, ad_dev, ad_proc = _make_mock_pci_tree(
+                root / "r11_slot_before_cross",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0", "chip_id": "7"},
+                    {"bdf": "0000:00:04.1", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1", "chip_id": "8"},
+                    {"bdf": "0000:00:05.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "2", "chip_id": "7"},
+                ],
+                create_vfio_nodes=["0", "1", "2"],
+            )
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=ad_sys, dev_root=ad_dev, proc_root=ad_proc,
+                    tpu_info_bin=None, chip_id_map={"0000:00:04.0": "0", "0000:00:05.0": "1"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            _ad_r, ad_amb, _ad_p, _ad_ap = tpu_exporter._collect_unified_logical_ownership(
+                tpu_exporter.discover_tpu_devices(sysfs_root=ad_sys, dev_root=ad_dev),
+                set(),
+                {"0000:00:04.0": "0", "0000:00:05.0": "1"},
+                set(),
+            )
+            self.assertIn("1", ad_amb)
+
+            # (ae) Hot-unplugged 04.0 mapped to 0 with 04.1 & 05.0 visible reserves {0,1} for slot 04.
+            ae_sys, ae_dev, ae_proc = _make_mock_pci_tree(
+                root / "r11_absent_sib_reserve",
+                devices=[
+                    {"bdf": "0000:00:04.1", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1"},
+                    {"bdf": "0000:00:05.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "2"},
+                ],
+                create_vfio_nodes=["1", "2"],
+            )
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=ae_sys, dev_root=ae_dev, proc_root=ae_proc,
+                    tpu_info_bin=None, chip_id_map={"00:04.0": "0", "00:05.0": "1"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            _ae_r, ae_amb, _ae_p, _ae_ap = tpu_exporter._collect_unified_logical_ownership(
+                tpu_exporter.discover_tpu_devices(sysfs_root=ae_sys, dev_root=ae_dev),
+                set(),
+                {"00:04.0": "0", "00:05.0": "1"},
+                set(),
+            )
+            self.assertIn("1", ae_amb)
+
+            # (af) Unmapped 1-fn Ironwood with chip_id=1 reserves {2,3} even against explicit v6e->2 map.
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=mix_1fn_sys, dev_root=mix_1fn_dev, proc_root=mix_1fn_proc,
+                    tpu_info_bin=None, chip_id_map={"0000:00:05.0": "2"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            _af_r, af_amb, _af_p, _af_ap = tpu_exporter._collect_unified_logical_ownership(
+                tpu_exporter.discover_tpu_devices(sysfs_root=mix_1fn_sys, dev_root=mix_1fn_dev),
+                set(),
+                {"0000:00:05.0": "2"},
+                {"0000:00:04.0"},
+            )
+            self.assertIn("2", af_amb)
+
+            # (ag) Separate-slot siblings proved by shared chip_id=7 propagate --physical-chip-map and reject conflict.
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=sep_sib_sys, dev_root=sep_sib_dev, proc_root=sep_sib_proc,
+                    tpu_info_bin=None,
+                    physical_chip_map={"00:04.0": 4},
+                    chip_id_map={"00:05.0": "2"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=sep_sib_sys, dev_root=sep_sib_dev, proc_root=sep_sib_proc,
+                    tpu_info_bin=None,
+                    physical_chip_map={"00:04.0": 1, "00:05.0": 2},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+
+            # (ah) --tpu7x-pci-layout=1fn contradicts 0x0076 / multifunction slot and is rejected.
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=y_sys, dev_root=y_dev, proc_root=y_proc,
+                    tpu_info_bin=None,
+                    chip_id_map={"0000:00:04.0": "0", "0000:00:04.1": "2"},
+                    tpu7x_pci_layout="1fn",
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+
+            # (ai) Physical package spanning two distinct NUMA domains is rejected.
+            cross_dom_sys, cross_dom_dev, cross_dom_proc = _make_mock_pci_tree(
+                root / "r11_cross_dom_phys",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0", "numa_node": "0"},
+                    {"bdf": "0000:80:05.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1", "numa_node": "1"},
+                ],
+                create_vfio_nodes=["0", "1"],
+            )
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=cross_dom_sys, dev_root=cross_dom_dev, proc_root=cross_dom_proc,
+                    tpu_info_bin=None,
+                    physical_chip_map={"0000:00:04.0": 4, "0000:80:05.0": 4},
+                    chip_id_map={"0000:00:04.0": "8", "0000:80:05.0": "9"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+
+            # (aj) Legacy v2/v3 0x0027 sibling pair accepts identical physical IDs and rejects mismatch.
+            v2_sys, v2_dev, v2_proc = _make_mock_pci_tree(
+                root / "r11_v2_phys",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0027", "driver": "vfio-pci", "iommu_group": "0"},
+                    {"bdf": "0000:00:04.1", "vendor": "0x1ae0", "device": "0x0027", "driver": "vfio-pci", "iommu_group": "1"},
+                ],
+                create_vfio_nodes=["0", "1"],
+            )
+            with _mock_vfio_char_lstat():
+                v2_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=v2_sys, dev_root=v2_dev, proc_root=v2_proc,
+                    tpu_info_bin=None,
+                    physical_chip_map={"00:04.0": 0, "00:04.1": 0},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            self.assertEqual(len(v2_snap.devices), 1)
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=v2_sys, dev_root=v2_dev, proc_root=v2_proc,
+                    tpu_info_bin=None,
+                    physical_chip_map={"00:04.0": 0, "00:04.1": 1},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+
+            # (ak) Direct collect_snapshot rejects short-BDF physical-chip-map slot conflicts.
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=y_sys, dev_root=y_dev, proc_root=y_proc,
+                    tpu_info_bin=None,
+                    physical_chip_map={"00:04.0": 0, "00:04.1": 4},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+
+            # (al) R12-1: `--tpu7x-pci-layout=1fn` rejects 0x0075 separate slots proved 2-fn by shared chip_id.
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=sep_sib_sys, dev_root=sep_sib_dev, proc_root=sep_sib_proc,
+                    tpu_info_bin=None,
+                    chip_id_map={"00:04.0": "0", "00:05.0": "2"},
+                    tpu7x_pci_layout="1fn",
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+
+            # (am) R12-2: Absent mapped sibling `04.1->0` marks live `0x0075` `04.0` as 2-fn & blocks v6e->1.
+            mix_absent_sys, mix_absent_dev, mix_absent_proc = _make_mock_pci_tree(
+                root / "r12_mix_0075_absent_sib",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0075", "driver": "vfio-pci", "iommu_group": "0"},
+                    {"bdf": "0000:00:05.0", "vendor": "0x1ae0", "device": "0x006f", "driver": "vfio-pci", "iommu_group": "1"},
+                ],
+                create_vfio_nodes=["0", "1"],
+            )
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=mix_absent_sys, dev_root=mix_absent_dev, proc_root=mix_absent_proc,
+                    tpu_info_bin=None,
+                    chip_id_map={"00:04.1": "0", "00:05.0": "1"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            _am_devs = tpu_exporter.discover_tpu_devices(
+                sysfs_root=mix_absent_sys, dev_root=mix_absent_dev,
+                chip_id_map={"00:04.1": "0", "00:05.0": "1"},
+            )
+            self.assertEqual(_am_devs[0].hbm_nominal_bytes, 96 * (1024**3))
+            _am_r, am_amb, _am_p, _am_ap = tpu_exporter._collect_unified_logical_ownership(
+                _am_devs, set(), {"00:04.1": "0", "00:05.0": "1"}, set(),
+            )
+            self.assertIn("1", am_amb)
+
+            # (an) R12-3: Physical map on `04.0->0` reserves `{0,1}` against unrelated `05.0->1` in collect_snapshot.
+            sep2_sys, sep2_dev, sep2_proc = _make_mock_pci_tree(
+                root / "r12_sep_phys_res",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0"},
+                    {"bdf": "0000:00:05.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1"},
+                ],
+                create_vfio_nodes=["0", "1"],
+            )
+            an_cli_sh = root / "mock-an-tpu-info.sh"
+            an_cli_sh.write_text(
+                "#!/bin/sh\n"
+                "cat <<'EOF'\n"
+                "TPU Device Status\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "| Device ID | Memory Usage (Used/Total) | Memory Bar Gauge   | HBM Bandwidth Util | TensorCore Duty Cycle |\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "| 0         | 2.0 GiB / 96.0 GiB        | [##........] 2.1%  | 5.0%               | 10.0%                 |\n"
+                "| 1         | 3.0 GiB / 96.0 GiB        | [##........] 3.1%  | 6.0%               | 20.0%                 |\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "EOF\n",
+                encoding="utf-8",
+            )
+            an_cli_sh.chmod(0o755)
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=sep2_sys, dev_root=sep2_dev, proc_root=sep2_proc,
+                    tpu_info_bin=str(an_cli_sh),
+                    physical_chip_map={"00:04.0": 0},
+                    chip_id_map={"00:05.0": "1"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            with _mock_vfio_char_lstat(), mock.patch.object(tpu_exporter, "validate_chip_id_map"):
+                an_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=sep2_sys, dev_root=sep2_dev, proc_root=sep2_proc,
+                    tpu_info_bin=str(an_cli_sh),
+                    physical_chip_map={"00:04.0": 0},
+                    chip_id_map={"00:05.0": "1"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            self.assertTrue(all(d.hbm_used_bytes is None for d in an_snap.devices))
+            self.assertIsNone(
+                next(rt for rt in an_snap.runtime_utilization if rt.runtime_chip == "1").mapped_pci_bdf
+            )
+            _an_r, an_amb, _an_p, _an_ap = tpu_exporter._collect_unified_logical_ownership(
+                tpu_exporter.discover_tpu_devices(sysfs_root=sep2_sys, dev_root=sep2_dev),
+                set(), {"00:05.0": "1"}, set(), physical_chip_map={"00:04.0": 0},
+            )
+            self.assertIn("1", an_amb)
+
+            # (ao) R12-4: Proved `0x0076` siblings sharing `chip_id=1` reserve `{2,3}` against explicit v6e->2.
+            mix_slot_sys, mix_slot_dev, mix_slot_proc = _make_mock_pci_tree(
+                root / "r12_proved_0076_res",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0", "chip_id": "1"},
+                    {"bdf": "0000:00:04.1", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1", "chip_id": "1"},
+                    {"bdf": "0000:00:05.0", "vendor": "0x1ae0", "device": "0x006f", "driver": "vfio-pci", "iommu_group": "2"},
+                ],
+                create_vfio_nodes=["0", "1", "2"],
+            )
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=mix_slot_sys, dev_root=mix_slot_dev, proc_root=mix_slot_proc,
+                    tpu_info_bin=None, chip_id_map={"00:05.0": "2"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            _ao_r, ao_amb, _ao_p, _ao_ap = tpu_exporter._collect_unified_logical_ownership(
+                tpu_exporter.discover_tpu_devices(sysfs_root=mix_slot_sys, dev_root=mix_slot_dev),
+                set(), {"00:05.0": "2"}, set(),
+            )
+            self.assertIn("2", ao_amb)
+
+            # (ap) R12-5: Oversized 3-function slot excluded from pairing and runtime joins.
+            ov3_sys, ov3_dev, ov3_proc = _make_mock_pci_tree(
+                root / "r12_oversized3",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0"},
+                    {"bdf": "0000:00:04.1", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1"},
+                    {"bdf": "0000:00:04.2", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "2"},
+                ],
+                create_vfio_nodes=["0", "1", "2"],
+            )
+            ov3_cli_sh = root / "mock-ov3-tpu-info.sh"
+            ov3_cli_sh.write_text(
+                "#!/bin/sh\n"
+                "cat <<'EOF'\n"
+                "TPU Device Status\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "| Device ID | Memory Usage (Used/Total) | Memory Bar Gauge   | HBM Bandwidth Util | TensorCore Duty Cycle |\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "| 0         | 2.0 GiB / 96.0 GiB        | [##........] 2.1%  | 5.0%               | 10.0%                 |\n"
+                "| 1         | 3.0 GiB / 96.0 GiB        | [##........] 3.1%  | 6.0%               | 20.0%                 |\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "EOF\n",
+                encoding="utf-8",
+            )
+            ov3_cli_sh.chmod(0o755)
+            with _mock_vfio_char_lstat():
+                ov3_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=ov3_sys, dev_root=ov3_dev, proc_root=ov3_proc,
+                    tpu_info_bin=str(ov3_cli_sh),
+                    chip_id_map={"00:04.0": "0", "00:04.2": "1"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            self.assertEqual(len(ov3_snap.runtime_utilization), 2)
+            self.assertTrue(all(d.runtime_chip_id is None and d.hbm_used_bytes is None for d in ov3_snap.devices))
+            self.assertTrue(all(rt.mapped_pci_bdf is None for rt in ov3_snap.runtime_utilization))
+
+            # (aq) R12-6/7/12/13: NUMA-split D2D logical map rejected; 0x0027 sibling physical conflict rejected;
+            # malformed UTF-8/0xff sysfs chip_id ignored; separate `.1` siblings NOT paired.
+            numa_split_sys, numa_split_dev, numa_split_proc = _make_mock_pci_tree(
+                root / "r12_numa_split_map",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0", "numa_node": "0"},
+                    {"bdf": "0000:80:05.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1", "numa_node": "1"},
+                ],
+                create_vfio_nodes=["0", "1"],
+            )
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=numa_split_sys, dev_root=numa_split_dev, proc_root=numa_split_proc,
+                    tpu_info_bin=None, chip_id_map={"0000:00:04.0": "0", "0000:80:05.0": "1"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=v2_sys, dev_root=v2_dev, proc_root=v2_proc,
+                    tpu_info_bin=None,
+                    physical_chip_map={"00:04.1": 0},
+                    chip_id_map={"00:04.0": "2"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            (sep2_sys / "bus" / "pci" / "devices" / "0000:00:04.0" / "chip_id").write_bytes(b"\xc2\xa01\xc2\xa0")
+            (sep2_sys / "bus" / "pci" / "devices" / "0000:00:05.0" / "chip_id").write_bytes(b"\xff")
+            mal_devs = tpu_exporter.discover_tpu_devices(sysfs_root=sep2_sys, dev_root=sep2_dev)
+            self.assertIsNone(mal_devs[0].runtime_chip_id)
+            self.assertIsNone(mal_devs[1].runtime_chip_id)
+            fn1_sys, fn1_dev, _fn1_proc = _make_mock_pci_tree(
+                root / "r12_sep_fn1",
+                devices=[
+                    {"bdf": "0000:00:04.1", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0", "chip_id": "1"},
+                    {"bdf": "0000:00:05.1", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1", "chip_id": "1"},
+                ],
+                create_vfio_nodes=["0", "1"],
+            )
+            fn1_devs = tpu_exporter.discover_tpu_devices(sysfs_root=fn1_sys, dev_root=fn1_dev)
+            _f1, _f2, fn1_ptok, *_rest = tpu_exporter._resolve_tpu7x_slot_and_pkg_maps(fn1_devs, set(), None)
+            self.assertEqual(fn1_ptok, {})
+
+            # (ar) R13-2: Explicit physical_chip_map=0 on 0x0076 04.0 reserves row 1 even when 04.0->0 mapped.
+            r13_2_sys, r13_2_dev, r13_2_proc = _make_mock_pci_tree(
+                root / "r13_2_phys_res",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0"},
+                    {"bdf": "0000:00:05.0", "vendor": "0x1ae0", "device": "0x006f", "driver": "vfio-pci", "iommu_group": "1"},
+                ],
+                create_vfio_nodes=["0", "1"],
+            )
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=r13_2_sys, dev_root=r13_2_dev, proc_root=r13_2_proc,
+                    tpu_info_bin=str(an_cli_sh),
+                    physical_chip_map={"00:04.0": 0},
+                    chip_id_map={"00:04.0": "0", "00:05.0": "1"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            with _mock_vfio_char_lstat(), mock.patch.object(tpu_exporter, "validate_chip_id_map"):
+                r13_2_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=r13_2_sys, dev_root=r13_2_dev, proc_root=r13_2_proc,
+                    tpu_info_bin=str(an_cli_sh),
+                    physical_chip_map={"00:04.0": 0},
+                    chip_id_map={"00:04.0": "0", "00:05.0": "1"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            self.assertIsNone(r13_2_snap.devices[1].hbm_used_bytes)
+            self.assertIsNone(
+                next(rt for rt in r13_2_snap.runtime_utilization if rt.runtime_chip == "1").mapped_pci_bdf
+            )
+
+            # (as) R13-3: Invalid slot IDs `4,6` do NOT prove per-core numbering for `05.0` (`chip_id=1`).
+            r13_3_sys, r13_3_dev, r13_3_proc = _make_mock_pci_tree(
+                root / "r13_3_bad_slot_ids",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0", "chip_id": "4"},
+                    {"bdf": "0000:00:04.1", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1", "chip_id": "6"},
+                    {"bdf": "0000:00:05.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "2", "chip_id": "1"},
+                ],
+                create_vfio_nodes=["0", "1", "2"],
+            )
+            r13_3_devs = tpu_exporter.discover_tpu_devices(sysfs_root=r13_3_sys, dev_root=r13_3_dev)
+            r13_3_rt, _ = tpu_exporter._resolve_raw_device_runtime_ids(r13_3_devs, set(), None)
+            self.assertIsNone(r13_3_rt.get("0000:00:05.0"))
+
+            # (at) R13-4: Logical map pairing separate nonzero functions `04.1->0`, `05.1->1` rejected.
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=fn1_sys, dev_root=fn1_dev, proc_root=r13_3_proc,
+                    tpu_info_bin=None, chip_id_map={"00:04.1": "0", "00:05.1": "1"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+
+            # (au) R13-5: Absent third function `04.2->1` on live `04.0/.1` rejected as oversized slot.
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=y_sys, dev_root=y_dev, proc_root=y_proc,
+                    tpu_info_bin=None, chip_id_map={"00:04.0": "0", "00:04.2": "1"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+
+            # (av) R13-6: Collapsed 0x0027 sibling logical key `04.1->2` collides with v6e `05.0->2`.
+            v2_mix_sys, v2_mix_dev, v2_mix_proc = _make_mock_pci_tree(
+                root / "r13_6_v2_mix",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0027", "driver": "vfio-pci", "iommu_group": "0"},
+                    {"bdf": "0000:00:04.1", "vendor": "0x1ae0", "device": "0x0027", "driver": "vfio-pci", "iommu_group": "1"},
+                    {"bdf": "0000:00:05.0", "vendor": "0x1ae0", "device": "0x006f", "driver": "vfio-pci", "iommu_group": "2"},
+                ],
+                create_vfio_nodes=["0", "1", "2"],
+            )
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=v2_mix_sys, dev_root=v2_mix_dev, proc_root=v2_mix_proc,
+                    tpu_info_bin=None, chip_id_map={"00:04.1": "2", "00:05.0": "2"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+
+            # (aw) R13-19: Explicit `--tpu7x-pci-layout 1fn` fails closed at startup without maps.
+            self.assertEqual(
+                tpu_exporter.main(
+                    [
+                        "--sysfs-root", str(y_sys),
+                        "--dev-root", str(y_dev),
+                        "--tpu7x-pci-layout", "1fn",
+                    ]
+                ),
+                1,
+            )
+
+            # (ax) R14-7: Oversized 3-fn slot (`04.0/.1/.2` with `4, 5, missing`) must NOT establish
+            # per-core numbering for separate `05.0` (`chip_id=1`) either directly or in full snapshot.
+            r14_7_sys, r14_7_dev, r14_7_proc = _make_mock_pci_tree(
+                root / "r14_7_oversized_missing",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0", "chip_id": "4"},
+                    {"bdf": "0000:00:04.1", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1", "chip_id": "5"},
+                    {"bdf": "0000:00:04.2", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "2"},
+                    {"bdf": "0000:00:05.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "3", "chip_id": "1"},
+                ],
+                create_vfio_nodes=["0", "1", "2", "3"],
+            )
+            r14_7_devs = tpu_exporter.discover_tpu_devices(sysfs_root=r14_7_sys, dev_root=r14_7_dev)
+            r14_7_rt, _ = tpu_exporter._resolve_raw_device_runtime_ids(r14_7_devs, set(), None)
+            self.assertIsNone(r14_7_rt.get("0000:00:05.0"))
+            with _mock_vfio_char_lstat():
+                r14_7_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=r14_7_sys, dev_root=r14_7_dev, proc_root=r14_7_proc,
+                    tpu_info_bin=str(ov3_cli_sh), runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            d5_14 = next(d for d in r14_7_snap.devices if d.pci_bdf == "0000:00:05.0")
+            self.assertIsNone(d5_14.hbm_used_bytes)
+            self.assertIsNone(
+                next(rt for rt in r14_7_snap.runtime_utilization if rt.runtime_chip == "1").mapped_pci_bdf
+            )
+            self.assertIn("pending live hardware confirmation", d5_14.model_name)
+
+            # (ay) R14-9: `--physical-chip-map` accepts 4x 1-fn `0x0075` `.0` mapped to 0..3 -> pairs (0,1)..(6,7).
+            r14_9_sys, r14_9_dev, r14_9_proc = _make_mock_pci_tree(
+                root / "r14_9_1fn_phys_map",
+                devices=[
+                    {"bdf": f"0000:00:{4 + i:02x}.0", "vendor": "0x1ae0", "device": "0x0075", "driver": "vfio-pci", "iommu_group": str(i)}
+                    for i in range(4)
+                ],
+                create_vfio_nodes=[str(i) for i in range(4)],
+            )
+            r14_9_cli_sh = root / "mock-r14-9-tpu-info.sh"
+            r14_9_cli_sh.write_text(
+                "#!/bin/sh\n"
+                "cat <<'EOF'\n"
+                "TPU Device Status\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "| Device ID | Memory Usage (Used/Total) | Memory Bar Gauge   | HBM Bandwidth Util | TensorCore Duty Cycle |\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                + "".join(
+                    f"| {idx}         | 1.0 GiB / 96.0 GiB        | [#.........] 1.0%  | 5.0%               | 10.0%                 |\n"
+                    for idx in range(8)
+                )
+                + "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "EOF\n",
+                encoding="utf-8",
+            )
+            r14_9_cli_sh.chmod(0o755)
+            with _mock_vfio_char_lstat():
+                r14_9_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=r14_9_sys, dev_root=r14_9_dev, proc_root=r14_9_proc,
+                    tpu_info_bin=str(r14_9_cli_sh),
+                    physical_chip_map={"00:04.0": 0, "00:05.0": 1, "00:06.0": 2, "00:07.0": 3},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            self.assertEqual(len(r14_9_snap.runtime_utilization), 8)
+            self.assertTrue(all(rt.mapped_pci_bdf is not None for rt in r14_9_snap.runtime_utilization))
+
+            # (az) R15-7 & R16-6: Conflicting `--physical-chip-map {"04.0": 0}` vs `--chip-id-map {"05.0": "1"}`
+            # AND mixed-gen v6e `08.0->1` rejected cleanly at startup validation (`ValueError`).
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=r14_9_sys, dev_root=r14_9_dev, proc_root=r14_9_proc,
+                    tpu_info_bin=None,
+                    physical_chip_map={"00:04.0": 0},
+                    chip_id_map={"00:05.0": "1"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            r16_6_sys, r16_6_dev, r16_6_proc = _make_mock_pci_tree(
+                root / "r16_6_mixed_gen_conflict",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0075", "driver": "vfio-pci", "iommu_group": "0"},
+                    {"bdf": "0000:00:08.0", "vendor": "0x1ae0", "device": "0x006f", "driver": "vfio-pci", "iommu_group": "1"},
+                ],
+                create_vfio_nodes=["0", "1"],
+            )
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=r16_6_sys, dev_root=r16_6_dev, proc_root=r16_6_proc,
+                    tpu_info_bin=None,
+                    physical_chip_map={"00:04.0": 0},
+                    chip_id_map={"00:08.0": "1"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+
+            # (ba) R17-3: Consistent `--physical-chip-map` on `0x0076` with sysfs logical IDs
+            # `04.0->0, 04.1->1` preserves both telemetry-to-BDF joins without ambiguity.
+            r17_3_sys, r17_3_dev, r17_3_proc = _make_mock_pci_tree(
+                root / "r17_3_sysfs_phys_consistent",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0", "chip_id": "0"},
+                    {"bdf": "0000:00:04.1", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "1", "chip_id": "1"},
+                ],
+                create_vfio_nodes=["0", "1"],
+            )
+            r17_3_cli = root / "mock-r17-3-tpu-info.sh"
+            r17_3_cli.write_text(
+                "#!/bin/sh\n"
+                "cat <<'EOF'\n"
+                "TPU Device Status\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "| Device ID | Memory Usage (Used/Total) | Memory Bar Gauge   | HBM Bandwidth Util | TensorCore Duty Cycle |\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "| 0         | 1.0 GiB / 96.0 GiB        | [#.........] 1.0%  | 5.0%               | 10.0%                 |\n"
+                "| 1         | 2.0 GiB / 96.0 GiB        | [#.........] 2.0%  | 6.0%               | 12.0%                 |\n"
+                "+-----------+---------------------------+--------------------+--------------------+-----------------------+\n"
+                "EOF\n",
+                encoding="utf-8",
+            )
+            r17_3_cli.chmod(0o755)
+            with _mock_vfio_char_lstat():
+                r17_3_snap = tpu_exporter.collect_snapshot(
+                    sysfs_root=r17_3_sys, dev_root=r17_3_dev, proc_root=r17_3_proc,
+                    tpu_info_bin=str(r17_3_cli),
+                    physical_chip_map={"00:04.0": 0},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            by_dev_r17 = {rt.runtime_chip: rt.mapped_pci_bdf for rt in r17_3_snap.runtime_utilization}
+            self.assertEqual(by_dev_r17, {"0": "0000:00:04.0", "1": "0000:00:04.1"})
+            self.assertEqual([d.hbm_used_bytes for d in r17_3_snap.devices], [1 * 1024**3, 2 * 1024**3])
+
+            # (bb) R17-4: Mixed-gen physical-vs-logical map collisions fail validation symmetrically
+            # for v6e physical + 1-fn Ironwood logical AND lone 2-fn Ironwood physical + v6e logical.
+            r17_4a_sys, r17_4a_dev, r17_4a_proc = _make_mock_pci_tree(
+                root / "r17_4a_v6e_phys_tpu7x_1fn_map",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x006f", "driver": "vfio-pci", "iommu_group": "0"},
+                    {"bdf": "0000:00:05.0", "vendor": "0x1ae0", "device": "0x0075", "driver": "vfio-pci", "iommu_group": "1"},
+                ],
+                create_vfio_nodes=["0", "1"],
+            )
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=r17_4a_sys, dev_root=r17_4a_dev, proc_root=r17_4a_proc,
+                    tpu_info_bin=None,
+                    physical_chip_map={"00:04.0": 0},
+                    chip_id_map={"00:05.0": "0"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            r17_4b_sys, r17_4b_dev, r17_4b_proc = _make_mock_pci_tree(
+                root / "r17_4b_lone_2fn_phys_v6e_map",
+                devices=[
+                    {"bdf": "0000:00:04.0", "vendor": "0x1ae0", "device": "0x0076", "driver": "vfio-pci", "iommu_group": "0"},
+                    {"bdf": "0000:00:05.0", "vendor": "0x1ae0", "device": "0x006f", "driver": "vfio-pci", "iommu_group": "1"},
+                ],
+                create_vfio_nodes=["0", "1"],
+            )
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=r17_4b_sys, dev_root=r17_4b_dev, proc_root=r17_4b_proc,
+                    tpu_info_bin=None,
+                    physical_chip_map={"00:04.0": 0},
+                    chip_id_map={"00:05.0": "0"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
+            # R18-2: Consistent logical map on lone 0x0076 `04.0->0` + physical `04.0->0` still reserves `1`.
+            with self.assertRaises(ValueError):
+                tpu_exporter.collect_snapshot(
+                    sysfs_root=r17_4b_sys, dev_root=r17_4b_dev, proc_root=r17_4b_proc,
+                    tpu_info_bin=None,
+                    physical_chip_map={"00:04.0": 0},
+                    chip_id_map={"00:04.0": "0", "00:05.0": "1"},
+                    runtime_metrics_addr="", shm_root=root / "no-shm",
+                )
 
     def _assert_valid_prometheus_text(self, text: str) -> None:
         lines = [ln for ln in text.splitlines() if ln.strip()]

@@ -61,11 +61,13 @@ import urllib.request
 
 GOOGLE_PCI_VENDOR_ID = "0x1ae0"
 
-# Known Google Cloud TPU PCI device IDs under vendor 0x1ae0.
-# Values: (generation_slug, display_name, nominal_hbm_bytes_per_pci_device)
+# Google Cloud TPU PCI device IDs under vendor 0x1ae0 (provisional `tpu7x`
+# `0x0075`/`0x0076` candidates pending live Day-1 `lspci -nn`).
+# Values: (generation_slug, display_name, nominal_hbm_bytes_per_logical_chiplet)
 # Note: Ironwood (`tpu7x`, `0x0075`/`0x0076`) uses a dual-chiplet architecture
-# (192 GiB per physical chip = 96 GiB per exposed PCI function/chiplet, so a
-# 4-chip / 8-PCI-function VM aggregates to 8 * 96 GiB = 768 GiB).
+# (96 GiB HBM3e per logical chiplet = 192 GiB per physical package; both
+# 4-package 1-fn dual-chiplet `4 * 2 * 96 GiB` and 2-fn `8 * 96 GiB` layouts
+# aggregate to 768 GiB total HBM3e).
 TPU_PCI_DEVICES: Dict[str, Tuple[str, str, int]] = {
     "0x0027": ("v2-v3", "TPU v2/v3", 16 * 1024**3),
     "0x0056": ("v4lite", "TPU v4lite", 8 * 1024**3),
@@ -75,7 +77,7 @@ TPU_PCI_DEVICES: Dict[str, Tuple[str, str, int]] = {
     "0x006e": ("v6e-pf", "TPU v6e (PF)", 32 * 1024**3),
     "0x006f": ("v6e", "TPU v6e (Trillium)", 32 * 1024**3),
     "0x0075": ("tpu7x", "TPU tpu7x (Ironwood, pending live hardware confirmation #21)", 96 * 1024**3),
-    "0x0076": ("tpu7x", "TPU tpu7x (Ironwood)", 96 * 1024**3),
+    "0x0076": ("tpu7x", "TPU tpu7x (Ironwood, pending live hardware confirmation #21)", 96 * 1024**3),
 }
 
 # Legacy Cloud TPU v2/v3 (0x0027) expose two PCI core functions per physical chip
@@ -159,12 +161,14 @@ class TpuTelemetry:
     hbm_bandwidth_utilization_percent: Optional[float] = None
     aer_correctable_total: Optional[int] = None
     aer_fatal_total: Optional[int] = None
+    sibling_pci_bdfs: List[str] = field(default_factory=list)
     sibling_aer_counters: Dict[str, Tuple[Optional[int], Optional[int]]] = field(default_factory=dict)
     sibling_iommu_groups: List[str] = field(default_factory=list)
     unverified_sibling_vfio: bool = False
     shm_hbm_allocated_bytes: Optional[int] = None
     mxu_active_cycles: Optional[int] = None
     dma_bytes_transferred: Optional[int] = None
+    pcie_root: str = ""
 
 
 @dataclass
@@ -205,6 +209,25 @@ def _read_text(path: Path) -> Optional[str]:
         return path.read_text(encoding="utf-8").strip()
     except OSError:
         return None
+
+
+def _read_sysfs_chip_id(path: Path) -> Optional[int]:
+    """Read sysfs `chip_id` strictly as bounded non-negative ASCII decimal (`0..65535`)."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in raw:
+        return None
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    stripped = text.strip(" \t\r\n")
+    if not stripped or len(stripped) > 5 or not stripped.isdigit():
+        return None
+    val = int(stripped, 10)
+    return val if 0 <= val <= _MAX_RUNTIME_DEVICE_ID else None
 
 
 def _read_symlink_name(path: Path) -> Optional[str]:
@@ -261,7 +284,15 @@ _GEN_DEVICES_PER_CHIP: Dict[str, int] = {
 # `tpu7x-standard-4t`); `hbm_gib_per_logical_device` = HBM3e GiB per logical
 # device (96 GiB on tpu7x). `0x1ae0:0x0075` is provisional pending Day-1
 # `lspci -nn` capture.
-TPU_CHIPLETS_PER_PKG: Dict[str, int] = dict(_GEN_DEVICES_PER_CHIP)
+TPU_CHIPLETS_PER_PKG: Dict[str, int] = {
+    "tpu7x": 2,
+    "v5e": 1,
+    "v6e": 1,
+    "v6e-pf": 1,
+    "v5p": 1,
+    "v4": 1,
+    "v4lite": 1,
+}
 TPU_HBM_GIB_PER_LOGICAL_DEVICE: Dict[str, int] = {
     "tpu7x": 96,
     "v5e": 16,
@@ -297,6 +328,75 @@ def _read_fdinfo_flags(fdinfo_path: Path) -> Tuple[Optional[int], bool]:
 
 
 _VFIO_DEVNUM_RE = re.compile(r"^[0-9]+:[0-9]+$")
+_SYSFS_PCI_ROOT_RE = re.compile(r"^pci([0-9a-fA-F]{4}:[0-9a-fA-F]{2})$")
+_PCI_BDF_RE = re.compile(r"^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$")
+_VFIO_PATH_RE = re.compile(r"^/dev/vfio/(?:[0-9]+|devices/vfio[0-9]+)$")
+VALID_TPU7X_PCI_LAYOUTS = ("auto", "1fn", "2fn")
+
+
+def _parse_pci_domain_bus(pci_bdf: str) -> Optional[Tuple[str, int]]:
+    parts = pci_bdf.strip().lower().split(":")
+    if len(parts) < 2:
+        return None
+    try:
+        return parts[0], int(parts[1], 16)
+    except ValueError:
+        return None
+
+
+def _scan_pcie_bridge_roots(sysfs_root: Optional[Path]) -> Dict[Tuple[str, int], set[str]]:
+    """Map `(pci_domain_hex, bus_num)` -> set of PCIe root complexes via sysfs bridges."""
+    if sysfs_root is None:
+        return {}
+    pci_devices_dir = sysfs_root / "bus" / "pci" / "devices"
+    bus_to_roots: Dict[Tuple[str, int], set[str]] = {}
+    if not pci_devices_dir.is_dir():
+        return bus_to_roots
+    try:
+        entries = list(pci_devices_dir.iterdir())
+    except OSError:
+        return bus_to_roots
+    for entry in entries:
+        sec_txt = _read_text(entry / "secondary_bus_number")
+        sub_txt = _read_text(entry / "subordinate_bus_number")
+        if not sec_txt or not sub_txt:
+            continue
+        parsed = _parse_pci_domain_bus(entry.name)
+        if parsed is None:
+            continue
+        dom_hex, _bridge_bus = parsed
+        try:
+            sec_bus = int(sec_txt, 0)
+            sub_bus = int(sub_txt, 0)
+        except ValueError:
+            continue
+        if not (0 <= sec_bus <= sub_bus <= 255):
+            continue
+        root = _resolve_pcie_root_complex(entry)
+        for bus_num in range(sec_bus, sub_bus + 1):
+            bus_to_roots.setdefault((dom_hex, bus_num), set()).add(root)
+    return bus_to_roots
+
+
+def _pcie_root_complex(pci_bdf: str) -> str:
+    """Return `<domain>:<bus>` prefix from a PCI BDF when sysfs root bridge is absent."""
+    parts = pci_bdf.strip().split(":")
+    if len(parts) >= 2:
+        return f"{parts[0]}:{parts[1]}"
+    return pci_bdf.strip()
+
+
+def _resolve_pcie_root_complex(pci_entry: Path) -> str:
+    """Derive PCIe root complex (`<domain>:<root_bus>`) from resolved sysfs ancestry."""
+    try:
+        resolved = Path(os.path.realpath(pci_entry))
+    except OSError:
+        resolved = pci_entry
+    for part in resolved.parts:
+        m = _SYSFS_PCI_ROOT_RE.match(part)
+        if m:
+            return m.group(1).lower()
+    return _pcie_root_complex(pci_entry.name)
 
 
 def _read_kernel_vfio_devnum(sysfs_root: Path, group: Optional[str] = None) -> Optional[str]:
@@ -611,6 +711,30 @@ def _split_table_cells(line: str) -> Optional[List[str]]:
     return cells
 
 
+def _classify_util_row_key(raw_key: str) -> Optional[Tuple[str, str]]:
+    """Classify valid runtime row keys as `('id'|'bdf'|'vfio', canonical_key)`."""
+    stripped = raw_key.strip()
+    if not stripped:
+        return None
+    parsed = _parse_runtime_device_id(stripped)
+    if parsed is not None:
+        return ("id", str(parsed))
+    if _PCI_BDF_RE.fullmatch(stripped):
+        return ("bdf", stripped.lower())
+    if _VFIO_PATH_RE.fullmatch(stripped):
+        return ("vfio", stripped)
+    return None
+
+
+def _canonical_runtime_row_key(raw_key: str) -> str:
+    """Canonicalize bounded numeric IDs and recognized BDF/VFIO aliases."""
+    stripped = raw_key.strip()
+    classified = _classify_util_row_key(stripped)
+    if classified is not None:
+        return classified[1]
+    return stripped
+
+
 def parse_tpu_info_output(output: str) -> Dict[str, _TpuInfoRow]:
     """Parse `tpu-info` stdout tables (both Unicode box and ASCII pipe styles).
 
@@ -680,7 +804,7 @@ def parse_tpu_info_output(output: str) -> Dict[str, _TpuInfoRow]:
         if section not in ("chips", "utilization", "device_status", "process_monitor"):
             continue
 
-        chip_key = cells[0]
+        chip_key = _canonical_runtime_row_key(cells[0]) if cells[0] else ""
         if not chip_key:
             # Handle wrapped multi-line Rich headers where col 0 is blank.
             for idx, col_hdr in enumerate(cells):
@@ -2410,18 +2534,278 @@ def _resolve_tpu_device_spec(device_id: str, subsystem_device: str) -> Tuple[str
     return TPU_PCI_DEVICES[device_id]
 
 
+_SHORT_PCI_BDF_RE = re.compile(r"^[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
+_CANON_PCI_BDF_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
+
+
+def _canon_map_bdf(raw_key: str) -> str:
+    norm = raw_key.strip().lower()
+    if _SHORT_PCI_BDF_RE.match(norm):
+        return f"0000:{norm}"
+    return norm
+
+
+def _canon_physical_chip_map(
+    raw_map: Optional[Dict[str, int]],
+) -> Optional[Dict[str, int]]:
+    """Validate and canonicalize `--physical-chip-map` keys (`00:04.0` -> `0000:00:04.0`)."""
+    if not raw_map:
+        return None
+    out: Dict[str, int] = {}
+    raw_sources: Dict[str, str] = {}
+    for raw_k, raw_v in raw_map.items():
+        if not isinstance(raw_k, str) or not raw_k.strip():
+            raise ValueError(f"Invalid --physical-chip-map key {raw_k!r}: expected PCI BDF")
+        if raw_k.strip().startswith("/"):
+            raise ValueError(
+                f"Invalid --physical-chip-map key {raw_k!r}: expected PCI BDF, not VFIO path"
+            )
+        cb = _canon_map_bdf(raw_k)
+        if not _CANON_PCI_BDF_RE.match(cb):
+            raise ValueError(
+                f"Invalid --physical-chip-map PCI BDF key {raw_k!r}: expected DDDD:BB:DD.F"
+            )
+        if isinstance(raw_v, bool):
+            raise ValueError(
+                f"Invalid --physical-chip-map value {raw_v!r} for {raw_k!r}: expected non-negative integer"
+            )
+        parsed_v = _parse_runtime_device_id(str(raw_v).strip())
+        if parsed_v is None:
+            raise ValueError(
+                f"Invalid --physical-chip-map value {raw_v!r} for {raw_k!r}: "
+                "expected non-negative physical chip integer"
+            )
+        if cb in out and out[cb] != parsed_v:
+            raise ValueError(
+                f"--physical-chip-map assigns conflicting physical IDs ({out[cb]} via {raw_sources[cb]!r} "
+                f"and {parsed_v} via {raw_k!r}) to PCI BDF {cb}"
+            )
+        out[cb] = parsed_v
+        raw_sources[cb] = raw_k
+    return out
+
+
+def _tpu7x_dom_key(dev: TpuTelemetry) -> Tuple[str, Optional[int], str]:
+    root = dev.pcie_root or _pcie_root_complex(dev.pci_bdf)
+    if dev.numa_node is not None and dev.numa_node >= 0:
+        return ("numa", dev.numa_node, root)
+    return ("pcie", None, root)
+
+
+def _tpu7x_dual_chiplet_pkg_bdfs(
+    devices: Sequence[TpuTelemetry],
+    *,
+    physical_chip_map: Optional[Dict[str, int]] = None,
+    chip_id_map: Optional[Dict[str, str]] = None,
+    tpu7x_pci_layout: str = "auto",
+    bridge_bus_to_roots: Optional[Dict[Tuple[str, int], set[str]]] = None,
+) -> set[str]:
+    """Return BDFs of Ironwood (`tpu7x`) devices representing full 1-fn dual-chiplet packages.
+
+    Returns an empty set when `tpu7x_pci_layout=="2fn"` or the host exhibits a
+    2-function-per-package layout (provisional `0x0076` 2-fn candidate pending
+    Day-1 `lspci -nn`, non-`.0` PCI functions, >4 `tpu7x` PCI functions,
+    multifunction slot siblings, absent mapped same-slot siblings, or
+    same-domain shared non-negative integer sysfs `chip_id` /
+    `physical_chip_map` pairs). When `tpu7x_pci_layout=="1fn"`, raises
+    `ValueError` if any of those 2-fn topology indicators contradicts 1-fn mode.
+    """
+    physical_chip_map = _canon_physical_chip_map(physical_chip_map)
+    tpu7x_devs = [d for d in devices if d.generation == "tpu7x"]
+    if not tpu7x_devs:
+        return set()
+    if tpu7x_pci_layout == "2fn":
+        return set()
+
+    slot_counts_all: Dict[str, int] = {}
+    for d in tpu7x_devs:
+        sl = d.pci_bdf.rsplit(".", 1)[0]
+        slot_counts_all[sl] = slot_counts_all.get(sl, 0) + 1
+    hw_two_fn = (
+        any(d.device_id == "0x0076" for d in tpu7x_devs)
+        or any(not d.pci_bdf.endswith(".0") for d in tpu7x_devs)
+        or len(tpu7x_devs) > 4
+        or any(cnt > 1 for cnt in slot_counts_all.values())
+    )
+
+    slot_counts: Dict[str, int] = {}
+    rid_counts: Dict[Tuple[Any, int], int] = {}
+    phys_counts: Dict[Tuple[Any, int], int] = {}
+    non_tpu7x_bdfs: set[str] = set()
+    for d in devices:
+        if d.generation != "tpu7x":
+            non_tpu7x_bdfs.add(d.pci_bdf)
+            non_tpu7x_bdfs.update(d.sibling_pci_bdfs)
+    by_bdf = {d.pci_bdf: d for d in tpu7x_devs}
+
+    def _dom_key(dev: Optional[TpuTelemetry], bdf: str) -> Tuple[str, Optional[int], str]:
+        root = (dev.pcie_root or _pcie_root_complex(bdf)) if dev else _pcie_root_complex(bdf)
+        if dev is not None and dev.numa_node is not None and dev.numa_node >= 0:
+            return ("numa", dev.numa_node, root)
+        return ("pcie", None, root)
+
+    live_slot_doms: Dict[str, set[Tuple[str, Optional[int], str]]] = {}
+    live_bus_roots: Dict[Tuple[str, int], set[str]] = {}
+    live_bus_doms: Dict[Tuple[str, int], set[Tuple[str, Optional[int], str]]] = {}
+    live_root_doms: Dict[str, set[Tuple[str, Optional[int], str]]] = {}
+    for d in tpu7x_devs:
+        slot = d.pci_bdf.rsplit(".", 1)[0]
+        slot_counts[slot] = slot_counts.get(slot, 0) + 1
+        dom = _dom_key(d, d.pci_bdf)
+        root = dom[2]
+        live_slot_doms.setdefault(slot, set()).add(dom)
+        live_root_doms.setdefault(root, set()).add(dom)
+        parsed_cb = _parse_pci_domain_bus(d.pci_bdf)
+        if parsed_cb is not None:
+            live_bus_roots.setdefault(parsed_cb, set()).add(root)
+            live_bus_doms.setdefault(parsed_cb, set()).add(dom)
+        parsed_rid = _parse_runtime_device_id(d.runtime_chip_id)
+        if parsed_rid is not None:
+            rid_counts[(dom, parsed_rid)] = rid_counts.get((dom, parsed_rid), 0) + 1
+
+    # Mapped absent siblings on a live Ironwood slot (e.g. `04.1 -> 0` when only `04.0`
+    # is visible) prove that slot is a 2-function package rather than a 1-fn card.
+    if chip_id_map:
+        for raw_k in chip_id_map:
+            if not isinstance(raw_k, str) or raw_k.strip().startswith("/"):
+                continue
+            cb = _canon_map_bdf(raw_k)
+            if cb in by_bdf or cb in non_tpu7x_bdfs or not _CANON_PCI_BDF_RE.match(cb):
+                continue
+            c_slot = cb.rsplit(".", 1)[0]
+            if c_slot in live_slot_doms:
+                slot_counts[c_slot] = slot_counts.get(c_slot, 0) + 1
+
+    map_two_fn = False
+    if physical_chip_map:
+        tpu7x_map_bdfs = {b for b in physical_chip_map if b not in non_tpu7x_bdfs}
+        live_roots = {d.pcie_root or _pcie_root_complex(d.pci_bdf) for d in tpu7x_devs}
+
+        def _place_absent_map_bdf(
+            bdf: str,
+        ) -> Optional[Tuple[Tuple[str, Optional[int], str], ...]]:
+            slot = bdf.rsplit(".", 1)[0]
+            if slot in live_slot_doms:
+                return tuple(sorted(live_slot_doms[slot]))
+            parsed_cb = _parse_pci_domain_bus(bdf)
+            placed_root: Optional[str] = None
+            b_bridge_roots = (
+                bridge_bus_to_roots.get(parsed_cb, set())
+                if bridge_bus_to_roots and parsed_cb is not None
+                else set()
+            )
+            if b_bridge_roots:
+                if len(b_bridge_roots) == 1:
+                    cand = next(iter(b_bridge_roots))
+                    if cand in live_roots:
+                        placed_root = cand
+            else:
+                if parsed_cb is not None and len(live_bus_roots.get(parsed_cb, set())) == 1:
+                    cand = next(iter(live_bus_roots[parsed_cb]))
+                    if cand in live_roots:
+                        placed_root = cand
+                elif not bdf.endswith(".0"):
+                    cand = _pcie_root_complex(bdf)
+                    if cand in live_roots:
+                        placed_root = cand
+            if placed_root is None:
+                return None
+            if parsed_cb is not None and len(live_bus_doms.get(parsed_cb, set())) == 1:
+                return (next(iter(live_bus_doms[parsed_cb])),)
+            if len(live_root_doms.get(placed_root, set())) == 1:
+                return (next(iter(live_root_doms[placed_root])),)
+            return (("pcie", None, placed_root),)
+
+        placed_absent: Dict[str, Tuple[Tuple[str, Optional[int], str], ...]] = {}
+        relevant_map_bdfs: set[str] = set()
+        for b in tpu7x_map_bdfs:
+            if b in by_bdf:
+                relevant_map_bdfs.add(b)
+                continue
+            doms = _place_absent_map_bdf(b)
+            if doms:
+                placed_absent[b] = doms
+                relevant_map_bdfs.add(b)
+
+        combined_bdfs = {d.pci_bdf for d in tpu7x_devs} | relevant_map_bdfs
+        if len(combined_bdfs) > 4 or any(not b.endswith(".0") for b in combined_bdfs):
+            map_two_fn = True
+        for b in relevant_map_bdfs:
+            dev_obj = by_bdf.get(b)
+            pid = int(physical_chip_map[b])
+            if dev_obj is not None:
+                dom = _dom_key(dev_obj, b)
+                phys_counts[(dom, pid)] = phys_counts.get((dom, pid), 0) + 1
+            else:
+                slot = b.rsplit(".", 1)[0]
+                slot_counts[slot] = slot_counts.get(slot, 0) + 1
+                for dom in placed_absent.get(b, ()):
+                    phys_counts[(dom, pid)] = phys_counts.get((dom, pid), 0) + 1
+
+    detected_two_fn = (
+        hw_two_fn
+        or map_two_fn
+        or any(cnt >= 2 for cnt in slot_counts.values())
+        or any(cnt >= 2 for cnt in rid_counts.values())
+        or any(cnt >= 2 for cnt in phys_counts.values())
+    )
+    if detected_two_fn:
+        if tpu7x_pci_layout == "1fn":
+            raise ValueError(
+                "--tpu7x-pci-layout=1fn contradicts detected 2-fn Ironwood topology "
+                "(0x0076, non-.0 function, >4 functions, multifunction slot, or shared package evidence)"
+            )
+        return set()
+    return {d.pci_bdf for d in tpu7x_devs}
+
+
+def _apply_tpu_nominal_hbm_topology(
+    devices: List[TpuTelemetry],
+    *,
+    physical_chip_map: Optional[Dict[str, int]] = None,
+    chip_id_map: Optional[Dict[str, str]] = None,
+    tpu7x_pci_layout: str = "auto",
+    bridge_bus_to_roots: Optional[Dict[Tuple[str, int], set[str]]] = None,
+) -> None:
+    """Compute nominal HBM bytes from `TPU_CHIPLETS_PER_PKG` and `TPU_HBM_GIB_PER_LOGICAL_DEVICE`."""
+    dual_chiplet_pkg_bdfs = _tpu7x_dual_chiplet_pkg_bdfs(
+        devices,
+        physical_chip_map=physical_chip_map,
+        chip_id_map=chip_id_map,
+        tpu7x_pci_layout=tpu7x_pci_layout,
+        bridge_bus_to_roots=bridge_bus_to_roots,
+    )
+
+    for d in devices:
+        if d.hbm_nominal_bytes <= 0:
+            continue
+        per_device_gib = TPU_HBM_GIB_PER_LOGICAL_DEVICE.get(d.generation)
+        if per_device_gib is None or per_device_gib <= 0:
+            continue
+        chiplets = (
+            max(1, TPU_CHIPLETS_PER_PKG.get(d.generation, 1))
+            if d.pci_bdf in dual_chiplet_pkg_bdfs
+            else 1
+        )
+        nominal = int(per_device_gib) * int(chiplets) * (1024**3)
+        d.hbm_nominal_bytes = nominal
+        d.hbm_total_bytes = nominal if nominal > 0 else None
+
+
 def _collect_iommu_group_membership(
     sysfs_root: Path,
     pci_entries: Sequence[Path],
-) -> Tuple[Dict[str, set[str]], Dict[str, bool]]:
+) -> Tuple[Dict[str, set[str]], Dict[str, bool], Dict[str, set[str]]]:
     """Collect full PCI member sets per IOMMU group across sysfs.
 
-    Returns `(members_by_group, group_devices_dir_readable)`. A group is only
-    considered verifiable for exclusivity when its authoritative
-    `/sys/kernel/iommu_groups/<group>/devices` directory was present and readable.
+    Returns `(members_by_group, group_devices_dir_readable, kernel_members_by_group)`.
+    A group is only considered verifiable for exclusivity when its authoritative
+    `/sys/kernel/iommu_groups/<group>/devices` directory was present, readable,
+    non-empty, and explicitly lists the candidate endpoint itself.
     """
     members: Dict[str, set[str]] = {}
     readable: Dict[str, bool] = {}
+    kernel_members: Dict[str, set[str]] = {}
 
     for entry in pci_entries:
         grp = _read_symlink_name(entry / "iommu_group") or ""
@@ -2442,10 +2826,12 @@ def _collect_iommu_group_membership(
                 grp_members = {m.name for m in dev_dir.iterdir()}
             except OSError:
                 continue
-            readable[grp_dir.name] = True
-            members.setdefault(grp_dir.name, set()).update(grp_members)
+            if grp_members:
+                readable[grp_dir.name] = True
+                kernel_members[grp_dir.name] = set(grp_members)
+                members.setdefault(grp_dir.name, set()).update(grp_members)
 
-    return members, readable
+    return members, readable, kernel_members
 
 
 _VFIO_VIABLE_DRIVERS = frozenset({"vfio-pci", "pci-stub", "pcieport"})
@@ -2491,14 +2877,24 @@ def _is_vfio_group_viable(
 def discover_tpu_devices(
     sysfs_root: Path = Path("/sys"),
     dev_root: Path = Path("/dev"),
+    *,
+    physical_chip_map: Optional[Dict[str, int]] = None,
+    chip_id_map: Optional[Dict[str, str]] = None,
+    tpu7x_pci_layout: str = "auto",
+    bridge_bus_to_roots: Optional[Dict[Tuple[str, int], set[str]]] = None,
 ) -> List[TpuTelemetry]:
     """Scan sysfs PCI devices for vendor 0x1ae0 and resolve VFIO nodes."""
+    if tpu7x_pci_layout not in VALID_TPU7X_PCI_LAYOUTS:
+        raise ValueError(
+            f"Invalid --tpu7x-pci-layout {tpu7x_pci_layout!r}; "
+            f"expected one of {', '.join(VALID_TPU7X_PCI_LAYOUTS)}"
+        )
     pci_dir = sysfs_root / "bus" / "pci" / "devices"
     if not pci_dir.is_dir():
         return []
 
     pci_entries = sorted(pci_dir.iterdir(), key=lambda p: p.name)
-    group_members, group_dir_readable = _collect_iommu_group_membership(
+    group_members, group_dir_readable, group_kernel_members = _collect_iommu_group_membership(
         sysfs_root, pci_entries
     )
 
@@ -2537,7 +2933,9 @@ def discover_tpu_devices(
                 pci_enabled = int(enable_raw, 0) > 0
             except ValueError:
                 pci_enabled = False
-        runtime_chip_id = _read_text(entry / "chip_id") or None
+        parsed_chip_id = _read_sysfs_chip_id(entry / "chip_id")
+        runtime_chip_id = str(parsed_chip_id) if parsed_chip_id is not None else None
+        pcie_root = _resolve_pcie_root_complex(entry)
 
         numa_raw = _read_text(entry / "numa_node")
         numa_node: Optional[int] = None
@@ -2563,12 +2961,14 @@ def discover_tpu_devices(
         # vfio-pci binding, a viable IOMMU group (no sibling endpoint bound to
         # a conflicting host driver), and verified non-symlink character device
         # nodes matching kernel sysfs major:minor for /dev/vfio/vfio and /dev/vfio/<group>.
+        kernel_grp = group_kernel_members.get(iommu_group, set())
         vfio_group_viable = _is_vfio_group_viable(
             sysfs_root, iommu_group, group_members, group_dir_readable
         )
         healthy = (
             driver == "vfio-pci"
             and bool(iommu_group)
+            and entry.name in kernel_grp
             and vfio_group_viable
             and vfio_group_verified
             and vfio_container_verified
@@ -2584,6 +2984,7 @@ def discover_tpu_devices(
             driver == "vfio-pci"
             and bool(iommu_group)
             and group_dir_readable.get(iommu_group, False)
+            and entry.name in kernel_grp
             and full_members == {entry.name}
         )
 
@@ -2603,6 +3004,10 @@ def discover_tpu_devices(
                     existing.model_name = model_name
                     existing.hbm_nominal_bytes = nominal_hbm
                     existing.hbm_total_bytes = nominal_hbm if nominal_hbm > 0 else None
+                if existing.pci_bdf and existing.pci_bdf not in existing.sibling_pci_bdfs:
+                    existing.sibling_pci_bdfs.append(existing.pci_bdf)
+                if entry.name not in existing.sibling_pci_bdfs:
+                    existing.sibling_pci_bdfs.append(entry.name)
                 if aer_correctable is not None or aer_fatal is not None:
                     existing.sibling_aer_counters[entry.name] = (aer_correctable, aer_fatal)
                 if iommu_group and iommu_group != existing.iommu_group:
@@ -2622,6 +3027,8 @@ def discover_tpu_devices(
                         and existing.driver == "vfio-pci"
                         and bool(iommu_group)
                         and group_dir_readable.get(iommu_group, False)
+                        and entry.name in kernel_grp
+                        and (not existing.pci_bdf or existing.pci_bdf in kernel_grp)
                         and full_members <= {existing.pci_bdf, entry.name}
                     )
                     existing.vfio_group_exclusive = (
@@ -2655,11 +3062,23 @@ def discover_tpu_devices(
             vfio_group_exclusive=vfio_group_exclusive,
             aer_correctable_total=aer_correctable,
             aer_fatal_total=aer_fatal,
+            pcie_root=pcie_root,
         )
         discovered.append(chip)
         if device_id in LEGACY_DUAL_FUNCTION_DEVICE_IDS:
             legacy_by_base_addr[entry.name.rsplit(".", 1)[0]] = chip
 
+    _apply_tpu_nominal_hbm_topology(
+        discovered,
+        physical_chip_map=physical_chip_map,
+        chip_id_map=chip_id_map,
+        tpu7x_pci_layout=tpu7x_pci_layout,
+        bridge_bus_to_roots=(
+            bridge_bus_to_roots
+            if bridge_bus_to_roots is not None
+            else _scan_pcie_bridge_roots(sysfs_root)
+        ),
+    )
     return discovered
 
 
@@ -2672,38 +3091,698 @@ def _shared_vfio_paths(devices: Sequence[TpuTelemetry]) -> set[str]:
     return {vp for vp, count in counts.items() if count > 1}
 
 
+def _has_exclusive_vfio_device(dev: TpuTelemetry, shared_vfio: set[str]) -> bool:
+    """Return True when `dev.vfio_device` is verified exclusive to this single TPU package."""
+    return bool(
+        dev.vfio_device
+        and dev.vfio_group_exclusive
+        and not dev.unverified_sibling_vfio
+        and dev.vfio_device not in shared_vfio
+    )
+
+
+def _lookup_chip_map_matches(
+    dev: TpuTelemetry,
+    chip_id_map: Optional[Dict[str, str]],
+    shared_vfio: set[str],
+) -> List[Tuple[str, int]]:
+    """Collect `(key, parsed_id)` entries targeting `dev` via BDF or exclusive VFIO path."""
+    if not chip_id_map:
+        return []
+    excl_vfio = (
+        os.path.normpath(dev.vfio_device)
+        if _has_exclusive_vfio_device(dev, shared_vfio)
+        else None
+    )
+    dev_bdfs = (dev.pci_bdf,) + tuple(dev.sibling_pci_bdfs)
+    matches: List[Tuple[str, int]] = []
+    for k, raw_v in chip_id_map.items():
+        if not isinstance(k, str):
+            continue
+        k_s = k.strip()
+        is_bdf_hit = not k_s.startswith("/") and _canon_map_bdf(k_s) in dev_bdfs
+        is_vfio_hit = (
+            excl_vfio is not None
+            and k_s.startswith("/")
+            and os.path.normpath(k_s) == excl_vfio
+        )
+        if not (is_bdf_hit or is_vfio_hit):
+            continue
+        parsed_v = _parse_runtime_device_id(str(raw_v).strip())
+        if parsed_v is not None:
+            matches.append((k, parsed_v))
+    return matches
+
+
+def _resolve_tpu7x_slot_and_pkg_maps(
+    devices: Sequence[TpuTelemetry],
+    dual_set: set[str],
+    physical_chip_map: Optional[Dict[str, int]],
+    chip_id_map: Optional[Dict[str, str]] = None,
+) -> Tuple[
+    Dict[str, set[int]],
+    Dict[str, Optional[int]],
+    Dict[str, str],
+    Dict[str, str],
+    set[int],
+    set[int],
+    set[str],
+]:
+    """Resolve proved 2-fn Ironwood packages, slot/cross-slot/legacy physical propagation, and domain/conflict sets.
+
+    Resolution order:
+    1. Complete 2-function PCI slots (`len == 2` on one slot), excluding their members
+       and oversized slots (`len > 2`) from cross-slot sysfs pairing and runtime joins.
+    2. Visible single-function slots proved 2-fn by a mapped absent sibling (`chip_id_map`
+       or `physical_chip_map` on that same PCI slot).
+    3. Remaining separate `.0` slots sharing an exact 2-member same-domain sysfs `chip_id`.
+    4. Propagate `physical_chip_map` across ALL members of each proved package (and
+       collapsed non-Ironwood `0x0027` sibling pairs onto their representative) and reject
+       cross-domain physical pairings or intra-package physical ID disagreements.
+    """
+    canon_phys = _canon_physical_chip_map(physical_chip_map)
+    nondual = [
+        d
+        for d in devices
+        if d.generation == "tpu7x"
+        and (
+            d.pci_bdf not in dual_set
+            or d.device_id == "0x0076"
+            or not d.pci_bdf.endswith(".0")
+        )
+    ]
+    tpu7x_nondual_slots = {d.pci_bdf.rsplit(".", 1)[0] for d in nondual}
+    live_nondual_bdfs = {d.pci_bdf for d in nondual}
+
+    by_slot: Dict[str, List[TpuTelemetry]] = {}
+    for d in nondual:
+        by_slot.setdefault(d.pci_bdf.rsplit(".", 1)[0], []).append(d)
+
+    proved_pkg_tokens: Dict[str, str] = {}
+    pkg_members: Dict[str, List[TpuTelemetry]] = {}
+    slot_pkg_tokens: Dict[str, str] = {}
+    slot_assigned: set[str] = set()
+    oversized_bdfs: set[str] = set()
+
+    slot_mapped_bdfs: Dict[str, set[str]] = {}
+    for m_src in (chip_id_map, canon_phys):
+        if not m_src:
+            continue
+        for raw_k in m_src:
+            if not isinstance(raw_k, str) or raw_k.strip().startswith("/"):
+                continue
+            cb = _canon_map_bdf(raw_k)
+            if not _CANON_PCI_BDF_RE.match(cb):
+                continue
+            ms = cb.rsplit(".", 1)[0]
+            if ms in tpu7x_nondual_slots:
+                slot_mapped_bdfs.setdefault(ms, set()).add(cb)
+
+    # Step 1: Complete 2-function PCI slots FIRST (`len(union) == 2`); exclude oversized slots (`>2`).
+    for slot, sdevs in sorted(by_slot.items()):
+        slot_union = {d.pci_bdf for d in sdevs} | slot_mapped_bdfs.get(slot, set())
+        if len(slot_union) > 2:
+            for d in sdevs:
+                oversized_bdfs.add(d.pci_bdf)
+                slot_assigned.add(d.pci_bdf)
+        elif len(sdevs) == 2:
+            tok = f"pkg:{sorted(d.pci_bdf for d in sdevs)[0]}"
+            slot_pkg_tokens[slot] = tok
+            for d in sdevs:
+                proved_pkg_tokens[d.pci_bdf] = tok
+                slot_assigned.add(d.pci_bdf)
+            pkg_members[tok] = list(sdevs)
+
+    # Step 2: Visible singleton 2-fn slots that also have an absent sibling mapped.
+    absent_mapped_slots: set[str] = {
+        slot
+        for slot, mbdfs in slot_mapped_bdfs.items()
+        if any(b not in live_nondual_bdfs for b in mbdfs)
+    }
+    for slot, sdevs in sorted(by_slot.items()):
+        if (
+            len(sdevs) == 1
+            and slot in absent_mapped_slots
+            and sdevs[0].pci_bdf not in oversized_bdfs
+        ):
+            tok = f"slot:{slot}"
+            slot_pkg_tokens[slot] = tok
+            proved_pkg_tokens[sdevs[0].pci_bdf] = tok
+            slot_assigned.add(sdevs[0].pci_bdf)
+            pkg_members[tok] = list(sdevs)
+
+    # Step 3: Remaining separate `.0` slots proved siblings by exact 2-member (dom, chip_id).
+    by_dom_rid: Dict[Tuple[Tuple[str, Optional[int], str], int], List[TpuTelemetry]] = {}
+    for d in nondual:
+        if d.pci_bdf in slot_assigned or not d.runtime_chip_id:
+            continue
+        pr = _parse_runtime_device_id(d.runtime_chip_id)
+        if pr is not None:
+            by_dom_rid.setdefault((_tpu7x_dom_key(d), pr), []).append(d)
+    for ddevs in by_dom_rid.values():
+        if len(ddevs) == 2 and all(d.pci_bdf.endswith(".0") for d in ddevs):
+            tok = f"pkg:{sorted(d.pci_bdf for d in ddevs)[0]}"
+            for d in ddevs:
+                proved_pkg_tokens[d.pci_bdf] = tok
+            pkg_members[tok] = list(ddevs)
+
+    # Step 4: Slot, proved-package, and collapsed non-Ironwood sibling physical ID propagation.
+    non_tpu7x_sib_to_rep: Dict[str, TpuTelemetry] = {}
+    non_tpu7x_bdfs: set[str] = set()
+    for d in devices:
+        if d.generation != "tpu7x":
+            non_tpu7x_sib_to_rep[d.pci_bdf] = d
+            non_tpu7x_bdfs.add(d.pci_bdf)
+            for sb in d.sibling_pci_bdfs:
+                non_tpu7x_sib_to_rep[sb] = d
+                non_tpu7x_bdfs.add(sb)
+
+    non_tpu7x_rep_phys: Dict[str, set[int]] = {}
+    non_tpu7x_conflict_phys: set[int] = set()
+    slot_phys_sets: Dict[str, set[int]] = {}
+    direct_phys_by_bdf: Dict[str, int] = {}
+    phys_doms: Dict[int, set[Tuple[str, Optional[int], str]]] = {}
+    live_nondual_by_bdf = {d.pci_bdf: d for d in nondual}
+    if canon_phys:
+        for map_bdf, map_phys in canon_phys.items():
+            rep_non = non_tpu7x_sib_to_rep.get(map_bdf)
+            if rep_non is not None:
+                non_tpu7x_rep_phys.setdefault(rep_non.pci_bdf, set()).add(int(map_phys))
+                continue
+            if map_bdf in non_tpu7x_bdfs or map_bdf in dual_set:
+                continue
+            direct_phys_by_bdf[map_bdf] = int(map_phys)
+            if map_bdf in live_nondual_by_bdf:
+                phys_doms.setdefault(int(map_phys), set()).add(
+                    _tpu7x_dom_key(live_nondual_by_bdf[map_bdf])
+                )
+            m_slot = map_bdf.rsplit(".", 1)[0]
+            if m_slot in tpu7x_nondual_slots:
+                slot_phys_sets.setdefault(m_slot, set()).add(int(map_phys))
+    for _rep_bdf, pset in non_tpu7x_rep_phys.items():
+        if len(pset) > 1:
+            non_tpu7x_conflict_phys.update(pset)
+
+    cross_domain_phys: set[int] = {
+        p_id for p_id, dset in phys_doms.items() if len(dset) > 1
+    }
+    pkg_conflict_phys: set[int] = set()
+    pkg_phys_val: Dict[str, int] = {}
+    for tok, members in pkg_members.items():
+        pset: set[int] = set()
+        for m in members:
+            if m.pci_bdf in direct_phys_by_bdf:
+                pset.add(direct_phys_by_bdf[m.pci_bdf])
+            ms = m.pci_bdf.rsplit(".", 1)[0]
+            pset.update(slot_phys_sets.get(ms, set()))
+        if len(pset) > 1:
+            pkg_conflict_phys.update(pset)
+        elif len(pset) == 1:
+            only_p = next(iter(pset))
+            if only_p not in cross_domain_phys:
+                pkg_phys_val[tok] = only_p
+
+    # Also treat unproved same-domain `.0` pairs sharing one physical map ID as a proved package.
+    phys_to_rem: Dict[int, List[TpuTelemetry]] = {}
+    for d in nondual:
+        if d.pci_bdf in proved_pkg_tokens or d.pci_bdf in oversized_bdfs:
+            continue
+        p_d = direct_phys_by_bdf.get(d.pci_bdf)
+        if p_d is None:
+            ss = slot_phys_sets.get(d.pci_bdf.rsplit(".", 1)[0], set())
+            p_d = next(iter(ss)) if len(ss) == 1 else None
+        if p_d is not None and p_d not in cross_domain_phys and p_d not in pkg_conflict_phys:
+            phys_to_rem.setdefault(p_d, []).append(d)
+    for p_d, pdevs in phys_to_rem.items():
+        # Guard against merging an already-allocated package ID or non-.0 orphan functions.
+        if (
+            len(pdevs) == 2
+            and all(d.pci_bdf.endswith(".0") for d in pdevs)
+            and len({_tpu7x_dom_key(d) for d in pdevs}) == 1
+            and all(p_d != pv for pv in pkg_phys_val.values())
+        ):
+            tok = f"pkg:{sorted(d.pci_bdf for d in pdevs)[0]}"
+            for d in pdevs:
+                proved_pkg_tokens[d.pci_bdf] = tok
+            pkg_members[tok] = list(pdevs)
+            pkg_phys_val[tok] = p_d
+
+    eff_phys: Dict[str, Optional[int]] = {}
+    for dev in devices:
+        if dev.generation != "tpu7x":
+            pset = non_tpu7x_rep_phys.get(dev.pci_bdf, set())
+            if len(pset) == 1:
+                only_np = next(iter(pset))
+                eff_phys[dev.pci_bdf] = None if only_np in non_tpu7x_conflict_phys else only_np
+            else:
+                eff_phys[dev.pci_bdf] = None
+        elif canon_phys and dev.pci_bdf in canon_phys:
+            p_v = int(canon_phys[dev.pci_bdf])
+            tok = proved_pkg_tokens.get(dev.pci_bdf)
+            if p_v in cross_domain_phys or (
+                tok is not None and tok not in pkg_phys_val
+            ):
+                eff_phys[dev.pci_bdf] = None
+            else:
+                eff_phys[dev.pci_bdf] = p_v
+        elif (
+            dev.pci_bdf not in dual_set
+            or dev.device_id == "0x0076"
+            or not dev.pci_bdf.endswith(".0")
+        ):
+            tok = proved_pkg_tokens.get(dev.pci_bdf)
+            if tok is not None:
+                eff_phys[dev.pci_bdf] = pkg_phys_val.get(tok)
+            else:
+                ss = slot_phys_sets.get(dev.pci_bdf.rsplit(".", 1)[0], set())
+                only_p = next(iter(ss)) if len(ss) == 1 else None
+                eff_phys[dev.pci_bdf] = (
+                    only_p if only_p not in cross_domain_phys else None
+                )
+        else:
+            eff_phys[dev.pci_bdf] = None
+
+    return (
+        slot_phys_sets,
+        eff_phys,
+        proved_pkg_tokens,
+        slot_pkg_tokens,
+        pkg_conflict_phys,
+        cross_domain_phys,
+        oversized_bdfs,
+    )
+
+
 def validate_chip_id_map(
     devices: Sequence[TpuTelemetry],
     chip_id_map: Optional[Dict[str, str]],
+    *,
+    physical_chip_map: Optional[Dict[str, int]] = None,
+    tpu7x_pci_layout: str = "auto",
+    bridge_bus_to_roots: Optional[Dict[Tuple[str, int], set[str]]] = None,
 ) -> None:
-    """Validate that `--chip-id-map` never uses a shared VFIO path or duplicates a runtime ID."""
+    """Validate `--physical-chip-map` and `--chip-id-map` consistency, exclusivity, and capacity."""
+    physical_chip_map = _canon_physical_chip_map(physical_chip_map)
+    if not chip_id_map and not physical_chip_map:
+        return
+
+    dual_chiplet_pkg_bdfs = _tpu7x_dual_chiplet_pkg_bdfs(
+        devices,
+        physical_chip_map=physical_chip_map,
+        chip_id_map=chip_id_map,
+        tpu7x_pci_layout=tpu7x_pci_layout,
+        bridge_bus_to_roots=bridge_bus_to_roots,
+    )
+    (
+        slot_phys_sets,
+        eff_phys_map,
+        proved_pkg_tokens,
+        slot_pkg_tokens,
+        pkg_conflict_phys,
+        cross_domain_phys,
+        oversized_bdfs,
+    ) = _resolve_tpu7x_slot_and_pkg_maps(
+        devices,
+        dual_chiplet_pkg_bdfs,
+        physical_chip_map,
+        chip_id_map=chip_id_map,
+    )
+    for slot, pset in sorted(slot_phys_sets.items()):
+        if len(pset) > 1:
+            raise ValueError(
+                f"--physical-chip-map assigns conflicting physical chip IDs {sorted(pset)} "
+                f"to functions on slot {slot}"
+            )
+    if cross_domain_phys:
+        raise ValueError(
+            f"--physical-chip-map assigns same package ID {sorted(cross_domain_phys)} across "
+            "distinct NUMA/PCIe topology domains"
+        )
+    if pkg_conflict_phys:
+        raise ValueError(
+            f"--physical-chip-map assigns conflicting physical chip IDs {sorted(pkg_conflict_phys)} "
+            "to functions of the same proved Ironwood package"
+        )
+    if physical_chip_map:
+        sib_to_rep: Dict[str, TpuTelemetry] = {}
+        for d in devices:
+            sib_to_rep[d.pci_bdf] = d
+            for sb in d.sibling_pci_bdfs:
+                sib_to_rep[sb] = d
+        rep_phys_seen: Dict[str, Tuple[int, str]] = {}
+        phys_members: Dict[int, set[str]] = {}
+        phys_twofn_slots: Dict[int, set[str]] = {}
+        phys_dual_bdfs: Dict[int, set[str]] = {}
+        for d in devices:
+            p_val = eff_phys_map.get(d.pci_bdf)
+            if p_val is None:
+                continue
+            phys_members.setdefault(p_val, set()).add(d.pci_bdf)
+            if d.pci_bdf in dual_chiplet_pkg_bdfs or d.generation != "tpu7x":
+                phys_dual_bdfs.setdefault(p_val, set()).add(d.pci_bdf)
+            if d.generation == "tpu7x" and not d.pci_bdf.endswith(".0"):
+                phys_twofn_slots.setdefault(p_val, set()).add(d.pci_bdf.rsplit(".", 1)[0])
+        for cb, p_val in physical_chip_map.items():
+            live_d = sib_to_rep.get(cb)
+            if live_d is not None and live_d.generation != "tpu7x":
+                prev_rep = rep_phys_seen.get(live_d.pci_bdf)
+                if prev_rep is not None and prev_rep[0] != p_val:
+                    raise ValueError(
+                        f"--physical-chip-map assigns conflicting physical IDs "
+                        f"({prev_rep[0]} via {prev_rep[1]} and {p_val} via {cb}) to siblings of {live_d.pci_bdf}"
+                    )
+                rep_phys_seen[live_d.pci_bdf] = (p_val, cb)
+                phys_members.setdefault(p_val, set()).add(live_d.pci_bdf)
+                phys_dual_bdfs.setdefault(p_val, set()).add(live_d.pci_bdf)
+            else:
+                phys_members.setdefault(p_val, set()).add(cb)
+                if live_d is not None and cb in dual_chiplet_pkg_bdfs:
+                    phys_dual_bdfs.setdefault(p_val, set()).add(cb)
+                elif not cb.endswith(".0"):
+                    phys_twofn_slots.setdefault(p_val, set()).add(cb.rsplit(".", 1)[0])
+        for s_k, s_p in slot_phys_sets.items():
+            if len(s_p) == 1:
+                only_p = next(iter(s_p))
+                s_devs = [d for d in devices if d.pci_bdf.rsplit(".", 1)[0] == s_k]
+                if len(s_devs) > 1 or any(not d.pci_bdf.endswith(".0") for d in s_devs):
+                    phys_twofn_slots.setdefault(only_p, set()).add(s_k)
+        for p_val, members in sorted(phys_members.items()):
+            slots = {b.rsplit(".", 1)[0] for b in members}
+            dual_hits = phys_dual_bdfs.get(p_val, set())
+            if dual_hits and len(members) > 1:
+                raise ValueError(
+                    f"--physical-chip-map assigns package {p_val} to 1-fn device {sorted(dual_hits)} "
+                    f"alongside {sorted(members)}"
+                )
+            if len(members) > 2 or (phys_twofn_slots.get(p_val) and len(slots) > 1):
+                raise ValueError(
+                    f"--physical-chip-map exceeds 2-function package capacity for physical chip {p_val}: "
+                    f"{sorted(members)}"
+                )
+
     if not chip_id_map:
         return
 
     shared_vfio = _shared_vfio_paths(devices)
-    for raw_key in chip_id_map:
+    non_exclusive_vfio = {
+        d.vfio_device
+        for d in devices
+        if d.vfio_device and not _has_exclusive_vfio_device(d, shared_vfio)
+    }
+    for raw_key, raw_val in chip_id_map.items():
         norm_key = os.path.normpath(raw_key) if raw_key.startswith("/") else raw_key
-        if raw_key in shared_vfio or norm_key in shared_vfio:
+        if (
+            raw_key in shared_vfio
+            or norm_key in shared_vfio
+            or raw_key in non_exclusive_vfio
+            or norm_key in non_exclusive_vfio
+        ):
+            reason = (
+                "shared VFIO group"
+                if (raw_key in shared_vfio or norm_key in shared_vfio)
+                else "non-exclusive VFIO group"
+            )
             raise ValueError(
-                f"--chip-id-map key {raw_key!r} targets a shared VFIO group; "
-                "use explicit PCI BDF keys for chips sharing a VFIO group"
+                f"--chip-id-map key {raw_key!r} targets a {reason}; "
+                "use explicit PCI BDF keys for chips without an exclusive VFIO group"
+            )
+        if _parse_runtime_device_id(str(raw_val).strip()) is None:
+            raise ValueError(
+                f"--chip-id-map value {raw_val!r} for {raw_key!r} must be a non-negative integer runtime ID"
             )
 
-    seen_runtime_targets: Dict[str, str] = {}
-    for dev in devices:
-        mapped = chip_id_map.get(dev.pci_bdf)
-        if mapped is None and dev.vfio_device and dev.vfio_device not in shared_vfio:
-            mapped = chip_id_map.get(dev.vfio_device)
-        if mapped is None:
-            continue
-        rt_id = str(mapped)
-        prev_bdf = seen_runtime_targets.get(rt_id)
-        if prev_bdf is not None and prev_bdf != dev.pci_bdf:
-            raise ValueError(
-                f"--chip-id-map assigns runtime chip {rt_id!r} to multiple PCI BDFs "
-                f"({prev_bdf} and {dev.pci_bdf})"
+    tpu7x_nondual_slots = {
+        d.pci_bdf.rsplit(".", 1)[0]
+        for d in devices
+        if d.generation == "tpu7x"
+        and (
+            d.pci_bdf not in dual_chiplet_pkg_bdfs
+            or d.device_id == "0x0076"
+            or not d.pci_bdf.endswith(".0")
+        )
+    }
+
+    seen_logical_claims: Dict[str, str] = {}
+    seen_pkg_logical_owner: Dict[str, Tuple[str, str]] = {}
+    pkg_token_logical_pkgs: Dict[str, Tuple[int, str]] = {}
+    tpu7x_logical_pkg_owner: Dict[int, Tuple[str, str]] = {}
+    cand_pkg_doms: Dict[int, set[Tuple[str, Optional[int], str]]] = {}
+    cand_pkg_bdfs: Dict[int, set[str]] = {}
+    oversized_slots_val = {b.rsplit(".", 1)[0] for b in oversized_bdfs}
+    slot_doms_by_slot: Dict[str, set[Tuple[str, Optional[int], str]]] = {}
+    for d in devices:
+        if d.generation == "tpu7x":
+            slot_doms_by_slot.setdefault(d.pci_bdf.rsplit(".", 1)[0], set()).add(
+                _tpu7x_dom_key(d)
             )
-        seen_runtime_targets[rt_id] = dev.pci_bdf
+    matched_live_bdfs: set[str] = set()
+    for dev in devices:
+        matches = _lookup_chip_map_matches(dev, chip_id_map, shared_vfio)
+        if not matches:
+            continue
+        matched_live_bdfs.add(dev.pci_bdf)
+        distinct_vals = sorted({val for _k, val in matches})
+        if len(distinct_vals) > 1:
+            raise ValueError(
+                f"--chip-id-map assigns conflicting runtime IDs {distinct_vals} "
+                f"to {dev.pci_bdf} via multiple alias keys ({[k for k, _v in matches]})"
+            )
+        parsed_rt = distinct_vals[0]
+        dpc = max(1, _GEN_DEVICES_PER_CHIP.get(dev.generation, 1))
+        phys_idx = eff_phys_map.get(dev.pci_bdf)
+        if phys_idx is not None and (parsed_rt // dpc) != phys_idx:
+            raise ValueError(
+                f"--chip-id-map {parsed_rt!r} for {dev.pci_bdf} conflicts with "
+                f"--physical-chip-map={phys_idx}"
+            )
+        if dev.generation == "tpu7x" and (
+            dev.pci_bdf not in dual_chiplet_pkg_bdfs or dev.pci_bdf in proved_pkg_tokens
+        ):
+            dev_slot = dev.pci_bdf.rsplit(".", 1)[0]
+            pkg_tok = proved_pkg_tokens.get(dev.pci_bdf)
+            cand_pkg = parsed_rt // 2
+            dom_set = cand_pkg_doms.setdefault(cand_pkg, set())
+            dom_set.add(_tpu7x_dom_key(dev))
+            if len(dom_set) > 1:
+                raise ValueError(
+                    f"--chip-id-map assigns package {cand_pkg} logical IDs across distinct "
+                    "NUMA/PCIe topology domains"
+                )
+            bset = cand_pkg_bdfs.setdefault(cand_pkg, set())
+            bset.add(dev.pci_bdf)
+            if len({b.rsplit(".", 1)[0] for b in bset}) > 1 and any(not b.endswith(".0") for b in bset):
+                raise ValueError(
+                    f"--chip-id-map pairs non-zero PCI functions {sorted(bset)} across distinct "
+                    f"PCI slots for Ironwood package {cand_pkg}"
+                )
+            slot_key = pkg_tok if pkg_tok is not None else f"slot:{dev_slot}"
+            prev_tok_pkg = pkg_token_logical_pkgs.get(slot_key)
+            if prev_tok_pkg is not None and prev_tok_pkg[0] != cand_pkg:
+                raise ValueError(
+                    f"--chip-id-map assigns logical IDs from different packages "
+                    f"({prev_tok_pkg[0]} for {prev_tok_pkg[1]} and {cand_pkg} for {dev.pci_bdf}) "
+                    f"on Ironwood package {slot_key}"
+                )
+            pkg_token_logical_pkgs[slot_key] = (cand_pkg, dev.pci_bdf)
+            if pkg_tok is not None:
+                prev_pkg_owner = tpu7x_logical_pkg_owner.get(cand_pkg)
+                if prev_pkg_owner is not None and prev_pkg_owner[0] != pkg_tok:
+                    raise ValueError(
+                        f"--chip-id-map assigns package {cand_pkg} logical IDs to multiple "
+                        f"proved Ironwood packages ({prev_pkg_owner[1]} and {dev.pci_bdf})"
+                    )
+                tpu7x_logical_pkg_owner[cand_pkg] = (pkg_tok, dev.pci_bdf)
+        prev_exact = seen_logical_claims.get(str(parsed_rt))
+        if prev_exact is not None and prev_exact != dev.pci_bdf:
+            raise ValueError(
+                f"--chip-id-map assigns logical runtime ID {str(parsed_rt)!r} to multiple PCI BDFs "
+                f"({prev_exact} and {dev.pci_bdf})"
+            )
+        seen_logical_claims[str(parsed_rt)] = dev.pci_bdf
+        if dev.pci_bdf in proved_pkg_tokens:
+            cand_pkg = parsed_rt // 2
+            pkg_owner_tok = proved_pkg_tokens[dev.pci_bdf]
+            pkg_claimed_ids: Tuple[str, ...] = (str(2 * cand_pkg), str(2 * cand_pkg + 1))
+        elif dev.pci_bdf in dual_chiplet_pkg_bdfs:
+            pair_idx = parsed_rt // 2
+            pkg_owner_tok = f"bdf:{dev.pci_bdf}"
+            pkg_claimed_ids = (str(2 * pair_idx), str(2 * pair_idx + 1))
+            prev_pkg_owner = tpu7x_logical_pkg_owner.get(pair_idx)
+            if prev_pkg_owner is not None and prev_pkg_owner[0] != pkg_owner_tok:
+                raise ValueError(
+                    f"--chip-id-map assigns package {pair_idx} logical IDs to multiple "
+                    f"Ironwood packages ({prev_pkg_owner[1]} and {dev.pci_bdf})"
+                )
+            tpu7x_logical_pkg_owner[pair_idx] = (pkg_owner_tok, dev.pci_bdf)
+        else:
+            pkg_owner_tok = f"bdf:{dev.pci_bdf}"
+            pkg_claimed_ids = (str(parsed_rt),)
+        for cid in pkg_claimed_ids:
+            prev_owner = seen_pkg_logical_owner.get(cid)
+            if prev_owner is not None and prev_owner[0] != pkg_owner_tok:
+                raise ValueError(
+                    f"--chip-id-map assigns logical runtime ID {cid!r} to multiple packages/devices "
+                    f"({prev_owner[1]} and {dev.pci_bdf})"
+                )
+            seen_pkg_logical_owner[cid] = (pkg_owner_tok, dev.pci_bdf)
+
+    proved_sysfs_pkgs: Dict[str, List[TpuTelemetry]] = {}
+    for d in devices:
+        ptok = proved_pkg_tokens.get(d.pci_bdf)
+        if ptok is not None:
+            proved_sysfs_pkgs.setdefault(ptok, []).append(d)
+
+    def _reserve_phys_owner(
+        pkg_val: int,
+        dpc_val: int,
+        owner_tok: str,
+        owner_bdf: str,
+        src_desc: str,
+        track_tpu7x_pkg: bool,
+    ) -> None:
+        if track_tpu7x_pkg:
+            prev_pkg_owner = tpu7x_logical_pkg_owner.get(pkg_val)
+            if prev_pkg_owner is not None and prev_pkg_owner[0] != owner_tok:
+                raise ValueError(
+                    f"--chip-id-map assigns package {pkg_val} logical IDs to {prev_pkg_owner[1]}, "
+                    f"conflicting with {src_desc}"
+                )
+            tpu7x_logical_pkg_owner[pkg_val] = (owner_tok, owner_bdf)
+        if 0 <= pkg_val and (dpc_val * pkg_val + dpc_val - 1) <= _MAX_RUNTIME_DEVICE_ID:
+            for off in range(dpc_val):
+                cid = str(dpc_val * pkg_val + off)
+                prev_owner = seen_pkg_logical_owner.get(cid)
+                if prev_owner is not None and prev_owner[0] != owner_tok:
+                    raise ValueError(
+                        f"--chip-id-map assigns logical runtime ID {cid!r} to {prev_owner[1]}, "
+                        f"conflicting with {src_desc}"
+                    )
+                seen_pkg_logical_owner[cid] = (owner_tok, owner_bdf)
+
+    for d_check in devices:
+        p_idx = eff_phys_map.get(d_check.pci_bdf)
+        is_matched = d_check.pci_bdf in matched_live_bdfs
+        if d_check.pci_bdf in dual_chiplet_pkg_bdfs:
+            if is_matched and p_idx is None:
+                continue
+            pkg_num = p_idx
+            if pkg_num is None and d_check.runtime_chip_id:
+                pkg_num = _parse_runtime_device_id(d_check.runtime_chip_id)
+            if pkg_num is not None:
+                src = (
+                    f"--physical-chip-map={pkg_num} for 1-fn Ironwood {d_check.pci_bdf}"
+                    if p_idx is not None
+                    else f"sysfs chip_id={pkg_num} for 1-fn Ironwood {d_check.pci_bdf}"
+                )
+                _reserve_phys_owner(pkg_num, 2, f"bdf:{d_check.pci_bdf}", d_check.pci_bdf, src, True)
+            continue
+        if p_idx is not None:
+            pkg_tok = proved_pkg_tokens.get(d_check.pci_bdf)
+            owner_tok = pkg_tok if pkg_tok is not None else f"bdf:{d_check.pci_bdf}"
+            dpc = max(1, _GEN_DEVICES_PER_CHIP.get(d_check.generation, 1))
+            src = (
+                f"--physical-chip-map={p_idx} for "
+                f"{'2-fn Ironwood package ' + d_check.pci_bdf if pkg_tok is not None else d_check.pci_bdf}"
+            )
+            _reserve_phys_owner(
+                p_idx, dpc, owner_tok, d_check.pci_bdf, src, d_check.generation == "tpu7x"
+            )
+            continue
+        if is_matched or d_check.pci_bdf not in proved_pkg_tokens:
+            continue
+        pkg_tok = proved_pkg_tokens[d_check.pci_bdf]
+        pmems = proved_sysfs_pkgs.get(pkg_tok, [])
+        if len(pmems) == 2 and pkg_tok not in pkg_token_logical_pkgs and all(
+            eff_phys_map.get(m.pci_bdf) is None for m in pmems
+        ):
+            sys_rids = [
+                _parse_runtime_device_id(m.runtime_chip_id)
+                for m in pmems
+                if m.runtime_chip_id is not None
+            ]
+            if len(sys_rids) == 2 and sys_rids[0] is not None and sys_rids[0] == sys_rids[1]:
+                pr_sys = sys_rids[0]
+                _reserve_phys_owner(
+                    pr_sys,
+                    2,
+                    pkg_tok,
+                    pmems[0].pci_bdf,
+                    f"unmapped 2-fn Ironwood package {pkg_tok} (sysfs chip_id={pr_sys})",
+                    False,
+                )
+
+    for raw_k, raw_v in chip_id_map.items():
+        if raw_k.strip().startswith("/"):
+            continue
+        cb = _canon_map_bdf(raw_k)
+        if cb in {d.pci_bdf for d in devices} or not _CANON_PCI_BDF_RE.match(cb):
+            continue
+        m_slot = cb.rsplit(".", 1)[0]
+        if m_slot in oversized_slots_val:
+            raise ValueError(
+                f"--chip-id-map targets absent function {cb} exceeding 2-function slot capacity "
+                f"on {m_slot}"
+            )
+        if m_slot not in tpu7x_nondual_slots:
+            continue
+        parsed_rt = _parse_runtime_device_id(str(raw_v).strip())
+        if parsed_rt is None:
+            continue
+        s_phys = slot_phys_sets.get(m_slot, set())
+        if len(s_phys) == 1 and (parsed_rt // 2) != next(iter(s_phys)):
+            raise ValueError(
+                f"--chip-id-map {parsed_rt!r} for absent sibling {cb} conflicts with "
+                f"--physical-chip-map={next(iter(s_phys))}"
+            )
+        cand_pkg = parsed_rt // 2
+        bset = cand_pkg_bdfs.setdefault(cand_pkg, set())
+        bset.add(cb)
+        if len({b.rsplit(".", 1)[0] for b in bset}) > 1 and any(not b.endswith(".0") for b in bset):
+            raise ValueError(
+                f"--chip-id-map pairs non-zero PCI functions {sorted(bset)} across distinct "
+                f"PCI slots for Ironwood package {cand_pkg}"
+            )
+        if len(slot_doms_by_slot.get(m_slot, set())) == 1:
+            dom_set = cand_pkg_doms.setdefault(cand_pkg, set())
+            dom_set.update(slot_doms_by_slot[m_slot])
+            if len(dom_set) > 1:
+                raise ValueError(
+                    f"--chip-id-map assigns package {cand_pkg} logical IDs across distinct "
+                    "NUMA/PCIe topology domains"
+                )
+        slot_key = slot_pkg_tokens.get(m_slot, f"slot:{m_slot}")
+        prev_tok_pkg = pkg_token_logical_pkgs.get(slot_key)
+        if prev_tok_pkg is not None and prev_tok_pkg[0] != cand_pkg:
+            raise ValueError(
+                f"--chip-id-map assigns logical IDs from different packages "
+                f"({prev_tok_pkg[0]} for {prev_tok_pkg[1]} and {cand_pkg} for {cb}) "
+                f"on Ironwood sibling slot {m_slot}"
+            )
+        pkg_token_logical_pkgs[slot_key] = (cand_pkg, cb)
+        if m_slot in slot_pkg_tokens:
+            pkg_tok = slot_pkg_tokens[m_slot]
+            prev_pkg_owner = tpu7x_logical_pkg_owner.get(cand_pkg)
+            if prev_pkg_owner is not None and prev_pkg_owner[0] != pkg_tok:
+                raise ValueError(
+                    f"--chip-id-map assigns package {cand_pkg} logical IDs to multiple "
+                    f"proved Ironwood packages ({prev_pkg_owner[1]} and {cb})"
+                )
+            tpu7x_logical_pkg_owner[cand_pkg] = (pkg_tok, cb)
+            for cid in (str(2 * cand_pkg), str(2 * cand_pkg + 1)):
+                prev_owner = seen_pkg_logical_owner.get(cid)
+                if prev_owner is not None and prev_owner[0] != pkg_tok:
+                    raise ValueError(
+                        f"--chip-id-map assigns logical runtime ID {cid!r} to multiple packages/devices "
+                        f"({prev_owner[1]} and {cb})"
+                    )
+                seen_pkg_logical_owner[cid] = (pkg_tok, cb)
+        prev_bdf = seen_logical_claims.get(str(parsed_rt))
+        if prev_bdf is not None and prev_bdf != cb:
+            raise ValueError(
+                f"--chip-id-map assigns logical runtime ID {str(parsed_rt)!r} to multiple PCI BDFs "
+                f"({prev_bdf} and {cb})"
+            )
+        seen_logical_claims[str(parsed_rt)] = cb
 
 
 DEFAULT_RUNTIME_METRICS_ADDR = "127.0.0.1:8431"
@@ -2738,6 +3817,7 @@ def _resolve_raw_device_runtime_ids(
     devices: Sequence[TpuTelemetry],
     shared_vfio: set[str],
     chip_id_map: Optional[Dict[str, str]],
+    oversized_bdfs: Optional[set[str]] = None,
 ) -> Tuple[Dict[str, Optional[str]], set[str]]:
     """Resolve per-BDF runtime IDs and post-override ambiguous IDs.
 
@@ -2750,8 +3830,16 @@ def _resolve_raw_device_runtime_ids(
     """
     raw_sysfs_counts: Dict[str, int] = {}
     raw_sysfs_gen_counts: Dict[Tuple[str, str], int] = {}
+    tpu7x_slot_total_counts: Dict[str, int] = {}
     tpu7x_slot_rids: Dict[str, List[str]] = {}
     tpu7x_distinct_int_rids: set[int] = set()
+    oversized_slots = {b.rsplit(".", 1)[0] for b in (oversized_bdfs or set())}
+    for dev in devices:
+        if dev.generation == "tpu7x":
+            base_slot = dev.pci_bdf.rsplit(".", 1)[0]
+            tpu7x_slot_total_counts[base_slot] = (
+                tpu7x_slot_total_counts.get(base_slot, 0) + 1
+            )
     for dev in devices:
         if dev.runtime_chip_id:
             raw_sysfs_counts[dev.runtime_chip_id] = (
@@ -2762,10 +3850,16 @@ def _resolve_raw_device_runtime_ids(
             )
             if dev.generation == "tpu7x":
                 base_slot = dev.pci_bdf.rsplit(".", 1)[0]
-                tpu7x_slot_rids.setdefault(base_slot, []).append(dev.runtime_chip_id)
-                parsed_rid = _parse_runtime_device_id(dev.runtime_chip_id)
-                if parsed_rid is not None:
-                    tpu7x_distinct_int_rids.add(parsed_rid)
+                is_oversized = (
+                    base_slot in oversized_slots
+                    or tpu7x_slot_total_counts.get(base_slot, 0)
+                    > _GEN_DEVICES_PER_CHIP["tpu7x"]
+                )
+                if not is_oversized:
+                    tpu7x_slot_rids.setdefault(base_slot, []).append(dev.runtime_chip_id)
+                    parsed_rid = _parse_runtime_device_id(dev.runtime_chip_id)
+                    if parsed_rid is not None:
+                        tpu7x_distinct_int_rids.add(parsed_rid)
     shared_raw_sysfs_ids = {rid for rid, cnt in raw_sysfs_counts.items() if cnt > 1}
     physical_sysfs_gens = {
         gen
@@ -2777,17 +3871,28 @@ def _resolve_raw_device_runtime_ids(
     # function per chip makes physical sysfs `chip_id`s appear unique even
     # though they are NOT logical core IDs. Require positive host-level
     # evidence that `tpu7x` sysfs `chip_id` is per-core — either (a) at least
-    # one multifunction sibling pair on the same PCI slot reporting distinct
-    # non-empty `chip_id`s, or (b) strictly more than 4 distinct non-negative
-    # integer `chip_id`s (e.g. `0..7` across 8 separate PCI slots, ruling out
-    # physical-chip numbering by pigeonhole), with zero shared `tpu7x` raw
-    # `chip_id`s — before trusting raw sysfs `chip_id` without `--chip-id-map`.
+    # one valid 2-function slot pair on the same PCI slot reporting distinct
+    # non-empty `chip_id`s `{2p, 2p+1}`, or (b) strictly more than 4 distinct
+    # non-negative integer `chip_id`s across non-oversized slots (e.g. `0..7`
+    # across 8 separate PCI slots, ruling out physical-chip numbering by
+    # pigeonhole), with zero shared `tpu7x` raw `chip_id`s — before trusting
+    # raw sysfs `chip_id` without `--chip-id-map`.
+    def _slot_is_paired_per_core_ids(raw_rids: Sequence[str]) -> bool:
+        if len(raw_rids) != _GEN_DEVICES_PER_CHIP["tpu7x"]:
+            return False
+        parsed = [_parse_runtime_device_id(r) for r in raw_rids]
+        if len(parsed) != 2 or parsed[0] is None or parsed[1] is None:
+            return False
+        lo, hi = sorted((parsed[0], parsed[1]))
+        return (lo % 2) == 0 and hi == lo + 1
+
     tpu7x_sysfs_proved_per_core = (
         "tpu7x" not in physical_sysfs_gens
         and (
             any(
-                len(rids) == _GEN_DEVICES_PER_CHIP["tpu7x"] and len(set(rids)) == len(rids)
-                for rids in tpu7x_slot_rids.values()
+                tpu7x_slot_total_counts.get(slot, 0) == _GEN_DEVICES_PER_CHIP["tpu7x"]
+                and _slot_is_paired_per_core_ids(rids)
+                for slot, rids in tpu7x_slot_rids.items()
             )
             or len(tpu7x_distinct_int_rids) > 4
         )
@@ -2795,15 +3900,19 @@ def _resolve_raw_device_runtime_ids(
 
     resolved_by_bdf: Dict[str, Optional[str]] = {}
     claimants: Dict[str, List[str]] = {}
+    conflicting_map_ids: set[str] = set()
     for dev in devices:
-        is_shared_vfio = bool(dev.vfio_device and dev.vfio_device in shared_vfio)
         rt_id: Optional[str] = None
-        if chip_id_map:
-            mapped = chip_id_map.get(dev.pci_bdf)
-            if mapped is None and not is_shared_vfio and dev.vfio_device:
-                mapped = chip_id_map.get(dev.vfio_device)
-            if mapped is not None:
-                rt_id = str(mapped).strip() or None
+        map_hits = _lookup_chip_map_matches(dev, chip_id_map, shared_vfio)
+        if map_hits:
+            distinct_vals = sorted({v for _k, v in map_hits})
+            if len(distinct_vals) == 1:
+                rt_id = str(distinct_vals[0])
+            else:
+                for dv in distinct_vals:
+                    conflicting_map_ids.add(str(dv))
+                resolved_by_bdf[dev.pci_bdf] = None
+                continue
         if not rt_id and dev.runtime_chip_id:
             if (
                 dev.runtime_chip_id not in shared_raw_sysfs_ids
@@ -2814,29 +3923,424 @@ def _resolve_raw_device_runtime_ids(
         resolved_by_bdf[dev.pci_bdf] = rt_id
         if rt_id:
             claimants.setdefault(rt_id, []).append(dev.pci_bdf)
-    ambiguous = {rt for rt, bdfs in claimants.items() if len(bdfs) > 1}
+    ambiguous = {rt for rt, bdfs in claimants.items() if len(bdfs) > 1} | conflicting_map_ids
     return resolved_by_bdf, ambiguous
+
+
+def _tpu7x_slot_physical_chip_map(
+    devices: Sequence[TpuTelemetry],
+    dual_set: set[str],
+    physical_chip_map: Optional[Dict[str, int]],
+) -> Tuple[Dict[str, set[int]], Dict[str, Optional[int]]]:
+    """Propagate `--physical-chip-map` across 2-fn Ironwood PCI slots and proved separate-slot packages."""
+    slot_phys_sets, eff_phys, _pt, _sp, _cp, _cd, _ov = _resolve_tpu7x_slot_and_pkg_maps(
+        devices, dual_set, physical_chip_map
+    )
+    return slot_phys_sets, eff_phys
+
+
+def _collect_unified_logical_ownership(
+    devices: Sequence[TpuTelemetry],
+    shared_vfio: set[str],
+    chip_id_map: Optional[Dict[str, str]],
+    dual_chiplet_pkg_bdfs: Optional[set[str]],
+    physical_chip_map: Optional[Dict[str, int]] = None,
+) -> Tuple[
+    Dict[str, Optional[str]],
+    set[str],
+    Dict[str, Tuple[str, str]],
+    set[str],
+]:
+    """Resolve single-device IDs and `1-fn` Ironwood D2D pairs in one ownership table."""
+    dual_set = dual_chiplet_pkg_bdfs or set()
+    (
+        slot_phys_sets,
+        eff_phys_map,
+        proved_pkg_tokens,
+        slot_pkg_tokens,
+        pkg_conflict_phys,
+        cross_domain_phys,
+        oversized_bdfs,
+    ) = _resolve_tpu7x_slot_and_pkg_maps(
+        devices, dual_set, physical_chip_map, chip_id_map=chip_id_map
+    )
+    resolved_by_bdf, base_ambiguous_rt = _resolve_raw_device_runtime_ids(
+        devices, shared_vfio, chip_id_map, oversized_bdfs=oversized_bdfs
+    )
+    raw_pairs: Dict[str, Tuple[str, str]] = {}
+    ambiguous_pair_bdfs: set[str] = set()
+    logical_claimants: Dict[str, List[str]] = {}
+    speculative_claimants: Dict[str, List[str]] = {}
+    extra_ambiguous_rt: set[str] = set()
+    explicit_mapped_bdfs: set[str] = set()
+    tpu7x_slot_raw_ids: Dict[str, List[int]] = {}
+    tpu7x_all_resolved_ids: set[str] = set()
+    tpu7x_slot_resolved_pkgs: Dict[str, set[int]] = {}
+    tpu7x_pkg_mapped_ids: Dict[int, set[str]] = {}
+    tpu7x_nondual_slots: set[str] = set()
+    proved_pkg_resolved_pkgs: Dict[str, set[int]] = {}
+    proved_pkg_members: Dict[str, List[TpuTelemetry]] = {}
+    for d in devices:
+        ptok = proved_pkg_tokens.get(d.pci_bdf)
+        if ptok is not None:
+            proved_pkg_members.setdefault(ptok, []).append(d)
+    owner_mapped_ids: Dict[str, set[str]] = {}
+    tpu7x_logical_pkg_doms: Dict[int, set[Tuple[str, Optional[int], str]]] = {}
+    tpu7x_logical_pkg_bdfs: Dict[int, set[str]] = {}
+    oversized_slots_own = {b.rsplit(".", 1)[0] for b in oversized_bdfs}
+    for b_ov in oversized_bdfs:
+        ambiguous_pair_bdfs.add(b_ov)
+        resolved_by_bdf[b_ov] = None
+    for slot, pset in slot_phys_sets.items():
+        if len(pset) > 1:
+            for p_bad in pset:
+                if 0 <= p_bad and (2 * p_bad + 1) <= _MAX_RUNTIME_DEVICE_ID:
+                    extra_ambiguous_rt.add(str(2 * p_bad))
+                    extra_ambiguous_rt.add(str(2 * p_bad + 1))
+    for p_bad in pkg_conflict_phys | cross_domain_phys:
+        if 0 <= p_bad and (2 * p_bad + 1) <= _MAX_RUNTIME_DEVICE_ID:
+            extra_ambiguous_rt.add(str(2 * p_bad))
+            extra_ambiguous_rt.add(str(2 * p_bad + 1))
+
+    for dev in devices:
+        owner_tok = proved_pkg_tokens.get(dev.pci_bdf) or f"bdf:{dev.pci_bdf}"
+        map_hits = _lookup_chip_map_matches(dev, chip_id_map, shared_vfio)
+        if map_hits:
+            distinct_hits = {v for _k, v in map_hits}
+            if dev.pci_bdf in oversized_bdfs:
+                for dh in distinct_hits:
+                    extra_ambiguous_rt.add(str(dh))
+                    extra_ambiguous_rt.add(str(dh ^ 1))
+            elif len(distinct_hits) == 1:
+                explicit_mapped_bdfs.add(dev.pci_bdf)
+                m_rt = next(iter(distinct_hits))
+                owner_mapped_ids.setdefault(owner_tok, set()).add(str(m_rt))
+                if dev.generation == "tpu7x":
+                    tpu7x_pkg_mapped_ids.setdefault(m_rt // 2, set()).add(str(m_rt))
+            else:
+                for dh in distinct_hits:
+                    extra_ambiguous_rt.add(str(dh))
+                    if dev.generation == "tpu7x":
+                        extra_ambiguous_rt.add(str(dh ^ 1))
+        if dev.pci_bdf in oversized_bdfs:
+            ov_phys = eff_phys_map.get(dev.pci_bdf)
+            if ov_phys is not None and 0 <= ov_phys and (2 * ov_phys + 1) <= _MAX_RUNTIME_DEVICE_ID:
+                extra_ambiguous_rt.add(str(2 * ov_phys))
+                extra_ambiguous_rt.add(str(2 * ov_phys + 1))
+            continue
+        if dev.generation == "tpu7x" and (
+            dev.pci_bdf not in dual_set or dev.pci_bdf in proved_pkg_tokens
+        ):
+            slot = dev.pci_bdf.rsplit(".", 1)[0]
+            tpu7x_nondual_slots.add(slot)
+            if dev.runtime_chip_id:
+                pr_raw = _parse_runtime_device_id(dev.runtime_chip_id)
+                if pr_raw is not None:
+                    tpu7x_slot_raw_ids.setdefault(slot, []).append(pr_raw)
+            res_d = resolved_by_bdf.get(dev.pci_bdf)
+            if res_d is not None:
+                tpu7x_all_resolved_ids.add(res_d)
+                p_res = _parse_runtime_device_id(res_d)
+                if p_res is not None:
+                    tpu7x_slot_resolved_pkgs.setdefault(slot, set()).add(p_res // 2)
+                    tpu7x_logical_pkg_doms.setdefault(p_res // 2, set()).add(_tpu7x_dom_key(dev))
+                    tpu7x_logical_pkg_bdfs.setdefault(p_res // 2, set()).add(dev.pci_bdf)
+                    pkg_tok = proved_pkg_tokens.get(dev.pci_bdf)
+                    if pkg_tok is not None:
+                        proved_pkg_resolved_pkgs.setdefault(pkg_tok, set()).add(p_res // 2)
+
+    pkg_logical_owners: Dict[str, set[str]] = {}
+    if chip_id_map:
+        for raw_k, raw_v in chip_id_map.items():
+            if raw_k.strip().startswith("/"):
+                continue
+            cb = _canon_map_bdf(raw_k)
+            if cb in {d.pci_bdf for d in devices}:
+                continue
+            c_slot = cb.rsplit(".", 1)[0]
+            if c_slot in oversized_slots_own:
+                c_rt = _parse_runtime_device_id(str(raw_v).strip())
+                if c_rt is not None:
+                    extra_ambiguous_rt.add(str(c_rt))
+                    extra_ambiguous_rt.add(str(c_rt ^ 1))
+            elif c_slot in tpu7x_nondual_slots:
+                c_rt = _parse_runtime_device_id(str(raw_v).strip())
+                if c_rt is not None:
+                    tpu7x_all_resolved_ids.add(str(c_rt))
+                    tpu7x_slot_resolved_pkgs.setdefault(c_slot, set()).add(c_rt // 2)
+                    tpu7x_logical_pkg_bdfs.setdefault(c_rt // 2, set()).add(cb)
+                    slot_tok = slot_pkg_tokens.get(c_slot)
+                    if slot_tok is not None:
+                        proved_pkg_resolved_pkgs.setdefault(slot_tok, set()).add(c_rt // 2)
+                        owner_mapped_ids.setdefault(slot_tok, set()).add(str(c_rt))
+                        p_absent = c_rt // 2
+                        pkg_logical_owners.setdefault(str(2 * p_absent), set()).add(slot_tok)
+                        pkg_logical_owners.setdefault(str(2 * p_absent + 1), set()).add(slot_tok)
+                        logical_claimants.setdefault(str(c_rt), []).append(cb)
+
+    for p_bad, bset in tpu7x_logical_pkg_bdfs.items():
+        if (
+            len({b.rsplit(".", 1)[0] for b in bset}) > 1
+            and any(not b.endswith(".0") for b in bset)
+            and 0 <= p_bad
+            and (2 * p_bad + 1) <= _MAX_RUNTIME_DEVICE_ID
+        ):
+            extra_ambiguous_rt.add(str(2 * p_bad))
+            extra_ambiguous_rt.add(str(2 * p_bad + 1))
+
+    for p_bad, dset in tpu7x_logical_pkg_doms.items():
+        if len(dset) > 1 and 0 <= p_bad and (2 * p_bad + 1) <= _MAX_RUNTIME_DEVICE_ID:
+            extra_ambiguous_rt.add(str(2 * p_bad))
+            extra_ambiguous_rt.add(str(2 * p_bad + 1))
+
+    for pkg_tok, pset in proved_pkg_resolved_pkgs.items():
+        if len(pset) > 1:
+            for p_bad in pset:
+                if 0 <= p_bad and (2 * p_bad + 1) <= _MAX_RUNTIME_DEVICE_ID:
+                    extra_ambiguous_rt.add(str(2 * p_bad))
+                    extra_ambiguous_rt.add(str(2 * p_bad + 1))
+
+    owner_resolved_ids: Dict[str, set[str]] = {
+        tok: set(ids) for tok, ids in owner_mapped_ids.items()
+    }
+    for d_res in devices:
+        if d_res.pci_bdf in oversized_bdfs:
+            continue
+        r_res = resolved_by_bdf.get(d_res.pci_bdf)
+        if r_res is None:
+            continue
+        pt_res = proved_pkg_tokens.get(d_res.pci_bdf)
+        ot_res = pt_res if pt_res is not None else f"bdf:{d_res.pci_bdf}"
+        owner_resolved_ids.setdefault(ot_res, set()).add(r_res)
+
+    reserved_phys_owner_cands: set[Tuple[str, str]] = set()
+    reserved_sysfs_pkg_tokens: set[str] = set()
+    for dev in devices:
+        if dev.pci_bdf in oversized_bdfs:
+            continue
+        phys_pair = eff_phys_map.get(dev.pci_bdf)
+        dpc = max(1, _GEN_DEVICES_PER_CHIP.get(dev.generation, 1))
+        if dev.pci_bdf not in dual_set or dev.pci_bdf in proved_pkg_tokens:
+            rt_id = resolved_by_bdf.get(dev.pci_bdf)
+            slot = dev.pci_bdf.rsplit(".", 1)[0]
+            slot_rids = tpu7x_slot_raw_ids.get(slot, [])
+            pkg_tok = proved_pkg_tokens.get(dev.pci_bdf)
+            owner_tok = pkg_tok if pkg_tok is not None else f"bdf:{dev.pci_bdf}"
+            if phys_pair is not None:
+                if 0 <= phys_pair and (dpc * phys_pair + dpc - 1) <= _MAX_RUNTIME_DEVICE_ID:
+                    already_self_resolved = owner_resolved_ids.get(owner_tok, set())
+                    for off in range(dpc):
+                        cand = str(dpc * phys_pair + off)
+                        pkg_logical_owners.setdefault(cand, set()).add(owner_tok)
+                        if (
+                            cand not in already_self_resolved
+                            and (owner_tok, cand) not in reserved_phys_owner_cands
+                        ):
+                            reserved_phys_owner_cands.add((owner_tok, cand))
+                            logical_claimants.setdefault(cand, []).append(dev.pci_bdf)
+            if rt_id is not None:
+                logical_claimants.setdefault(rt_id, []).append(dev.pci_bdf)
+                pkg_logical_owners.setdefault(rt_id, set()).add(owner_tok)
+                parsed_rt = _parse_runtime_device_id(rt_id)
+                if dev.generation == "tpu7x":
+                    if parsed_rt is not None:
+                        sib_str = str(parsed_rt ^ 1)
+                        if pkg_tok is not None:
+                            pkg_logical_owners.setdefault(sib_str, set()).add(pkg_tok)
+                        elif sib_str not in tpu7x_all_resolved_ids:
+                            speculative_claimants.setdefault(sib_str, []).append(dev.pci_bdf)
+                        if len(tpu7x_slot_resolved_pkgs.get(slot, set())) > 1:
+                            extra_ambiguous_rt.add(rt_id)
+                            extra_ambiguous_rt.add(sib_str)
+                if phys_pair is not None and (parsed_rt is None or (parsed_rt // dpc) != phys_pair):
+                    extra_ambiguous_rt.add(rt_id)
+                    if parsed_rt is not None and dpc == 2:
+                        extra_ambiguous_rt.add(str(parsed_rt ^ 1))
+                    if 0 <= phys_pair and (dpc * phys_pair + dpc - 1) <= _MAX_RUNTIME_DEVICE_ID:
+                        for off in range(dpc):
+                            rcand = str(dpc * phys_pair + off)
+                            extra_ambiguous_rt.add(rcand)
+                            logical_claimants.setdefault(rcand, []).append(dev.pci_bdf)
+                            pkg_logical_owners.setdefault(rcand, set()).add(owner_tok)
+                if dev.generation == "tpu7x" and dev.runtime_chip_id:
+                    pr = _parse_runtime_device_id(dev.runtime_chip_id)
+                    eff_pkg = parsed_rt // 2 if parsed_rt is not None else phys_pair
+                    if pr is not None and eff_pkg is not None:
+                        same_slot_pair = len(slot_rids) == 2 and slot_rids[0] == slot_rids[1]
+                        if same_slot_pair and pr != eff_pkg:
+                            if (2 * pr + 1) <= _MAX_RUNTIME_DEVICE_ID:
+                                speculative_claimants.setdefault(str(2 * pr), []).append(dev.pci_bdf)
+                                speculative_claimants.setdefault(str(2 * pr + 1), []).append(dev.pci_bdf)
+                        elif not same_slot_pair and (pr // 2) != eff_pkg and pr != eff_pkg:
+                            speculative_claimants.setdefault(str(pr), []).append(dev.pci_bdf)
+                            speculative_claimants.setdefault(str(pr ^ 1), []).append(dev.pci_bdf)
+                            if (2 * pr + 1) <= _MAX_RUNTIME_DEVICE_ID:
+                                speculative_claimants.setdefault(str(2 * pr), []).append(dev.pci_bdf)
+                                speculative_claimants.setdefault(str(2 * pr + 1), []).append(dev.pci_bdf)
+            else:
+                if phys_pair is None and dev.generation == "tpu7x" and pkg_tok is not None and not proved_pkg_resolved_pkgs.get(pkg_tok):
+                    pmems = proved_pkg_members.get(pkg_tok, [])
+                    sys_rids = [
+                        _parse_runtime_device_id(m.runtime_chip_id)
+                        for m in pmems
+                        if m.runtime_chip_id is not None
+                    ]
+                    if (
+                        len(pmems) == 2
+                        and len(sys_rids) == 2
+                        and sys_rids[0] is not None
+                        and sys_rids[0] == sys_rids[1]
+                        and pkg_tok not in reserved_sysfs_pkg_tokens
+                    ):
+                        pr_pkg = sys_rids[0]
+                        if 0 <= pr_pkg and (2 * pr_pkg + 1) <= _MAX_RUNTIME_DEVICE_ID:
+                            reserved_sysfs_pkg_tokens.add(pkg_tok)
+                            pkg_logical_owners.setdefault(str(2 * pr_pkg), set()).add(pkg_tok)
+                            pkg_logical_owners.setdefault(str(2 * pr_pkg + 1), set()).add(pkg_tok)
+                if dev.generation == "tpu7x" and dev.runtime_chip_id:
+                    pr = _parse_runtime_device_id(dev.runtime_chip_id)
+                    if pr is not None:
+                        same_slot_pair = len(slot_rids) == 2 and slot_rids[0] == slot_rids[1]
+                        if phys_pair is None or (same_slot_pair and pr != phys_pair) or (
+                            not same_slot_pair and (pr // 2) != phys_pair and pr != phys_pair
+                        ):
+                            if same_slot_pair:
+                                if (2 * pr + 1) <= _MAX_RUNTIME_DEVICE_ID:
+                                    speculative_claimants.setdefault(str(2 * pr), []).append(dev.pci_bdf)
+                                    speculative_claimants.setdefault(str(2 * pr + 1), []).append(dev.pci_bdf)
+                            else:
+                                speculative_claimants.setdefault(str(pr), []).append(dev.pci_bdf)
+                                speculative_claimants.setdefault(str(pr ^ 1), []).append(dev.pci_bdf)
+                                if (2 * pr + 1) <= _MAX_RUNTIME_DEVICE_ID:
+                                    speculative_claimants.setdefault(str(2 * pr), []).append(dev.pci_bdf)
+                                    speculative_claimants.setdefault(str(2 * pr + 1), []).append(dev.pci_bdf)
+                            if phys_pair is not None and 0 <= phys_pair and (2 * phys_pair + 1) <= _MAX_RUNTIME_DEVICE_ID:
+                                extra_ambiguous_rt.add(str(2 * phys_pair))
+                                extra_ambiguous_rt.add(str(2 * phys_pair + 1))
+                                if same_slot_pair and (2 * pr + 1) <= _MAX_RUNTIME_DEVICE_ID:
+                                    extra_ambiguous_rt.add(str(2 * pr))
+                                    extra_ambiguous_rt.add(str(2 * pr + 1))
+            continue
+        rt_id = resolved_by_bdf.get(dev.pci_bdf)
+        rt_pair: Optional[int] = None
+        if rt_id is not None:
+            parsed_rt = _parse_runtime_device_id(rt_id)
+            if parsed_rt is not None:
+                rt_pair = parsed_rt // 2
+            if rt_id in base_ambiguous_rt:
+                ambiguous_pair_bdfs.add(dev.pci_bdf)
+        if rt_pair is not None and phys_pair is not None and rt_pair != phys_pair:
+            ambiguous_pair_bdfs.add(dev.pci_bdf)
+            if 0 <= rt_pair and (2 * rt_pair + 1) <= _MAX_RUNTIME_DEVICE_ID:
+                logical_claimants.setdefault(str(2 * rt_pair), []).append(dev.pci_bdf)
+                logical_claimants.setdefault(str(2 * rt_pair + 1), []).append(dev.pci_bdf)
+                pkg_logical_owners.setdefault(str(2 * rt_pair), set()).add(f"bdf:{dev.pci_bdf}")
+                pkg_logical_owners.setdefault(str(2 * rt_pair + 1), set()).add(f"bdf:{dev.pci_bdf}")
+            if 0 <= phys_pair and (2 * phys_pair + 1) <= _MAX_RUNTIME_DEVICE_ID:
+                logical_claimants.setdefault(str(2 * phys_pair), []).append(dev.pci_bdf)
+                logical_claimants.setdefault(str(2 * phys_pair + 1), []).append(dev.pci_bdf)
+                pkg_logical_owners.setdefault(str(2 * phys_pair), set()).add(f"bdf:{dev.pci_bdf}")
+                pkg_logical_owners.setdefault(str(2 * phys_pair + 1), set()).add(f"bdf:{dev.pci_bdf}")
+            continue
+        chosen = rt_pair if rt_pair is not None else phys_pair
+        if dev.runtime_chip_id:
+            pr = _parse_runtime_device_id(dev.runtime_chip_id)
+            if pr is not None and 0 <= pr and (2 * pr + 1) <= _MAX_RUNTIME_DEVICE_ID:
+                if chosen is None:
+                    # Unmapped 1-fn Ironwood owns `{2*pr, 2*pr+1}` unconditionally against
+                    # outside claimants (both inferred and explicit maps) unless itself remapped.
+                    logical_claimants.setdefault(str(2 * pr), []).append(dev.pci_bdf)
+                    logical_claimants.setdefault(str(2 * pr + 1), []).append(dev.pci_bdf)
+                    pkg_logical_owners.setdefault(str(2 * pr), set()).add(f"bdf:{dev.pci_bdf}")
+                    pkg_logical_owners.setdefault(str(2 * pr + 1), set()).add(f"bdf:{dev.pci_bdf}")
+                elif pr != chosen:
+                    speculative_claimants.setdefault(str(2 * pr), []).append(dev.pci_bdf)
+                    speculative_claimants.setdefault(str(2 * pr + 1), []).append(dev.pci_bdf)
+        if chosen is not None:
+            if chosen < 0 or (2 * chosen + 1) > _MAX_RUNTIME_DEVICE_ID:
+                ambiguous_pair_bdfs.add(dev.pci_bdf)
+                continue
+            pair = (str(2 * chosen), str(2 * chosen + 1))
+            logical_claimants.setdefault(pair[0], []).append(dev.pci_bdf)
+            logical_claimants.setdefault(pair[1], []).append(dev.pci_bdf)
+            pkg_logical_owners.setdefault(pair[0], set()).add(f"bdf:{dev.pci_bdf}")
+            pkg_logical_owners.setdefault(pair[1], set()).add(f"bdf:{dev.pci_bdf}")
+            if dev.pci_bdf not in ambiguous_pair_bdfs:
+                raw_pairs[dev.pci_bdf] = pair
+
+    ambiguous_rt_ids = set(base_ambiguous_rt) | extra_ambiguous_rt
+    for cid, owners in pkg_logical_owners.items():
+        if len(owners) > 1:
+            ambiguous_rt_ids.add(cid)
+            for bdf in logical_claimants.get(cid, ()):
+                if bdf in raw_pairs or bdf in dual_set:
+                    ambiguous_pair_bdfs.add(bdf)
+    for cid, claim_bdfs in logical_claimants.items():
+        spec_bdfs = speculative_claimants.get(cid, [])
+        has_spec_conflict = bool(spec_bdfs) and any(
+            bdf not in explicit_mapped_bdfs and any(sb != bdf for sb in spec_bdfs)
+            for bdf in claim_bdfs
+        )
+        if len(claim_bdfs) > 1 or has_spec_conflict:
+            ambiguous_rt_ids.add(cid)
+            for bdf in claim_bdfs:
+                if bdf in raw_pairs or bdf in dual_set:
+                    ambiguous_pair_bdfs.add(bdf)
+    for bdf in list(raw_pairs):
+        if bdf in ambiguous_pair_bdfs:
+            raw_pairs.pop(bdf, None)
+    return resolved_by_bdf, ambiguous_rt_ids, raw_pairs, ambiguous_pair_bdfs
+
+
+def _resolve_tpu7x_pkg_d2d_pairs(
+    devices: Sequence[TpuTelemetry],
+    shared_vfio: set[str],
+    chip_id_map: Optional[Dict[str, str]],
+    dual_chiplet_pkg_bdfs: Optional[set[str]],
+    physical_chip_map: Optional[Dict[str, int]] = None,
+) -> Tuple[Dict[str, Tuple[str, str]], set[str]]:
+    """Derive each `1-fn` Ironwood package's D2D logical pair `(2*p, 2*p+1)` ONCE."""
+    _res, _amb_rt, raw_pairs, ambiguous_bdfs = _collect_unified_logical_ownership(
+        devices,
+        shared_vfio,
+        chip_id_map,
+        dual_chiplet_pkg_bdfs,
+        physical_chip_map=physical_chip_map,
+    )
+    return raw_pairs, ambiguous_bdfs
 
 
 def _verified_row_alias_map(
     devices: Sequence[TpuTelemetry],
     shared_vfio: set[str],
     chip_id_map: Optional[Dict[str, str]],
+    dual_chiplet_pkg_bdfs: Optional[set[str]] = None,
+    physical_chip_map: Optional[Dict[str, int]] = None,
 ) -> Dict[str, str]:
     """Map every verified non-ambiguous alias for a TPU (`pci_bdf`, unique
     `/dev/vfio/<group>`, verified `runtime_id`) to one canonical row key so
     multi-backend fallback merges combine fields onto the same device row."""
-    resolved_by_bdf, ambiguous = _resolve_raw_device_runtime_ids(
-        devices, shared_vfio, chip_id_map
+    resolved_by_bdf, ambiguous, _raw_pairs, _amb_pairs = _collect_unified_logical_ownership(
+        devices,
+        shared_vfio,
+        chip_id_map,
+        dual_chiplet_pkg_bdfs,
+        physical_chip_map=physical_chip_map,
     )
     aliases: Dict[str, str] = {}
     for dev in devices:
+        has_excl_vfio = _has_exclusive_vfio_device(dev, shared_vfio)
+        if dual_chiplet_pkg_bdfs and dev.pci_bdf in dual_chiplet_pkg_bdfs:
+            aliases[dev.pci_bdf] = dev.pci_bdf
+            if has_excl_vfio:
+                aliases[dev.vfio_device] = dev.pci_bdf
+            continue
         rt_id = resolved_by_bdf.get(dev.pci_bdf)
         if rt_id in ambiguous:
             rt_id = None
         canonical = rt_id if rt_id else dev.pci_bdf
         aliases[dev.pci_bdf] = canonical
-        if dev.vfio_device and dev.vfio_device not in shared_vfio:
+        if has_excl_vfio:
             aliases[dev.vfio_device] = canonical
         if rt_id:
             aliases[rt_id] = canonical
@@ -2847,39 +4351,85 @@ def _expected_runtime_ids_for_devices(
     devices: Sequence[TpuTelemetry],
     shared_vfio: set[str],
     chip_id_map: Optional[Dict[str, str]],
+    dual_chiplet_pkg_bdfs: Optional[set[str]] = None,
+    physical_chip_map: Optional[Dict[str, int]] = None,
 ) -> set[str]:
-    """Return the set of non-ambiguous expected runtime IDs established by
-    verified sysfs `chip_id` and/or explicit `--chip-id-map`."""
-    resolved_by_bdf, ambiguous = _resolve_raw_device_runtime_ids(
-        devices, shared_vfio, chip_id_map
+    """Return non-ambiguous expected logical runtime IDs from sysfs `chip_id`, `--chip-id-map`, and `--physical-chip-map`."""
+    resolved_by_bdf, ambiguous, pkg_pairs, _ = _collect_unified_logical_ownership(
+        devices,
+        shared_vfio,
+        chip_id_map,
+        dual_chiplet_pkg_bdfs,
+        physical_chip_map=physical_chip_map,
     )
-    return {
-        rt
-        for rt in resolved_by_bdf.values()
-        if rt is not None and rt not in ambiguous
-    }
+    expected: set[str] = set()
+    for dev in devices:
+        if dual_chiplet_pkg_bdfs and dev.pci_bdf in dual_chiplet_pkg_bdfs:
+            pair = pkg_pairs.get(dev.pci_bdf)
+            if pair is not None:
+                expected.add(pair[0])
+                expected.add(pair[1])
+            continue
+        rt = resolved_by_bdf.get(dev.pci_bdf)
+        if rt is not None and rt not in ambiguous:
+            expected.add(rt)
+    return expected
 
 
 def _has_complete_utilization(
     rows: Dict[str, _TpuInfoRow],
     expected_runtime_ids: Optional[set[str]] = None,
     min_expected_rows: int = 0,
+    *,
+    verified_row_aliases: Optional[Dict[str, str]] = None,
+    dual_chiplet_pkg_bdfs: Optional[set[str]] = None,
 ) -> bool:
-    """Return True when every observed runtime device row (and every expected
-    runtime ID established by PCI inventory / `--chip-id-map`, plus at least
-    `min_expected_rows` logical runtime rows derived from visible PCI devices)
-    has both HBM usage/total and duty-cycle."""
-    util_rows = {k: r for k, r in rows.items() if r.in_util_table}
+    """Return True when every valid observed runtime device row (and logical
+    runtime chiplet coverage counted separately from package-level BDF/VFIO
+    rows and deduplicated across verified aliases) has both HBM usage/total and
+    duty-cycle. Malformed/unrecognized row keys are excluded from coverage."""
+    recognized_rows: List[Tuple[str, str, _TpuInfoRow]] = []
+    util_rows: Dict[str, _TpuInfoRow] = {}
+    for raw_k, r in rows.items():
+        if not r.in_util_table:
+            continue
+        classified = _classify_util_row_key(raw_k)
+        if classified is None:
+            continue
+        recognized_rows.append((classified[0], classified[1], r))
+        util_rows[classified[1]] = r
     if not util_rows:
         return False
-    if not all(_row_has_complete_utilization(r) for r in util_rows.values()):
+    if not all(_row_has_complete_utilization(r) for _, _, r in recognized_rows):
         return False
-    complete_ids = {
-        k for k, r in util_rows.items() if _row_has_complete_utilization(r)
-    }
-    if min_expected_rows > 0 and len(complete_ids) < min_expected_rows:
+    dual_set = dual_chiplet_pkg_bdfs or set()
+    aliases = verified_row_aliases if verified_row_aliases is not None else {}
+    complete_logical_ids: set[str] = set()
+    complete_single_pkg_rows: set[str] = set()
+    for key_type, canon_k, r in recognized_rows:
+        if not _row_has_complete_utilization(r):
+            continue
+        if key_type == "id":
+            complete_logical_ids.add(canon_k)
+        else:
+            if verified_row_aliases is not None and canon_k not in aliases:
+                continue
+            aliased = aliases.get(canon_k, canon_k)
+            if aliased in dual_set:
+                continue
+            if _parse_runtime_device_id(aliased) is not None:
+                complete_logical_ids.add(aliased)
+            else:
+                complete_single_pkg_rows.add(aliased)
+    exp_ids = expected_runtime_ids or set()
+    if exp_ids and not exp_ids.issubset(complete_logical_ids):
         return False
-    if expected_runtime_ids and not expected_runtime_ids.issubset(complete_ids):
+    exp_satisfied = complete_logical_ids & exp_ids
+    extra_numeric = complete_logical_ids - exp_ids
+    effective_count = len(exp_satisfied) + max(
+        len(complete_single_pkg_rows), len(extra_numeric)
+    )
+    if min_expected_rows > 0 and effective_count < min_expected_rows:
         return False
     return True
 
@@ -3066,7 +4616,8 @@ def _merge_runtime_rows(
         *,
         keep_existing: bool,
     ) -> None:
-        k = alias_to_canonical.get(raw_key, raw_key) if alias_to_canonical else raw_key
+        norm_key = _canonical_runtime_row_key(raw_key)
+        k = alias_to_canonical.get(norm_key, norm_key) if alias_to_canonical else norm_key
         existing = target.get(k)
         if existing is not None:
             used_extra = False
@@ -3124,39 +4675,66 @@ def _resolve_device_runtime_mapping(
     parsed_rows: Dict[str, _TpuInfoRow],
     shared_vfio: set[str],
     chip_id_map: Optional[Dict[str, str]],
+    *,
+    dual_chiplet_pkg_bdfs: Optional[set[str]] = None,
+    physical_chip_map: Optional[Dict[str, int]] = None,
 ) -> Tuple[
     Dict[str, Optional[str]],
     set[str],
     Dict[str, Optional[str]],
     set[str],
+    Dict[str, Tuple[str, str]],
+    set[str],
 ]:
-    """Resolve authoritative runtime chip IDs and utilization row keys for discovered PCI devices.
-
-    Only authoritative sources are accepted for runtime-ordinal-to-PCI mapping:
-    1. Verified sysfs `chip_id` (`dev.runtime_chip_id`)
-    2. Explicit `--chip-id-map` (`pci_bdf` or non-shared `/dev/vfio/<group>`)
-
-    `tpu-info` CLI Process Monitor guesses `/dev/vfio/<runtime_id>` when runtime IDs
-    differ from IOMMU groups, so it is NEVER treated as authoritative PCI identity.
-    Any runtime ID or utilization row claimed by >1 physical PCI device is flagged
-    ambiguous so it remains keyed strictly by runtime ID (`pci_bdf="unmapped"`).
-    """
-    util_rows = {k: r for k, r in parsed_rows.items() if r.in_util_table}
-    resolved_rt_ids, ambiguous_rt_ids = _resolve_raw_device_runtime_ids(
-        devices, shared_vfio, chip_id_map
+    """Resolve authoritative runtime chip IDs, `1-fn` D2D pairs, and utilization row keys."""
+    util_rows = {
+        k: r
+        for k, r in parsed_rows.items()
+        if r.in_util_table and _classify_util_row_key(k) is not None
+    }
+    dual_set = dual_chiplet_pkg_bdfs or set()
+    resolved_rt_ids, ambiguous_rt_ids, pkg_d2d_pairs, ambiguous_pair_bdfs = (
+        _collect_unified_logical_ownership(
+            devices,
+            shared_vfio,
+            chip_id_map,
+            dual_set,
+            physical_chip_map=physical_chip_map,
+        )
     )
     prospective_util_key: Dict[str, Optional[str]] = {}
     util_key_claimants: Dict[str, List[str]] = {}
+    tpu7x_slot_union: Dict[str, set[str]] = {}
+    for d in devices:
+        if d.generation == "tpu7x":
+            sl = d.pci_bdf.rsplit(".", 1)[0]
+            tpu7x_slot_union.setdefault(sl, set()).add(d.pci_bdf)
+    for m_src in (chip_id_map, physical_chip_map):
+        if not m_src:
+            continue
+        for raw_k in m_src:
+            if not isinstance(raw_k, str) or raw_k.strip().startswith("/"):
+                continue
+            cb = _canon_map_bdf(raw_k)
+            if not _CANON_PCI_BDF_RE.match(cb):
+                continue
+            sl = cb.rsplit(".", 1)[0]
+            if sl in tpu7x_slot_union:
+                tpu7x_slot_union[sl].add(str(cb))
+    oversized_slots = {sl for sl, bset in tpu7x_slot_union.items() if len(bset) > 2}
 
     for dev in devices:
-        is_shared_vfio = bool(dev.vfio_device and dev.vfio_device in shared_vfio)
+        if dev.generation == "tpu7x" and dev.pci_bdf.rsplit(".", 1)[0] in oversized_slots:
+            prospective_util_key[dev.pci_bdf] = None
+            continue
+        has_excl_vfio = _has_exclusive_vfio_device(dev, shared_vfio)
         rt_id = resolved_rt_ids.get(dev.pci_bdf)
         if rt_id in ambiguous_rt_ids:
             rt_id = None
         util_candidates: List[str] = [dev.pci_bdf]
-        if dev.vfio_device and not is_shared_vfio:
+        if has_excl_vfio:
             util_candidates.append(dev.vfio_device)
-        if rt_id:
+        if rt_id and dev.pci_bdf not in dual_set:
             util_candidates.append(rt_id)
 
         matched_key: Optional[str] = None
@@ -3169,7 +4747,14 @@ def _resolve_device_runtime_mapping(
             util_key_claimants.setdefault(matched_key, []).append(dev.pci_bdf)
 
     ambiguous_util_keys = {k for k, bdfs in util_key_claimants.items() if len(bdfs) > 1}
-    return resolved_rt_ids, ambiguous_rt_ids, prospective_util_key, ambiguous_util_keys
+    return (
+        resolved_rt_ids,
+        ambiguous_rt_ids,
+        prospective_util_key,
+        ambiguous_util_keys,
+        pkg_d2d_pairs,
+        ambiguous_pair_bdfs,
+    )
 
 
 def collect_snapshot(
@@ -3190,6 +4775,8 @@ def collect_snapshot(
     gcp_metadata_url: str = DEFAULT_GCP_METADATA_PREEMPTED_URL,
     gcp_metadata_timeout_s: float = 0.5,
     trust_tpu_info_cli_duty: bool = False,
+    physical_chip_map: Optional[Dict[str, int]] = None,
+    tpu7x_pci_layout: str = "auto",
 ) -> ExporterSnapshot:
     """Collect PCI/VFIO discovery, SeqLock SHM, AER counters, optional procfs PIDs, and gRPC/`tpu-info` metrics."""
     if grpc_duty_layout not in VALID_GRPC_DUTY_LAYOUTS:
@@ -3197,10 +4784,30 @@ def collect_snapshot(
             f"Invalid --grpc-duty-layout {grpc_duty_layout!r}; "
             f"expected one of {', '.join(VALID_GRPC_DUTY_LAYOUTS)}"
         )
+    if tpu7x_pci_layout not in VALID_TPU7X_PCI_LAYOUTS:
+        raise ValueError(
+            f"Invalid --tpu7x-pci-layout {tpu7x_pci_layout!r}; "
+            f"expected one of {', '.join(VALID_TPU7X_PCI_LAYOUTS)}"
+        )
     t0 = time.monotonic()
-    devices = discover_tpu_devices(sysfs_root=sysfs_root, dev_root=dev_root)
+    bridge_bus_to_roots = _scan_pcie_bridge_roots(sysfs_root)
+    physical_chip_map = _canon_physical_chip_map(physical_chip_map)
+    devices = discover_tpu_devices(
+        sysfs_root=sysfs_root,
+        dev_root=dev_root,
+        physical_chip_map=physical_chip_map,
+        chip_id_map=chip_id_map,
+        tpu7x_pci_layout=tpu7x_pci_layout,
+        bridge_bus_to_roots=bridge_bus_to_roots,
+    )
     shared_vfio = _shared_vfio_paths(devices)
-    validate_chip_id_map(devices, chip_id_map)
+    validate_chip_id_map(
+        devices,
+        chip_id_map,
+        physical_chip_map=physical_chip_map,
+        tpu7x_pci_layout=tpu7x_pci_layout,
+        bridge_bus_to_roots=bridge_bus_to_roots,
+    )
 
     # Scan /proc/<pid>/fd for open handles to <dev_root>/vfio/<group> (including
     # any separate-group sibling PCI functions collapsed onto legacy v2/v3 chips)
@@ -3225,10 +4832,27 @@ def collect_snapshot(
             proc_root, real_vfio_paths, expected_devnums=expected_vfio_devnums
         )
 
-    expected_runtime_ids = _expected_runtime_ids_for_devices(
-        devices, shared_vfio, chip_id_map
+    dual_chiplet_pkg_bdfs = _tpu7x_dual_chiplet_pkg_bdfs(
+        devices,
+        physical_chip_map=physical_chip_map,
+        chip_id_map=chip_id_map,
+        tpu7x_pci_layout=tpu7x_pci_layout,
+        bridge_bus_to_roots=bridge_bus_to_roots,
     )
-    verified_row_aliases = _verified_row_alias_map(devices, shared_vfio, chip_id_map)
+    expected_runtime_ids = _expected_runtime_ids_for_devices(
+        devices,
+        shared_vfio,
+        chip_id_map,
+        dual_chiplet_pkg_bdfs=dual_chiplet_pkg_bdfs,
+        physical_chip_map=physical_chip_map,
+    )
+    verified_row_aliases = _verified_row_alias_map(
+        devices,
+        shared_vfio,
+        chip_id_map,
+        dual_chiplet_pkg_bdfs=dual_chiplet_pkg_bdfs,
+        physical_chip_map=physical_chip_map,
+    )
     runtime_budget_s = max(0.05, float(tpu_info_timeout_s))
     runtime_deadline = time.monotonic() + runtime_budget_s
     runtime_addr_err: Optional[str] = None
@@ -3241,6 +4865,12 @@ def collect_snapshot(
             valid_runtime_metrics_addr = None
     explicit_non_default_runtime_addr = bool(
         runtime_metrics_addr and runtime_metrics_addr != DEFAULT_RUNTIME_METRICS_ADDR
+    )
+    min_expected_runtime_rows = sum(
+        max(1, TPU_CHIPLETS_PER_PKG.get(d.generation, 1))
+        if d.pci_bdf in dual_chiplet_pkg_bdfs
+        else 1
+        for d in devices
     )
     if not tpu_info_bin:
         # Empty/None `--tpu-info-bin` explicitly disables `libtpu` runtime
@@ -3274,7 +4904,9 @@ def collect_snapshot(
                     or not _has_complete_utilization(
                         parsed_rows,
                         expected_runtime_ids=expected_runtime_ids,
-                        min_expected_rows=len(devices),
+                        min_expected_rows=min_expected_runtime_rows,
+                        verified_row_aliases=verified_row_aliases,
+                        dual_chiplet_pkg_bdfs=dual_chiplet_pkg_bdfs,
                     )
                 )
             ):
@@ -3351,7 +4983,9 @@ def collect_snapshot(
             or not _has_complete_utilization(
                 parsed_rows,
                 expected_runtime_ids=expected_runtime_ids,
-                min_expected_rows=len(devices),
+                min_expected_rows=min_expected_runtime_rows,
+                verified_row_aliases=verified_row_aliases,
+                dual_chiplet_pkg_bdfs=dual_chiplet_pkg_bdfs,
             )
         ) and cli_has_budget:
             cli_ok, cli_err, cli_rows = _run_tpu_info(
@@ -3390,7 +5024,9 @@ def collect_snapshot(
                     or not _has_complete_utilization(
                         parsed_rows,
                         expected_runtime_ids=expected_runtime_ids,
-                        min_expected_rows=len(devices),
+                        min_expected_rows=min_expected_runtime_rows,
+                        verified_row_aliases=verified_row_aliases,
+                        dual_chiplet_pkg_bdfs=dual_chiplet_pkg_bdfs,
                     )
                 )
                 and valid_runtime_metrics_addr
@@ -3420,7 +5056,11 @@ def collect_snapshot(
                         alias_to_canonical=verified_row_aliases,
                     )
                     tpu_info_ok, tpu_info_err = True, None
-    util_rows = {k: r for k, r in parsed_rows.items() if r.in_util_table}
+    util_rows = {
+        k: r
+        for k, r in parsed_rows.items()
+        if r.in_util_table and _classify_util_row_key(k) is not None
+    }
     mapped_util_keys: Dict[str, str] = {}
     overall_pid_available = True
 
@@ -3429,7 +5069,16 @@ def collect_snapshot(
         ambiguous_rt_ids,
         prospective_util_key,
         ambiguous_util_keys,
-    ) = _resolve_device_runtime_mapping(devices, parsed_rows, shared_vfio, chip_id_map)
+        pkg_d2d_pairs,
+        ambiguous_pair_bdfs,
+    ) = _resolve_device_runtime_mapping(
+        devices,
+        parsed_rows,
+        shared_vfio,
+        chip_id_map,
+        dual_chiplet_pkg_bdfs=dual_chiplet_pkg_bdfs,
+        physical_chip_map=physical_chip_map,
+    )
 
     for dev in devices:
         dev_groups = ([dev.iommu_group] if dev.iommu_group else []) + [
@@ -3456,10 +5105,11 @@ def collect_snapshot(
             dev.runtime_chip_id = rt_id
             verified_rt_id = rt_id
 
-        # Attach `TPU Chips` rows strictly by verified /dev/vfio/<group>, PCI BDF,
+        # Attach `TPU Chips` rows strictly by exclusive /dev/vfio/<group>, PCI BDF,
         # or canonicalized verified runtime ID for this device.
         chips_row: Optional[_TpuInfoRow] = None
-        for key in (dev.vfio_device, dev.pci_bdf, verified_rt_id):
+        excl_vfio_key = dev.vfio_device if _has_exclusive_vfio_device(dev, shared_vfio) else None
+        for key in (excl_vfio_key, dev.pci_bdf, verified_rt_id):
             if key and key in parsed_rows and parsed_rows[key].in_chips_table:
                 chips_row = parsed_rows[key]
                 break
@@ -3469,19 +5119,47 @@ def collect_snapshot(
 
         matched_key = prospective_util_key.get(dev.pci_bdf)
         matched_util: Optional[_TpuInfoRow] = None
-        if matched_key is not None and matched_key not in ambiguous_util_keys:
+        used_pkg_pair = False
+        if dev.pci_bdf in dual_chiplet_pkg_bdfs:
+            pkg_pair = (
+                pkg_d2d_pairs.get(dev.pci_bdf)
+                if dev.pci_bdf not in ambiguous_pair_bdfs
+                else None
+            )
+            if pkg_pair is not None:
+                pair_rows: List[_TpuInfoRow] = []
+                for cid in pkg_pair:
+                    if cid in util_rows:
+                        mapped_util_keys[cid] = dev.pci_bdf
+                        pair_rows.append(util_rows[cid])
+                if len(pair_rows) == 2 and all(
+                    r.hbm_used_bytes is not None for r in pair_rows
+                ):
+                    dev.hbm_used_bytes = sum(r.hbm_used_bytes or 0 for r in pair_rows)
+                    dev.telemetry_source = _format_row_source(pair_rows[0])
+                    used_pkg_pair = True
+            if matched_key is not None and matched_key not in ambiguous_util_keys:
+                mapped_util_keys[matched_key] = dev.pci_bdf
+                matched_util = util_rows[matched_key]
+        elif matched_key is not None and matched_key not in ambiguous_util_keys:
             matched_util = util_rows[matched_key]
             mapped_util_keys[matched_key] = dev.pci_bdf
 
         if matched_util is not None:
-            if (
+            if not used_pkg_pair and (
                 matched_util.hbm_used_bytes is not None
                 or matched_util.hbm_total_bytes is not None
                 or matched_util.duty_cycle_percent is not None
                 or matched_util.hbm_bw_util_percent is not None
             ):
                 dev.telemetry_source = _format_row_source(matched_util)
-            if matched_util.hbm_used_bytes is not None:
+            elif used_pkg_pair and (
+                matched_util.duty_cycle_percent is not None
+                or matched_util.hbm_bw_util_percent is not None
+                or matched_util.hbm_total_bytes is not None
+            ) and dev.telemetry_source in ("sysfs-fallback", "libopentpu-shm"):
+                dev.telemetry_source = _format_row_source(matched_util)
+            if not used_pkg_pair and matched_util.hbm_used_bytes is not None:
                 dev.hbm_used_bytes = matched_util.hbm_used_bytes
             if matched_util.hbm_total_bytes is not None:
                 dev.hbm_total_bytes = matched_util.hbm_total_bytes
@@ -4018,6 +5696,8 @@ class _ExporterServer(ThreadingHTTPServer):
         gcp_metadata_timeout_s: float = 0.5,
         max_workers: int = DEFAULT_MAX_HTTP_WORKERS,
         scrape_timeout_s: float = 10.0,
+        physical_chip_map: Optional[Dict[str, int]] = None,
+        tpu7x_pci_layout: str = "auto",
     ) -> None:
         self.sysfs_root = sysfs_root
         self.dev_root = dev_root
@@ -4036,6 +5716,8 @@ class _ExporterServer(ThreadingHTTPServer):
         self.gcp_metadata_url = gcp_metadata_url
         self.gcp_metadata_timeout_s = gcp_metadata_timeout_s
         self.scrape_timeout_s = scrape_timeout_s
+        self.physical_chip_map = physical_chip_map
+        self.tpu7x_pci_layout = tpu7x_pci_layout
         self._scrape_lock = threading.Lock()
         scrape_cap = max(1, max_workers)
         self._scrape_sem = threading.BoundedSemaphore(scrape_cap)
@@ -4094,6 +5776,8 @@ class _ExporterServer(ThreadingHTTPServer):
                 gcp_metadata_preemption=self.gcp_metadata_preemption,
                 gcp_metadata_url=self.gcp_metadata_url,
                 gcp_metadata_timeout_s=self.gcp_metadata_timeout_s,
+                physical_chip_map=self.physical_chip_map,
+                tpu7x_pci_layout=self.tpu7x_pci_layout,
             )
         finally:
             self._scrape_lock.release()
@@ -4262,6 +5946,26 @@ def _load_chip_id_map(raw: Optional[Path | str]) -> Optional[Dict[str, str]]:
     return {str(k): str(v).strip() for k, v in parsed.items()}
 
 
+def _load_physical_chip_map(raw: Optional[Path | str]) -> Optional[Dict[str, int]]:
+    loaded = _load_chip_id_map(raw)
+    if loaded is None:
+        return None
+    out: Dict[str, int] = {}
+    for key, val in loaded.items():
+        if key.startswith("/"):
+            raise ValueError(
+                f"Invalid --physical-chip-map key {key!r}: expected PCI BDF, not VFIO path"
+            )
+        parsed_val = _parse_runtime_device_id(val)
+        if parsed_val is None:
+            raise ValueError(
+                f"Invalid --physical-chip-map value {val!r} for {key!r}: "
+                "expected non-negative physical chip integer"
+            )
+        out[key] = parsed_val
+    return out
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tpu-exporter",
@@ -4333,8 +6037,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help=(
-            "Optional inline JSON or file path mapping {pci_bdf_or_unique_vfio_path: runtime_chip_id} "
-            "for verified tpu-info joins (shared VFIO groups require explicit PCI BDF keys)."
+            "Optional inline JSON or file path mapping {pci_bdf_or_unique_vfio_path: logical_runtime_chip_id} "
+            "for verified tpu-info joins (shared VFIO groups require explicit PCI BDF keys; "
+            "per-core freetpu-cdi --chip-id-map maps assigning distinct logical 0..7 IDs belong here)."
+        ),
+    )
+    parser.add_argument(
+        "--physical-chip-map",
+        type=str,
+        default=None,
+        help=(
+            "Optional inline JSON or file path mapping {pci_bdf: physical_chip_id} "
+            "assigning physical package IDs (e.g. 0..3 per physical chip on 1-fn dual-chiplet 0x0075 "
+            "or shared 0..3 package IDs across 2-fn Ironwood pairs; pass per-core 0..7 CDI maps to --chip-id-map)."
+        ),
+    )
+    parser.add_argument(
+        "--tpu7x-pci-layout",
+        choices=VALID_TPU7X_PCI_LAYOUTS,
+        default="auto",
+        help=(
+            "Ironwood (tpu7x) PCI function layout override for nominal HBM accounting "
+            "(`auto`, `1fn` dual-chiplet per PF, or `2fn` single-chiplet per PF; default: auto)."
         ),
     )
     parser.add_argument(
@@ -4452,12 +6176,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     runtime_metrics_addr = args.runtime_metrics_addr if args.runtime_metrics_addr else None
     try:
         chip_id_map = _load_chip_id_map(args.chip_id_map)
-        if chip_id_map:
+        physical_chip_map = _load_physical_chip_map(args.physical_chip_map)
+        if chip_id_map or physical_chip_map or args.tpu7x_pci_layout != "auto":
             initial_devices = discover_tpu_devices(
                 sysfs_root=args.sysfs_root,
                 dev_root=args.dev_root,
+                physical_chip_map=physical_chip_map,
+                tpu7x_pci_layout=args.tpu7x_pci_layout,
             )
-            validate_chip_id_map(initial_devices, chip_id_map)
+            validate_chip_id_map(
+                initial_devices,
+                chip_id_map,
+                physical_chip_map=physical_chip_map,
+                tpu7x_pci_layout=args.tpu7x_pci_layout,
+                bridge_bus_to_roots=_scan_pcie_bridge_roots(args.sysfs_root),
+            )
     except ValueError as exc:
         sys.stderr.write(f"freetpu tpu-exporter error: {exc}\n")
         return 1
@@ -4481,6 +6214,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 gcp_metadata_preemption=args.gcp_metadata_preemption,
                 gcp_metadata_url=args.gcp_metadata_url,
                 gcp_metadata_timeout_s=args.gcp_metadata_timeout,
+                physical_chip_map=physical_chip_map,
+                tpu7x_pci_layout=args.tpu7x_pci_layout,
             )
         except ValueError as exc:
             sys.stderr.write(f"freetpu tpu-exporter error: {exc}\n")
@@ -4511,6 +6246,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         gcp_metadata_url=args.gcp_metadata_url,
         gcp_metadata_timeout_s=args.gcp_metadata_timeout,
         max_workers=args.max_workers,
+        physical_chip_map=physical_chip_map,
+        tpu7x_pci_layout=args.tpu7x_pci_layout,
     )
     health_server: Optional[_HealthServer] = None
     health_thread: Optional[threading.Thread] = None

@@ -97,8 +97,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 for _count_var in EXPECTED_PCI_PACKAGES EXPECTED_LOGICAL_DEVICES; do
-  if [[ ! "${!_count_var}" =~ ^[0-9]+$ ]]; then
-    echo "ERROR: ${_count_var} must be a non-negative integer (got '${!_count_var}')" >&2
+  if [[ ! "${!_count_var}" =~ ^[0-9]+$ || "${#EXPECTED_PCI_PACKAGES}" -gt 6 || "${#EXPECTED_LOGICAL_DEVICES}" -gt 6 ]]; then
+    echo "ERROR: ${_count_var} must be a non-negative integer <= 999999 (got '${!_count_var}')" >&2
     exit 2
   fi
 done
@@ -120,13 +120,17 @@ log() {
 }
 
 emit_topology_status() {
-  local obs_pci="$1"
-  local obs_pjrt="$2"
-  if [[ "${obs_pjrt}" =~ ^[0-9]+$ && "${obs_pci}" -eq "${EXPECTED_PCI_PACKAGES}" && "${obs_pjrt}" -eq "${EXPECTED_LOGICAL_DEVICES}" ]]; then
-    log "STATUS: PJRT_TOPOLOGY_CAPTURED (pci_tpu_functions=${obs_pci} expected_packages=${EXPECTED_PCI_PACKAGES} pjrt_logical_devices=${obs_pjrt} expected_devices=${EXPECTED_LOGICAL_DEVICES})"
+  local obs_pkg="$1"
+  local obs_pci="$2"
+  local obs_inc="$3"
+  local obs_pkg_ok="$4"
+  local obs_pjrt="$5"
+  local obs_ironwood_ok="$6"
+  if [[ "${obs_pkg_ok}" -eq 1 && "${obs_ironwood_ok}" -eq 1 && "${obs_inc}" -eq 0 && "${obs_pjrt}" =~ ^[0-9]+$ && "${obs_pkg}" -eq "${EXPECTED_PCI_PACKAGES}" && "${obs_pjrt}" -eq "${EXPECTED_LOGICAL_DEVICES}" ]]; then
+    log "STATUS: PJRT_TOPOLOGY_CAPTURED (pci_tpu_packages=${obs_pkg} pci_tpu_functions=${obs_pci} incomplete_pci_functions=${obs_inc} expected_packages=${EXPECTED_PCI_PACKAGES} pjrt_logical_devices=${obs_pjrt} expected_devices=${EXPECTED_LOGICAL_DEVICES})"
   else
-    log "WARN: TOPOLOGY_COUNT_MISMATCH observed_pci_functions=${obs_pci} expected_packages=${EXPECTED_PCI_PACKAGES} observed_pjrt_devices=${obs_pjrt:-unknown} expected_devices=${EXPECTED_LOGICAL_DEVICES}"
-    log "STATUS: PJRT_TOPOLOGY_MISMATCH (pci_tpu_functions=${obs_pci} expected_packages=${EXPECTED_PCI_PACKAGES} pjrt_logical_devices=${obs_pjrt:-unknown} expected_devices=${EXPECTED_LOGICAL_DEVICES})"
+    log "WARN: TOPOLOGY_COUNT_MISMATCH observed_pci_packages=${obs_pkg} observed_pci_functions=${obs_pci} incomplete_pci_functions=${obs_inc} pkg_count_verified=${obs_pkg_ok} ironwood_evidence=${obs_ironwood_ok} expected_packages=${EXPECTED_PCI_PACKAGES} observed_pjrt_devices=${obs_pjrt:-unknown} expected_devices=${EXPECTED_LOGICAL_DEVICES}"
+    log "STATUS: PJRT_TOPOLOGY_MISMATCH (pci_tpu_packages=${obs_pkg} pci_tpu_functions=${obs_pci} incomplete_pci_functions=${obs_inc} pkg_count_verified=${obs_pkg_ok} ironwood_evidence=${obs_ironwood_ok} expected_packages=${EXPECTED_PCI_PACKAGES} pjrt_logical_devices=${obs_pjrt:-unknown} expected_devices=${EXPECTED_LOGICAL_DEVICES})"
   fi
 }
 
@@ -292,7 +296,7 @@ if [[ "${MOCK_MODE}" -eq 1 || ( "$(uname -s)" != "Linux" && "${PCI_SYSFS_DIR}" =
   log "PJRT_DEVICE index=6 id=6 local_hardware_id=6 kind=\"TPU v7x\" coords=[0,1,0] core_on_chip=0"
   log "PJRT_DEVICE index=7 id=7 local_hardware_id=7 kind=\"TPU v7x\" coords=[0,1,0] core_on_chip=1"
   log "PJRT_LOGICAL_DEVICES=8 (4 packages x 2 chiplets)"
-  emit_topology_status 4 8
+  emit_topology_status 4 4 0 1 8 1
   exit 0
 fi
 
@@ -315,7 +319,14 @@ log "--- /dev/vfio and /dev/iommu nodes ---"
 ls -la /dev/vfio /dev/iommu 2>&1 | tee -a "${REPORT}" || true
 
 tpu_count=0
+tpu_package_count=0
+tpu_incomplete_count=0
+tpu_pkg_verified=1
+tpu_ironwood_package_count=0
+tpu_ironwood_fn_count=0
+tpu_legacy_non_ironwood_count=0
 non_tpu_google_count=0
+tpu_entries=()
 for dev_path in "${PCI_SYSFS_DIR}"/*; do
   [[ -e "${dev_path}/vendor" ]] || continue
   vid="$(tr '[:upper:]' '[:lower:]' < "${dev_path}/vendor" 2>/dev/null || echo unknown)"
@@ -338,7 +349,11 @@ for dev_path in "${PCI_SYSFS_DIR}"/*; do
   else
     grp="none"
   fi
-  numa="$(cat "${dev_path}/numa_node" 2>/dev/null || echo -1)"
+  numa="-1"
+  if [[ -r "${dev_path}/numa_node" ]]; then
+    numa="$(LC_ALL=C awk '{ txt = (NR == 1 ? $0 : txt " " $0) } END { gsub(/^[ \t\r]+|[ \t\r]+$/, "", txt); print (txt == "" ? "-1" : txt) }' "${dev_path}/numa_node" 2>/dev/null || echo -1)"
+  fi
+  pcie_real="$(readlink -f "${dev_path}" 2>/dev/null || echo "${dev_path}")"
   log "--- TPU BDF=${bdf} vid=${vid} did=${did} class=${cls} driver=${drv} iommu_group=${grp} numa=${numa} ---"
   if [[ -r "${dev_path}/resource" ]]; then
     nl -ba "${dev_path}/resource" | head -n 7 | tee -a "${REPORT}"
@@ -373,9 +388,267 @@ for dev_path in "${PCI_SYSFS_DIR}"/*; do
       fi
     fi
   fi
+  tpu_entries+=("${bdf}|${did}|${numa}|${pcie_real}|${dev_path}")
   tpu_count=$((tpu_count + 1))
 done
-log "total_tpu_pci_functions=${tpu_count} skipped_non_tpu_0x1ae0=${non_tpu_google_count}"
+if [[ "${#tpu_entries[@]}" -eq 0 ]]; then
+  tpu_package_count=0
+  tpu_incomplete_count=0
+  tpu_pkg_verified=1
+elif command -v python3 >/dev/null 2>&1; then
+  pkg_summary="$(printf '%s\n' "${tpu_entries[@]}" | python3 -c '
+import re, sys
+from collections import defaultdict
+from pathlib import Path
+
+def read_chip_id_u16(dev_dir: str):
+    p = Path(dev_dir) / "chip_id"
+    try:
+        raw = p.read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in raw:
+        return None
+    try:
+        text = raw.decode("utf-8").strip(" \t\r\n")
+    except UnicodeDecodeError:
+        return None
+    if not text or len(text) > 5 or not text.isascii() or not text.isdigit():
+        return None
+    v = int(text, 10)
+    return v if 0 <= v <= 65535 else None
+
+rows = []
+for raw in sys.stdin:
+    line = raw.rstrip("\r\n")
+    if not line:
+        continue
+    bdf, did, numa, realp, dev_dir = (line.split("|", 4) + ["", "", "", "", ""])[:5]
+    root = bdf[:7]
+    m = re.search(r"/pci([0-9a-fA-F]{4}:[0-9a-fA-F]{2})", realp)
+    if m:
+        root = m.group(1).lower()
+    cid = read_chip_id_u16(dev_dir)
+    try:
+        numa_strip = (Path(dev_dir) / "numa_node").read_bytes().decode("ascii", errors="surrogateescape").strip(" \t\r\n")
+    except OSError:
+        numa_strip = numa.strip(" \t\r\n")
+    numa_v = int(numa_strip, 10) if re.fullmatch(r"[0-9]+", numa_strip) and len(numa_strip) <= 9 else -1
+    dom = ("numa", numa_v, root) if numa_v >= 0 else ("pcie", None, root)
+    rows.append((bdf, did.lower(), dom, cid))
+
+LEGACY_DIDS = {"0x0027", "0x0056", "0x005e", "0x0062", "0x0063", "0x006e", "0x006f"}
+t7x = [r for r in rows if r[1] in ("0x0075", "0x0076")]
+legacy_other = [r for r in rows if r[1] in LEGACY_DIDS]
+unlisted_other = [r for r in rows if r[1] not in ("0x0075", "0x0076") and r[1] not in LEGACY_DIDS]
+
+def count_two_fn_packages(group_rows):
+    slot_map = defaultdict(list)
+    all_cid_counts = defaultdict(int)
+    for r in group_rows:
+        slot_map[r[0].rsplit(".", 1)[0]].append(r)
+        if r[3] is not None:
+            all_cid_counts[(r[2], r[3])] += 1
+    g_pkgs = 0
+    g_inc = 0
+    g_rem = []
+    for _slot, srows in sorted(slot_map.items()):
+        if len(srows) == 2:
+            g_pkgs += 1
+        elif len(srows) > 2:
+            g_inc += len(srows)
+        else:
+            g_rem.extend(srows)
+    rem_cid_counts = defaultdict(int)
+    for _b, _d, dom, cid in g_rem:
+        if cid is not None:
+            rem_cid_counts[(dom, cid)] += 1
+    pair_buckets = defaultdict(list)
+    for bdf, _d, dom, cid in g_rem:
+        if (
+            cid is not None
+            and rem_cid_counts[(dom, cid)] == 2
+            and all_cid_counts[(dom, cid)] == 2
+        ):
+            pair_buckets[(dom, cid)].append(bdf)
+        else:
+            g_inc += 1
+    for _k, pbdfs in pair_buckets.items():
+        if len(pbdfs) == 2 and all(b.endswith(".0") for b in pbdfs):
+            g_pkgs += 1
+        else:
+            g_inc += len(pbdfs)
+    return g_pkgs, g_inc
+
+def has_two_fn_signals(group_rows, require_0076=False):
+    if not group_rows:
+        return False
+    slot_map = defaultdict(list)
+    cid_counts = defaultdict(int)
+    for bdf, did, dom, cid in group_rows:
+        slot_map[bdf.rsplit(".", 1)[0]].append(bdf)
+        if cid is not None:
+            cid_counts[(dom, cid)] += 1
+    return bool(
+        (require_0076 and any(did == "0x0076" for _, did, _, _ in group_rows))
+        or any(not bdf.endswith(".0") for bdf, _, _, _ in group_rows)
+        or len(group_rows) > 4
+        or any(len(v) > 1 for v in slot_map.values())
+        or any(cnt > 1 for cnt in cid_counts.values())
+    )
+
+pkgs = 0
+incomplete = 0
+ironwood_pkgs = 0
+ironwood_fns = len(t7x)
+legacy_non_iw = len(legacy_other)
+if has_two_fn_signals(t7x, require_0076=True):
+    t7x_pkgs, t7x_inc = count_two_fn_packages(t7x)
+    pkgs += t7x_pkgs
+    incomplete += t7x_inc
+    ironwood_pkgs += t7x_pkgs
+else:
+    pkgs += len(t7x)
+    ironwood_pkgs += len(t7x)
+
+v23_slots = defaultdict(list)
+for r in legacy_other:
+    if r[1] == "0x0027":
+        v23_slots[r[0].rsplit(".", 1)[0]].append(r)
+    else:
+        pkgs += 1
+for _s, srows in v23_slots.items():
+    if len(srows) == 2:
+        pkgs += 1
+    else:
+        incomplete += len(srows)
+
+if has_two_fn_signals(unlisted_other, require_0076=False):
+    unl_pkgs, unl_inc = count_two_fn_packages(unlisted_other)
+    pkgs += unl_pkgs
+    incomplete += unl_inc
+else:
+    pkgs += len(unlisted_other)
+print(f"{pkgs}|{incomplete}|1|{ironwood_pkgs}|{ironwood_fns}|{legacy_non_iw}")
+')"
+  IFS='|' read -r tpu_package_count tpu_incomplete_count tpu_pkg_verified tpu_ironwood_package_count tpu_ironwood_fn_count tpu_legacy_non_ironwood_count <<< "${pkg_summary}"
+else
+  sh_rows=()
+  for _ent in "${tpu_entries[@]}"; do
+    IFS='|' read -r _ebdf _edid _enuma _erealp _edevdir <<< "${_ent}"
+    _eroot="$(printf '%s' "${_erealp}" | sed -n 's#.*/pci\([0-9a-fA-F]\{4\}:[0-9a-fA-F]\{2\}\)/.*#\1#p' | tr '[:upper:]' '[:lower:]')"
+    [[ -n "${_eroot}" ]] || _eroot="$(printf '%s' "${_ebdf:0:7}" | tr '[:upper:]' '[:lower:]')"
+    _enuma_trim="$(printf '%s' "${_enuma}" | LC_ALL=C awk '{ txt = (NR == 1 ? $0 : txt "\n" $0) } END { gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", txt); printf "%s", txt }')"
+    if [[ "${_enuma_trim}" =~ ^[0-9]+$ && "${#_enuma_trim}" -le 9 ]]; then
+      _enuma_v=$((10#${_enuma_trim}))
+      _edom="numa:${_enuma_v}:${_eroot}"
+    else
+      _edom="pcie:none:${_eroot}"
+    fi
+    _ecid=""
+    if [[ -r "${_edevdir}/chip_id" ]]; then
+      _ecid="$(LC_ALL=C tr '\000' 'X' < "${_edevdir}/chip_id" 2>/dev/null | LC_ALL=C awk '{ txt = (NR == 1 ? $0 : txt "\n" $0) } END { gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", txt); if (txt ~ /^[0-9]+$/ && length(txt) <= 5 && (txt + 0) <= 65535) print (txt + 0) }' || true)"
+    fi
+    sh_rows+=("${_ebdf}|${_edid}|${_edom}|${_ecid}")
+  done
+  pkg_summary_sh="$(printf '%s\n' "${sh_rows[@]}" | LC_ALL=C awk -F'|' '
+    function eval_group(kind, req76,   i, s, dk, scnt, all_cid, rem_cnt, dot0_cnt, n, g_non0, g_sha, g_dup, two_fn, gp, gi) {
+      n = g_n[kind] + 0
+      if (n == 0) return "0|0"
+      for (i = 1; i <= n; i++) {
+        s = g_slot[kind, i]
+        scnt[s]++
+        if (scnt[s] > 1) g_sha = 1
+        if (g_bdf[kind, i] !~ /\.0$/) g_non0 = 1
+        if (g_cid[kind, i] != "") {
+          dk = g_dom[kind, i] "|" g_cid[kind, i]
+          all_cid[dk]++
+          if (all_cid[dk] > 1) g_dup = 1
+        }
+      }
+      two_fn = ((req76 && g_has76[kind]) || g_non0 || n > 4 || g_sha || g_dup) ? 1 : 0
+      if (!two_fn) return n "|0"
+      for (s in scnt) {
+        if (scnt[s] == 2) gp++
+        else if (scnt[s] > 2) gi += scnt[s]
+      }
+      for (i = 1; i <= n; i++) {
+        if (scnt[g_slot[kind, i]] == 1) {
+          if (g_cid[kind, i] != "") {
+            dk = g_dom[kind, i] "|" g_cid[kind, i]
+            rem_cnt[dk]++
+          } else {
+            gi++
+          }
+        }
+      }
+      for (i = 1; i <= n; i++) {
+        if (scnt[g_slot[kind, i]] == 1 && g_cid[kind, i] != "") {
+          dk = g_dom[kind, i] "|" g_cid[kind, i]
+          if (rem_cnt[dk] == 2 && all_cid[dk] == 2 && g_bdf[kind, i] ~ /\.0$/) {
+            dot0_cnt[dk]++
+          } else if (rem_cnt[dk] != 2 || all_cid[dk] != 2) {
+            gi++
+          }
+        }
+      }
+      for (dk in rem_cnt) {
+        if (rem_cnt[dk] == 2 && all_cid[dk] == 2) {
+          if (dot0_cnt[dk] == 2) gp++
+          else gi += 2
+        }
+      }
+      return (gp + 0) "|" (gi + 0)
+    }
+    NF && $1 != "" {
+      bdf = $1
+      did = tolower($2)
+      dom = $3
+      cid = $4
+      slot = bdf
+      sub(/\.[^.]+$/, "", slot)
+      if (did == "0x0075" || did == "0x0076") {
+        idx = ++g_n["t7x"]
+        g_bdf["t7x", idx] = bdf
+        g_did["t7x", idx] = did
+        g_dom["t7x", idx] = dom
+        g_cid["t7x", idx] = cid
+        g_slot["t7x", idx] = slot
+        if (did == "0x0076") g_has76["t7x"] = 1
+        iw_fns++
+      } else if (did == "0x0027") {
+        leg_cnt++
+        v23_slot_cnt[slot]++
+      } else if (did == "0x0056" || did == "0x005e" || did == "0x0062" || did == "0x0063" || did == "0x006e" || did == "0x006f") {
+        leg_cnt++
+        pkgs++
+      } else {
+        idx = ++g_n["unl"]
+        g_bdf["unl", idx] = bdf
+        g_did["unl", idx] = did
+        g_dom["unl", idx] = dom
+        g_cid["unl", idx] = cid
+        g_slot["unl", idx] = slot
+      }
+    }
+    END {
+      split(eval_group("t7x", 1), t7x_res, "|")
+      iw_pkgs = t7x_res[1] + 0
+      pkgs += iw_pkgs
+      inc += t7x_res[2] + 0
+      for (s in v23_slot_cnt) {
+        if (v23_slot_cnt[s] == 2) pkgs++
+        else inc += v23_slot_cnt[s]
+      }
+      split(eval_group("unl", 0), unl_res, "|")
+      pkgs += unl_res[1] + 0
+      inc += unl_res[2] + 0
+      printf "%d|%d|1|%d|%d|%d", pkgs + 0, inc + 0, iw_pkgs + 0, iw_fns + 0, leg_cnt + 0
+    }
+  ')"
+  IFS='|' read -r tpu_package_count tpu_incomplete_count tpu_pkg_verified tpu_ironwood_package_count tpu_ironwood_fn_count tpu_legacy_non_ironwood_count <<< "${pkg_summary_sh}"
+fi
+log "total_tpu_pci_packages=${tpu_package_count} total_tpu_pci_functions=${tpu_count} incomplete_pci_functions=${tpu_incomplete_count} pkg_count_verified=${tpu_pkg_verified} ironwood_pci_packages=${tpu_ironwood_package_count} ironwood_pci_functions=${tpu_ironwood_fn_count} legacy_non_ironwood_functions=${tpu_legacy_non_ironwood_count} skipped_non_tpu_0x1ae0=${non_tpu_google_count}"
 
 if [[ -f "${REPO_ROOT}/experimental/cloud-tpu/vfio_pci_survey.py" ]] && command -v python3 >/dev/null 2>&1; then
   log "--- Running experimental/cloud-tpu/vfio_pci_survey.py ---"
@@ -386,8 +659,20 @@ extract_pjrt_logical_devices() {
   printf '%s\n' "$1" | sed -n 's/^PJRT_LOGICAL_DEVICES=\([0-9][0-9]*\).*/\1/p' | tail -n 1
 }
 
+classify_pjrt_ironwood_kind() {
+  local out="$1"
+  if printf '%s\n' "${out}" | grep -qiE '^PJRT_DEVICE .*kind="[^"]*(v[23456]|tpu[-_ ]?v?[23456]|lite)'; then
+    printf 'no'
+  elif printf '%s\n' "${out}" | grep -qiE '^PJRT_DEVICE .*kind="[^"]*(v7x|tpu7x|ironwood)'; then
+    printf 'yes'
+  else
+    printf 'unknown'
+  fi
+}
+
 probe_live_pjrt_topology() {
   PJRT_LOGICAL_DEVICES_COUNT=""
+  PJRT_IRONWOOD_KIND="unknown"
   PJRT_NATIVE_FAIL_REASON=""
   local pjrt_header="${REPO_ROOT}/libopentpu/third_party/openxla/pjrt_c_api.h"
   local libtpu_path="${LIBTPU_PATH:-${TPU_LIBRARY_PATH:-}}"
@@ -561,6 +846,7 @@ CPPEOF
       if [[ "${probe_rc}" -eq 0 ]]; then
         printf '%s\n' "${probe_out}" | tee -a "${REPORT}"
         PJRT_LOGICAL_DEVICES_COUNT="$(extract_pjrt_logical_devices "${probe_out}")"
+        PJRT_IRONWOOD_KIND="$(classify_pjrt_ironwood_kind "${probe_out}")"
         return 0
       fi
       printf '%s\n' "${probe_out}" | tee -a "${REPORT}"
@@ -588,6 +874,7 @@ except Exception as exc:
     print(f"JAX TPU backend unavailable: {exc}")
     raise SystemExit(10)
 if not devs:
+    print("PJRT_LOGICAL_DEVICES=0")
     print("JAX TPU backend returned 0 devices")
     raise SystemExit(9)
 print("PJRT_BACKEND=jax-tpu")
@@ -604,6 +891,7 @@ PYEOF
     if [[ "${py_rc}" -eq 0 ]]; then
       printf '%s\n' "${py_out}" | tee -a "${REPORT}"
       PJRT_LOGICAL_DEVICES_COUNT="$(extract_pjrt_logical_devices "${py_out}")"
+      PJRT_IRONWOOD_KIND="$(classify_pjrt_ironwood_kind "${py_out}")"
       if [[ -n "${PJRT_NATIVE_FAIL_REASON}" ]]; then
         log "NOTE: JAX fallback succeeded after native PJRT probe failure (${PJRT_NATIVE_FAIL_REASON})"
       fi
@@ -624,8 +912,17 @@ log "--- Live PJRT Logical Device & Chiplet Topology ---"
 PJRT_FAIL_REASON=""
 PJRT_NATIVE_FAIL_REASON=""
 PJRT_LOGICAL_DEVICES_COUNT=""
+PJRT_IRONWOOD_KIND="unknown"
 if probe_live_pjrt_topology; then
-  emit_topology_status "${tpu_count}" "${PJRT_LOGICAL_DEVICES_COUNT}"
+  tpu_ironwood_ok=0
+  if [[ "${tpu_legacy_non_ironwood_count}" -eq 0 && "${PJRT_IRONWOOD_KIND}" != "no" ]]; then
+    if [[ "${tpu_ironwood_package_count}" -eq "${EXPECTED_PCI_PACKAGES}" && "${EXPECTED_PCI_PACKAGES}" -gt 0 ]]; then
+      tpu_ironwood_ok=1
+    elif [[ "${tpu_package_count}" -eq "${EXPECTED_PCI_PACKAGES}" && "${EXPECTED_PCI_PACKAGES}" -gt 0 && "${PJRT_IRONWOOD_KIND}" == "yes" ]]; then
+      tpu_ironwood_ok=1
+    fi
+  fi
+  emit_topology_status "${tpu_package_count}" "${tpu_count}" "${tpu_incomplete_count}" "${tpu_pkg_verified}" "${PJRT_LOGICAL_DEVICES_COUNT}" "${tpu_ironwood_ok}"
 else
   log "STATUS: PJRT_TOPOLOGY_UNAVAILABLE (${PJRT_FAIL_REASON})"
   if [[ "${ALLOW_NO_PJRT}" -ne 1 ]]; then

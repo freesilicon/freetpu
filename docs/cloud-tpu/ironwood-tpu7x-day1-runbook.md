@@ -5,7 +5,8 @@
 
 **Offline Host Mock profiles (local dev/testing only, not live GCP VM shapes):**
 - `tpu7x-1t` (`CLOUDTPU_MOCK_PROFILE=tpu7x-1t`, `OPENTPU_MOCK_TOPOLOGY=tpu7x-1t`): `2`-chiplet single-package mock (`192 GiB`, D2D pair `(0, 1)`)
-- `tpu7x-4t` (`CLOUDTPU_MOCK_PROFILE=tpu7x-4t`, `OPENTPU_MOCK_TOPOLOGY=tpu7x-4t`): `8`-chiplet quad-package mock (`768 GiB`)
+- `tpu7x-4t` / `tpu7x-4t-single` (`OPENTPU_MOCK_TOPOLOGY=tpu7x-4t` / `tpu7x-4t-single`): `8`-chiplet quad-package mock (`4` PCI functions × `2` chiplets = `8` logical devices, `768 GiB`)
+- `tpu7x-4t-2fn` (`OPENTPU_MOCK_TOPOLOGY=tpu7x-4t-2fn`): `8`-chiplet `2`-function-per-package quad-package mock (`8` PCI functions × `1` chiplet = `8` logical devices, `768 GiB`)
 
 **Goal:** Zero wasted DWS Calendar Mode clock minutes during the 24-hour evaluation window by running four reproducible, non-destructive/benchmark scripts under [`tools/ironwood-day1/`](../../tools/ironwood-day1/) (`00` -> `01` -> `02` -> `03`).
 
@@ -46,12 +47,12 @@ On VMs without JAX installed (or running Python 3.10 where `pip install libtpu` 
 ```
 
 Record from `runs/ironwood-day1/00_pci_vfio_survey.txt`:
-- PCI Vendor/Device ID (`0x1ae0:0x0076` guest VFIO ID / `0x0075` or observed Silicon DID) and physical PCI function count (`4` on `tpu7x-standard-4t`).
+- PCI Vendor/Device ID (provisional `0x1ae0:0x0075` / `0x0076` candidates pending live Day-1 `lspci -nn` capture), verified physical package count (`4` on `tpu7x-standard-4t`), and PCI function count (`4` in `1-fn` dual-chiplet mode or `8` across `4` physical packages in `2-fn` mode).
 - `BAR0`, `BAR2`, `BAR4` window sizes and PCIe **Resizable BAR** (`0x0015`) capability fields (`current size:` and `supported:` lines).
 - `MSI-X` vector count, `/dev/iommu` (`iommufd`) availability, and `/dev/vfio/*` group viability.
 - Confirm physical-to-logical mapping in PJRT (native C++ `GetPjrtApi` probe with automatic `jax.local_devices(backend="tpu")` fallback preserving any native failure reason in the log):
   - `tpu7x-standard-4t` -> `8` logical `PJRT_Device*` in serpentine 2×2 Hamiltonian package walk with consecutive D2D pairs `(0,1), (2,3), (4,5), (6,7)` (each package pair sharing `coords` with `core_on_chip = 0, 1`).
-  - Confirm `STATUS: PJRT_TOPOLOGY_CAPTURED` (the script flags `WARN: TOPOLOGY_COUNT_MISMATCH` / `STATUS: PJRT_TOPOLOGY_MISMATCH` whenever live counts disagree with the expected `4` packages / `8` logical devices).
+  - Confirm `STATUS: PJRT_TOPOLOGY_CAPTURED` (the script compares verified physical packages `pci_tpu_packages` and live PJRT devices against `4` packages / `8` logical devices, reporting `pci_tpu_functions` separately so both `4`-function `1-fn` and `8`-function `2-fn` layouts validate cleanly).
 
 ---
 
@@ -102,7 +103,7 @@ What this captures:
 
 Wait for:
 - `ot_chip_geometry_for_device_id()` & Resizable BAR clamp verification passing (`ALL_HOST_TESTS_PASSED`).
-- Live `/dev/vfio/*` probe confirming **`MAPS_LIBTPU=0` and `MAPS_LIBPYTHON=0`** (`CLEANROOM_MAPS_STATUS=PASS`) and either `LIVE_VFIO_PROBE_STATUS=PASS` on validated `0x0063` or explicit pre-reset refusal (`Refusing to reset/program unsupported VFIO PCI device` -> `LIVE_VFIO_PROBE_STATUS=EXPECTED_UNVALIDATED_DEVICE_REFUSAL`) on unvalidated PCI DIDs until `0x0076` / `0x0075` (or observed DID) doorbell registers are documented cleanly.
+- Live `/dev/vfio/*` probe confirming **`MAPS_LIBTPU=0` and `MAPS_LIBPYTHON=0`** (`CLEANROOM_MAPS_STATUS=PASS`) and either `LIVE_VFIO_PROBE_STATUS=PASS` on validated `0x0063` or explicit pre-open/pre-reset refusal (`Unsupported TPU PCI device` or `Refusing to reset/program unsupported VFIO PCI device` -> `LIVE_VFIO_PROBE_STATUS=EXPECTED_UNVALIDATED_DEVICE_REFUSAL`) on unvalidated PCI DIDs until `0x0076` / `0x0075` (or observed DID) doorbell registers are documented cleanly.
 
 ---
 

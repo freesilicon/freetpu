@@ -153,6 +153,10 @@ enum class MockTopologyProfile {
 
 MockTopologyProfile parse_mock_topology_profile(const char* val);
 
+// Validates CLOUDTPU_SPMD_CHIPS ("auto", "AUTO", or strict unsigned integer >= 1)
+// against backend maximum (16) and available PJRT devices.
+int resolve_spmd_chips_spec(const char* raw_env, int available_devices);
+
 struct PjrtDeviceInfo {
     int index = 0;
     int id = 0;
