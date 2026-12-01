@@ -23,6 +23,7 @@ LDFLAGS        := -lm -lpthread
 
 CORE_SRCS := \
 	$(THIS_DIR)/src/tile_ir.cpp \
+	$(THIS_DIR)/src/select_tree_lut.cpp \
 	$(THIS_DIR)/src/mosaic_emitter.cpp \
 	$(THIS_DIR)/src/buenos_emitter.cpp \
 	$(THIS_DIR)/src/buenos_splines.cpp \
@@ -31,6 +32,7 @@ CORE_SRCS := \
 
 CORE_HDRS := \
 	$(THIS_DIR)/include/freetile/tile_ir.hpp \
+	$(THIS_DIR)/include/freetile/select_tree_lut.hpp \
 	$(THIS_DIR)/include/freetile/mosaic_emitter.hpp \
 	$(THIS_DIR)/include/freetile/buenos_emitter.hpp \
 	$(THIS_DIR)/include/freetile/buenos_splines.hpp \
@@ -53,13 +55,14 @@ TEST_FREETILE     := $(BUILD_DIR)/test_freetile
 TEST_SPLINES      := $(BUILD_DIR)/test_splines_and_flash_attn
 TEST_PARITY       := $(BUILD_DIR)/test_buenos_parity
 TEST_TWIN         := $(BUILD_DIR)/test_freetile_twin
+TEST_SELECT_TREE  := $(BUILD_DIR)/test_select_tree_lut
 
 .PHONY: all host twin test verify-header clean openbuenos-host
 
 all: host
 
 host: $(FREETILE_LIB) $(FREETILE_TWIN_LIB) $(TWIN_CLI) $(ROOT_TWIN_CLI) \
-      $(TEST_FREETILE) $(TEST_SPLINES) $(TEST_PARITY) $(TEST_TWIN)
+      $(TEST_FREETILE) $(TEST_SPLINES) $(TEST_PARITY) $(TEST_TWIN) $(TEST_SELECT_TREE)
 
 twin: $(TWIN_CLI) $(ROOT_TWIN_CLI)
 
@@ -109,15 +112,20 @@ $(TEST_TWIN): $(THIS_DIR)/tests/test_freetile_twin.cpp $(TWIN_HDR) $(FREETILE_TW
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS_NOEXC) $< $(FREETILE_TWIN_LIB) $(FREETILE_LIB) $(OB_LIB) -o $@ $(LDFLAGS)
 
+$(TEST_SELECT_TREE): $(THIS_DIR)/tests/test_select_tree_lut.cpp $(FREETILE_LIB) $(CORE_HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS_BASE) $< $(FREETILE_LIB) -o $@ $(LDFLAGS)
+
 verify-header: $(TWIN_HDR)
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Wpedantic -Werror $<
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Wpedantic -Werror $<
 
-test: verify-header $(TEST_FREETILE) $(TEST_SPLINES) $(TEST_PARITY) $(TEST_TWIN) $(ROOT_TWIN_CLI)
+test: verify-header $(TEST_FREETILE) $(TEST_SPLINES) $(TEST_PARITY) $(TEST_TWIN) $(TEST_SELECT_TREE) $(ROOT_TWIN_CLI)
 	$(TEST_FREETILE)
 	$(TEST_SPLINES)
 	$(TEST_PARITY)
 	$(TEST_TWIN)
+	$(TEST_SELECT_TREE)
 
 clean:
 	rm -rf $(THIS_DIR)/build $(ROOT_TWIN_CLI)
