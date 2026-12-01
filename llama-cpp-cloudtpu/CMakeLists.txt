@@ -122,4 +122,13 @@ else()
         target_compile_options(test_cloudtpu_host PRIVATE -Wall -Wextra -Wpedantic)
     endif()
     add_test(NAME cloudtpu_host_tests COMMAND test_cloudtpu_host)
+
+    add_executable(pjrt_runtime_guards_test
+        tests/pjrt_runtime_guards_test.cpp
+    )
+    target_link_libraries(pjrt_runtime_guards_test PRIVATE cloudtpu_core)
+    if (NOT MSVC)
+        target_compile_options(pjrt_runtime_guards_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME pjrt_runtime_guards_tests COMMAND pjrt_runtime_guards_test)
 endif()

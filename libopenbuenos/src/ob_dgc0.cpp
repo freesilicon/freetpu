@@ -23,55 +23,77 @@ struct FbView {
 
   bool follow_uoffset(size_t field_pos, size_t* target) const {
     uint32_t rel = 0;
-    if (!read(field_pos, &rel) || rel == 0) return false;
+    if (!read(field_pos, &rel) || rel < 4u) return false;
     if (field_pos > size - rel) return false;
     *target = field_pos + rel;
     return *target <= size;
   }
 
-  bool table_field(size_t table_pos, uint16_t slot, size_t* field_pos) const {
+  enum class FieldStatus { Absent, Present, Corrupt };
+
+  FieldStatus table_field_status(size_t table_pos,
+                                   uint16_t slot,
+                                   size_t* field_pos,
+                                   size_t field_bytes = 1u) const {
     int32_t vtoff_rel = 0;
-    if (!read(table_pos, &vtoff_rel)) return false;
+    if (!read(table_pos, &vtoff_rel)) return FieldStatus::Corrupt;
     int64_t vtable_s = static_cast<int64_t>(table_pos) - static_cast<int64_t>(vtoff_rel);
-    if (vtable_s < 0) return false;
+    if (vtable_s < 0) return FieldStatus::Corrupt;
     size_t vtable = static_cast<size_t>(vtable_s);
     uint16_t vsz = 0, osz = 0;
-    if (!read(vtable, &vsz) || !read(vtable + 2, &osz)) return false;
+    if (!read(vtable, &vsz) || !read(vtable + 2, &osz) || vsz < 4u || osz < 4u ||
+        (vsz & 1u) != 0u || !in_bounds(vtable, vsz) || !in_bounds(table_pos, osz)) {
+      return FieldStatus::Corrupt;
+    }
     size_t slot_off = 4u + static_cast<size_t>(slot) * 2u;
-    if (slot_off + 2u > vsz) return false;
+    if (slot_off + 2u > vsz) return FieldStatus::Absent;
     uint16_t foff = 0;
-    if (!read(vtable + slot_off, &foff) || foff == 0 || foff >= osz) return false;
-    if (table_pos + foff > size) return false;
-    *field_pos = table_pos + foff;
-    return true;
+    if (!read(vtable + slot_off, &foff)) return FieldStatus::Corrupt;
+    if (foff == 0) return FieldStatus::Absent;
+    if (foff < 4u || field_bytes > osz || foff > osz - field_bytes) {
+      return FieldStatus::Corrupt;
+    }
+    if (field_pos) *field_pos = table_pos + foff;
+    return FieldStatus::Present;
+  }
+
+  bool table_field(size_t table_pos,
+                   uint16_t slot,
+                   size_t* field_pos,
+                   size_t field_bytes = 4u) const {
+    return table_field_status(table_pos, slot, field_pos, field_bytes) == FieldStatus::Present;
+  }
+
+  template <typename T>
+  bool read_field_checked(size_t tbl, uint16_t slot, T def, T* out) const {
+    size_t fp = 0;
+    const FieldStatus st = table_field_status(tbl, slot, &fp, sizeof(T));
+    if (st == FieldStatus::Corrupt) return false;
+    *out = def;
+    return st == FieldStatus::Absent || read(fp, out);
+  }
+
+  template <typename T>
+  T read_field(size_t tbl, uint16_t slot, T def) const {
+    T v = def;
+    read_field_checked(tbl, slot, def, &v);
+    return v;
   }
 
   uint64_t field_u64(size_t tbl, uint16_t slot, uint64_t def = 0) const {
-    size_t fp = 0;
-    uint64_t v = def;
-    if (table_field(tbl, slot, &fp)) read(fp, &v);
-    return v;
+    return read_field(tbl, slot, def);
   }
 
   uint32_t field_u32(size_t tbl, uint16_t slot, uint32_t def = 0) const {
-    size_t fp = 0;
-    uint32_t v = def;
-    if (table_field(tbl, slot, &fp)) read(fp, &v);
-    return v;
+    return read_field(tbl, slot, def);
   }
 
   int64_t field_i64(size_t tbl, uint16_t slot, int64_t def = 0) const {
-    size_t fp = 0;
-    int64_t v = def;
-    if (table_field(tbl, slot, &fp)) read(fp, &v);
-    return v;
+    return read_field(tbl, slot, def);
   }
 
   uint8_t field_u8(size_t tbl, uint16_t slot, uint8_t def = 0) const {
-    size_t fp = 0;
-    uint8_t v = def;
-    if (table_field(tbl, slot, &fp)) read(fp, &v);
-    return v;
+    return read_field(tbl, slot, def);
   }
 
   bool byte_vector_field(size_t tbl, uint16_t slot, FbView* sub) const {
@@ -164,8 +186,10 @@ ob_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
   }
 
   auto read_ext = [&](size_t idx, Dgc0Slice* s) -> bool {
-    s->offset = dgc.field_u64(ext_tables[idx], 0, 0);
-    s->size = dgc.field_u64(ext_tables[idx], 1, 0);
+    if (!dgc.read_field_checked(ext_tables[idx], 0, uint64_t{0}, &s->offset) ||
+        !dgc.read_field_checked(ext_tables[idx], 1, uint64_t{0}, &s->size)) {
+      return false;
+    }
     return s->size > 0 && s->offset <= size && s->size <= size - s->offset;
   };
   if (!read_ext(0, &out->ext_dive_vm_ir) || !read_ext(1, &out->ext_dive_image)) {
@@ -207,31 +231,55 @@ ob_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
   out->subgraph_flag_18 = dws.field_u8(sg, 18, 0);
 
   std::vector<size_t> tensors;
-  if (dws.uoffset_vector_field(sg, 0, &tensors)) {
-    for (size_t tp : tensors) {
-      uint8_t storage = dws.field_u8(tp, 5, 0);
-      if (storage == 3u) {  // SCRATCHPAD
-        std::vector<int32_t> dims;
-        dws.i32_vector_field(tp, 0, &dims);
-        uint8_t dt = dws.field_u8(tp, 1, 2);
-        uint64_t bytes = darwinn_dtype_bytes(dt);
-        bool scratch_overflow = false;
-        for (int32_t d : dims) {
-          if (d <= 0) continue;
-          const uint64_t factor = static_cast<uint64_t>(d);
-          if (factor != 0u && bytes > (UINT64_MAX / factor)) {
-            scratch_overflow = true;
-            break;
-          }
-          bytes *= factor;
-        }
-        if (scratch_overflow) {
-          out->dive_scratch_size = 0u;
-          if (err) *err = "DGC0 scratchpad dimension product overflows";
-          return OB_ERR_OVERFLOW;
-        }
-        if (bytes > out->dive_scratch_size) out->dive_scratch_size = bytes;
+  const FbView::FieldStatus tensors_st = dws.table_field_status(sg, 0, nullptr, 4u);
+  if (tensors_st == FbView::FieldStatus::Corrupt ||
+      (tensors_st == FbView::FieldStatus::Present && !dws.uoffset_vector_field(sg, 0, &tensors))) {
+    out->dive_scratch_size = 0u;
+    if (err) *err = "Corrupt DGC0 SubGraph tensors vector";
+    return OB_ERR_BAD_DGC0;
+  }
+  for (size_t tp : tensors) {
+    uint8_t storage = 0u;
+    if (!dws.read_field_checked(tp, 5, uint8_t{0}, &storage)) {
+      out->dive_scratch_size = 0u;
+      if (err) *err = "Corrupt DGC0 tensor storage field";
+      return OB_ERR_BAD_DGC0;
+    }
+    if (storage == 3u) {  // SCRATCHPAD
+      std::vector<int32_t> dims;
+      const FbView::FieldStatus dims_st = dws.table_field_status(tp, 0, nullptr, 4u);
+      if (dims_st == FbView::FieldStatus::Corrupt ||
+          (dims_st == FbView::FieldStatus::Present && !dws.i32_vector_field(tp, 0, &dims))) {
+        out->dive_scratch_size = 0u;
+        if (err) *err = "Corrupt or oversized DGC0 scratchpad dimensions";
+        return OB_ERR_BAD_DGC0;
       }
+      uint8_t dt = 2u;
+      if (!dws.read_field_checked(tp, 1, uint8_t{2}, &dt)) {
+        out->dive_scratch_size = 0u;
+        if (err) *err = "Corrupt DGC0 scratchpad dtype field";
+        return OB_ERR_BAD_DGC0;
+      }
+      // litebuf_vii_register_model.dive_scratch_size_bytes is uint32_t; enforce
+      // strict < UINT32_MAX so registration never narrows or wraps.
+      constexpr uint64_t kMaxDiveScratchBytes = static_cast<uint64_t>(UINT32_MAX) - 1u;
+      uint64_t bytes = darwinn_dtype_bytes(dt);
+      bool scratch_overflow = (bytes > kMaxDiveScratchBytes);
+      for (int32_t d : dims) {
+        if (d <= 0) continue;
+        const uint64_t factor = static_cast<uint64_t>(d);
+        if (factor != 0u && bytes > (kMaxDiveScratchBytes / factor)) {
+          scratch_overflow = true;
+          break;
+        }
+        bytes *= factor;
+      }
+      if (scratch_overflow) {
+        out->dive_scratch_size = 0u;
+        if (err) *err = "DGC0 scratchpad dimension product overflows";
+        return OB_ERR_OVERFLOW;
+      }
+      if (bytes > out->dive_scratch_size) out->dive_scratch_size = bytes;
     }
   }
 

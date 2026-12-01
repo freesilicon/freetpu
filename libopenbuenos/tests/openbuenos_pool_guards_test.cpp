@@ -260,12 +260,13 @@ void test_worker_pool_claim_does_not_reissue() {
     std::mutex mu;
     std::vector<std::pair<uint32_t, uint32_t>> ranges;
   } rec;
-  constexpr uint32_t kTotal = 4000000000u;
+  constexpr uint32_t kTotal = UINT32_MAX;
   pool.parallel_for_fn(kTotal, 1u, [&](uint32_t s, uint32_t e, uint32_t) {
     std::lock_guard<std::mutex> lk(rec.mu);
     rec.ranges.emplace_back(s, e);
   });
   CHECK(ranges_cover_once(rec.ranges, kTotal));
+  CHECK(rec.ranges.size() == 8u);
 
   rec.ranges.clear();
   constexpr uint32_t kSmall = 1027u;
@@ -274,6 +275,18 @@ void test_worker_pool_claim_does_not_reissue() {
     rec.ranges.emplace_back(s, e);
   });
   CHECK(ranges_cover_once(rec.ranges, kSmall));
+  CHECK(rec.ranges.size() > 1u);
+  pool.shutdown();
+
+  // Restart after shutdown must reset job_gen so newly spawned workers do not replay stale jobs.
+  pool.init(2u);
+  rec.ranges.clear();
+  pool.parallel_for_fn(257u, 1u, [&](uint32_t s, uint32_t e, uint32_t) {
+    std::lock_guard<std::mutex> lk(rec.mu);
+    rec.ranges.emplace_back(s, e);
+  });
+  CHECK(ranges_cover_once(rec.ranges, 257u));
+  CHECK(rec.ranges.size() > 1u);
   pool.shutdown();
 }
 
@@ -322,6 +335,30 @@ void test_scratchpad_product_overflow() {
   CHECK(parsed.input_sizes.size() == 1u && parsed.input_sizes[0] == 16u);
   CHECK(parsed.output_sizes.size() == 1u && parsed.output_sizes[0] == 16u);
 
+  const int32_t near_cap_dims[2] = {65535, 65536};
+  const std::vector<uint8_t> near_cap = make_dgc0(near_cap_dims, 2u);
+  parsed = ob::ParsedDgc0{};
+  err.clear();
+  st = ob::parse_dgc0_buffer(near_cap.data(), near_cap.size(), &parsed, &err);
+  CHECK(st == OB_OK);
+  CHECK(parsed.dive_scratch_size == 4294901760ULL);
+
+  const int32_t four_gib_dims[2] = {65536, 65536};
+  const std::vector<uint8_t> four_gib = make_dgc0(four_gib_dims, 2u);
+  parsed = ob::ParsedDgc0{};
+  err.clear();
+  st = ob::parse_dgc0_buffer(four_gib.data(), four_gib.size(), &parsed, &err);
+  CHECK(st == OB_ERR_OVERFLOW);
+  CHECK(parsed.dive_scratch_size == 0u);
+
+  const int32_t u32_max_dims[5] = {3, 5, 17, 257, 65537};
+  const std::vector<uint8_t> u32_max = make_dgc0(u32_max_dims, 5u);
+  parsed = ob::ParsedDgc0{};
+  err.clear();
+  st = ob::parse_dgc0_buffer(u32_max.data(), u32_max.size(), &parsed, &err);
+  CHECK(st == OB_ERR_OVERFLOW);
+  CHECK(parsed.dive_scratch_size == 0u);
+
   const int32_t boom[4] = {65536, 65536, 65536, 65536};
   const std::vector<uint8_t> bad = make_dgc0(boom, 4u);
   parsed = ob::ParsedDgc0{};
@@ -329,6 +366,27 @@ void test_scratchpad_product_overflow() {
   st = ob::parse_dgc0_buffer(bad.data(), bad.size(), &parsed, &err);
   CHECK(st == OB_ERR_OVERFLOW);
   CHECK(parsed.dive_scratch_size == 0u);
+
+  ob_config_t cfg = ob_config_default();
+  cfg.mock_mode = 1;
+  ob_context_t* ctx = nullptr;
+  CHECK(ob_context_create(&cfg, &ctx) == OB_OK);
+  if (ctx) {
+    ob_graph_t* g_bad = nullptr;
+    CHECK(ob_graph_register_dgc0(ctx, four_gib.data(), four_gib.size(), 0u, &g_bad) == OB_ERR_OVERFLOW);
+    CHECK(g_bad == nullptr);
+
+    ob_graph_t* g_ok = nullptr;
+    CHECK(ob_graph_register_dgc0(ctx, ok.data(), ok.size(), 0u, &g_ok) == OB_OK);
+    CHECK(g_ok != nullptr);
+    if (g_ok) {
+      ob_dgc0_info_t info{};
+      CHECK(ob_graph_get_info(g_ok, &info) == OB_OK);
+      CHECK(info.dive_scratch_size == 20u);
+      ob_graph_release(g_ok);
+    }
+    ob_context_destroy(ctx);
+  }
 }
 
 }  // namespace

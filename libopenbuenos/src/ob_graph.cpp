@@ -186,6 +186,11 @@ ob_status_t upload_and_register_graph(ob_context* ctx,
 
   ob_status_t st = OB_OK;
   do {
+    if (parsed.dive_scratch_size >= UINT32_MAX || parsed.ext_dive_image.size > UINT32_MAX) {
+      set_last_error(ctx, "DGC0 scratchpad or image size exceeds 32-bit firmware limit");
+      st = OB_ERR_OVERFLOW;
+      break;
+    }
     size_t scratch_sz =
         parsed.dive_scratch_size > 0u ? static_cast<size_t>(parsed.dive_scratch_size) : 4096u;
     st = ob_buffer_alloc(ctx, scratch_sz, OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, &e->scratch_buf);

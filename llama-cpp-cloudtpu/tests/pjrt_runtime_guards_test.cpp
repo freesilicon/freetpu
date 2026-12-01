@@ -60,7 +60,7 @@ void test_shape_overflow_rejects() {
 
     bool bytes_threw = false;
     try {
-        const size_t n = cloudtpu::pjrt_dtype_nbytes(cloudtpu::PjrtDType::F32, (size_t{1} << 62) + 1u);
+        const size_t n = cloudtpu::pjrt_dtype_nbytes(cloudtpu::PjrtDType::F32, (SIZE_MAX / 4u) + 1u);
         std::fprintf(stderr, "dtype nbytes returned %zu\n", n);
     } catch (const std::overflow_error&) {
         bytes_threw = true;
@@ -69,9 +69,33 @@ void test_shape_overflow_rejects() {
     }
     CHECK(bytes_threw);
 
+    // Byte sizes that fit in size_t even when element_count * bits exceeds size_t.
+    const size_t f32_high = (SIZE_MAX / 8u) + 1u;
+    CHECK(cloudtpu::pjrt_dtype_nbytes(cloudtpu::PjrtDType::F32, f32_high) == f32_high * 4u);
+    CHECK(cloudtpu::pjrt_dtype_nbytes(cloudtpu::PjrtDType::F32, SIZE_MAX / 4u) == (SIZE_MAX / 4u) * 4u);
+#if SIZE_MAX >= UINT64_MAX
+    CHECK(cloudtpu::pjrt_dtype_nbytes(cloudtpu::PjrtDType::F32, size_t{1} << 59) == (size_t{1} << 61));
+#endif
+    CHECK(cloudtpu::pjrt_dtype_nbytes(cloudtpu::PjrtDType::S4, SIZE_MAX) == (SIZE_MAX / 2u) + (SIZE_MAX % 2u));
+    CHECK(cloudtpu::pjrt_dtype_nbytes(cloudtpu::PjrtDType::U8, SIZE_MAX) == SIZE_MAX);
+    CHECK(cloudtpu::pjrt_dtype_nbytes(cloudtpu::PjrtDType::S64, SIZE_MAX / 8u) == (SIZE_MAX / 8u) * 8u);
+    bool s64_threw = false;
+    try {
+        (void)cloudtpu::pjrt_dtype_nbytes(cloudtpu::PjrtDType::S64, (SIZE_MAX / 8u) + 1u);
+    } catch (const std::overflow_error&) {
+        s64_threw = true;
+    }
+    CHECK(s64_threw);
+
+    cloudtpu::PjrtBuffer empty_ord;
+    empty_ord.dtype = cloudtpu::PjrtDType::F32;
+    empty_ord.dims = {INT64_MAX, 3, 0};
+    CHECK(empty_ord.num_elements() == 0u);
+    CHECK(empty_ord.num_bytes() == 0u);
+
     bool host_threw = false;
     try {
-        const size_t n = cloudtpu::pjrt_host_nbytes(cloudtpu::PjrtDType::F32, (size_t{1} << 62) + 1u);
+        const size_t n = cloudtpu::pjrt_host_nbytes(cloudtpu::PjrtDType::F32, (SIZE_MAX / 4u) + 1u);
         std::fprintf(stderr, "host nbytes returned %zu\n", n);
     } catch (const std::overflow_error&) {
         host_threw = true;
@@ -150,6 +174,16 @@ void test_scrambled_output_charges_assigned_device() {
     exec.reset();
     CHECK(free_bytes(rt, 0) == free0);
     CHECK(free_bytes(rt, 1) == free1);
+
+    cloudtpu::PjrtCompileOptions bad_opts = opts;
+    bad_opts.device_assignment_ids = {int64_t{1} << 32};
+    bool bad_dev_threw = false;
+    try {
+        (void)rt.compile_or_get("guard-wrapped-dev", mlir, 0, bad_opts);
+    } catch (const cloudtpu::PjrtError&) {
+        bad_dev_threw = true;
+    }
+    CHECK(bad_dev_threw);
     rt.shutdown();
 }
 

@@ -11,6 +11,7 @@
 #include <dlfcn.h>
 #endif
 #include <fstream>
+#include <limits>
 #include <locale>
 #include <sstream>
 #include <stdexcept>
@@ -298,12 +299,14 @@ size_t pjrt_dtype_nbytes(PjrtDType dt, size_t num_elements) {
     if (bits == 0 || num_elements == 0) {
         return 0;
     }
-    // ceil(num_elements * bits / 8), rejecting a product that cannot fit in size_t.
-    if (num_elements > (SIZE_MAX / bits)) {
+    // Check byte-count overflow (not intermediate bit count) for ceil(num_elements * bits / 8).
+    const size_t q = num_elements / 8u;
+    const size_t r = num_elements % 8u;
+    const size_t rem_bytes = (r * bits + 7u) / 8u;
+    if (q > (SIZE_MAX / bits) || (q * bits) > (SIZE_MAX - rem_bytes)) {
         throw std::overflow_error("pjrt_dtype_nbytes: element count overflows host byte size");
     }
-    const size_t total_bits = num_elements * bits;
-    return total_bits / 8u + ((total_bits % 8u) != 0u ? 1u : 0u);
+    return (q * bits) + rem_bytes;
 }
 
 size_t pjrt_host_nbytes(PjrtDType dt, size_t num_elements) {
@@ -591,14 +594,30 @@ void PjrtEventDeleter::operator()(PJRT_Event* ev) const noexcept {
 }
 
 static bool shape_num_elements(const int64_t* dims, size_t n_dims, size_t* out) {
-    size_t n = 1;
+    bool has_zero = false;
     for (size_t i = 0; i < n_dims; ++i) {
         const int64_t dim = dims[i];
         if (dim < 0) {
             return false;
         }
+        if (dim == 0) {
+            has_zero = true;
+        }
+    }
+    if (has_zero) {
+        if (out != nullptr) {
+            *out = 0u;
+        }
+        return true;
+    }
+    size_t n = 1;
+    for (size_t i = 0; i < n_dims; ++i) {
+        const int64_t dim = dims[i];
+        if (static_cast<uint64_t>(dim) > SIZE_MAX) {
+            return false;
+        }
         const size_t factor = static_cast<size_t>(dim);
-        if (factor != 0u && n > (SIZE_MAX / factor)) {
+        if (n > (SIZE_MAX / factor)) {
             return false;
         }
         n *= factor;
@@ -2728,12 +2747,18 @@ static std::vector<int> parse_assigned_device_ids_from_compile_options(const cha
                                         if (!pb_read_varint(cd + cpos, static_cast<size_t>(ids_len), ipos, dev_id)) {
                                             break;
                                         }
+                                        if (dev_id > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+                                            throw std::out_of_range("MockPJRT: assigned device id out of range");
+                                        }
                                         ids.push_back(static_cast<int>(dev_id));
                                     }
                                     cpos += static_cast<size_t>(ids_len);
                                 } else if (cfield == 1 && cwt == 0) {
                                     uint64_t dev_id = 0;
                                     if (pb_read_varint(cd, static_cast<size_t>(cd_len), cpos, dev_id)) {
+                                        if (dev_id > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+                                            throw std::out_of_range("MockPJRT: assigned device id out of range");
+                                        }
                                         ids.push_back(static_cast<int>(dev_id));
                                     }
                                 } else if (!pb_skip_field(cd, static_cast<size_t>(cd_len), cpos, cwt)) {
@@ -2896,10 +2921,11 @@ static PJRT_Error* mock_buffer_from_host(PJRT_Client_BufferFromHostBuffer_Args* 
     if (args->num_dims > 0 && args->dims == nullptr) {
         return mock_error("MockPJRT: missing buffer dimensions");
     }
-    std::vector<int64_t> shape(args->dims, args->dims + args->num_dims);
-    auto* mb = new MockBuffer();
+    std::unique_ptr<MockBuffer> mb;
     bool charged = false;
     try {
+        std::vector<int64_t> shape(args->dims, args->dims + args->num_dims);
+        mb.reset(new MockBuffer());
         mb->allocated_bytes = d ? d->allocated_bytes : nullptr;
         mb->device_id = d ? d->id : 0;
         mb->tensor.allocate(dt, std::move(shape));
@@ -2919,14 +2945,13 @@ static PJRT_Error* mock_buffer_from_host(PJRT_Client_BufferFromHostBuffer_Args* 
             charged = true;
         }
         args->done_with_host_buffer = reinterpret_cast<PJRT_Event*>(new MockEvent());
-        args->buffer = reinterpret_cast<PJRT_Buffer*>(mb);
+        args->buffer = reinterpret_cast<PJRT_Buffer*>(mb.release());
         return nullptr;
     } catch (const std::exception& e) {
-        if (charged && mb->allocated_bytes) {
+        if (charged && mb && mb->allocated_bytes) {
             mb->allocated_bytes->fetch_sub(static_cast<int64_t>(mb->tensor.bytes.size()),
                                            std::memory_order_relaxed);
         }
-        delete mb;
         return mock_error(std::string("MockPJRT: ") + e.what());
     }
 }
@@ -2989,7 +3014,7 @@ static PJRT_Error* mock_client_compile(PJRT_Client_Compile_Args* args) {
         }
         auto* c = reinterpret_cast<MockClient*>(args->client);
         const std::string code(args->program->code, args->program->code_size);
-        auto* le = new MockLoadedExecutable();
+        auto le = std::make_unique<MockLoadedExecutable>();
         le->exec.program = parse_stablehlo_mlir(code);
         if (c) {
             le->device_byte_counters.reserve(c->devices.size());
@@ -2999,7 +3024,7 @@ static PJRT_Error* mock_client_compile(PJRT_Client_Compile_Args* args) {
         }
         le->assigned_device_ids =
             parse_assigned_device_ids_from_compile_options(args->compile_options, args->compile_options_size);
-        args->executable = reinterpret_cast<PJRT_LoadedExecutable*>(le);
+        args->executable = reinterpret_cast<PJRT_LoadedExecutable*>(le.release());
         return nullptr;
     } catch (const std::exception& e) {
         return mock_error(e.what());
@@ -3075,6 +3100,10 @@ static PJRT_Error* mock_loaded_exec_execute(PJRT_LoadedExecutable_Execute_Args* 
                     alloc_bytes[d] = slot.bytes;
                     break;
                 }
+            }
+            if (!le->device_byte_counters.empty() && !alloc_bytes[d]) {
+                return mock_error("MockPJRT: unknown assigned device id " +
+                                  std::to_string(expected_dev_id));
             }
             for (size_t i = 0; i < args->num_args; ++i) {
                 auto* mb = reinterpret_cast<MockBuffer*>(args->argument_lists[d][i]);
