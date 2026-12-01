@@ -57,6 +57,9 @@ size_t compute_slab_size(size_t requested) {
     while (s < requested) s <<= 1u;
     return s;
   }
+  // Page-align without wrapping. requested > SIZE_MAX-4095 makes the old
+  // (requested+4095) sum collapse to a 0-byte slab that posix_memalign accepts.
+  if (requested > (SIZE_MAX - 4095u)) return 0u;
   return (requested + 4095u) & ~static_cast<size_t>(4095u);
 }
 
@@ -311,6 +314,10 @@ ob_status_t ob_buffer_alloc(ob_context_t* ctx,
   *out_buf = nullptr;
 
   const size_t slab_size = ob::compute_slab_size(size_bytes);
+  if (slab_size < size_bytes) {
+    ob::set_last_error(ctx, "buffer size overflow during slab rounding");
+    return OB_ERR_OVERFLOW;
+  }
   // Always map bidirectional when pooled so any future caller can reuse the slab safely.
   const uint32_t map_flags =
       (flags & OB_BUF_NO_POOL)

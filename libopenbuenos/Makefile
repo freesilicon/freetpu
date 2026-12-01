@@ -52,17 +52,18 @@ HOST_OBJS    := $(patsubst $(THIS_DIR)/src/%.cpp,$(HOST_DIR)/obj/%.o,$(SRCS)) \
 ANDROID_OBJS := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_DIR)/obj/%.o,$(SRCS)) \
                 $(patsubst $(ROOT)/freetile/src/%.cpp,$(ANDROID_DIR)/obj/freetile_%.o,$(FREETILE_SRCS))
 
-HOST_LIB     := $(HOST_DIR)/libopenbuenos.a
-HOST_TEST    := $(HOST_DIR)/openbuenos_host_test
-QUANT_TEST   := $(HOST_DIR)/ob_quant_unpack_test
-ANDROID_LIB  := $(ANDROID_DIR)/libopenbuenos.a
-ANDROID_TEST := $(ANDROID_DIR)/openbuenos_selftest
+HOST_LIB         := $(HOST_DIR)/libopenbuenos.a
+HOST_TEST        := $(HOST_DIR)/openbuenos_host_test
+QUANT_TEST       := $(HOST_DIR)/ob_quant_unpack_test
+POOL_GUARDS_TEST := $(HOST_DIR)/openbuenos_pool_guards_test
+ANDROID_LIB      := $(ANDROID_DIR)/libopenbuenos.a
+ANDROID_TEST     := $(ANDROID_DIR)/openbuenos_selftest
 
 .PHONY: all host android test verify-header verify-header-host verify-android verify clean
 
 all: host android
 
-host: $(HOST_LIB) $(HOST_TEST) $(QUANT_TEST)
+host: $(HOST_LIB) $(HOST_TEST) $(QUANT_TEST) $(POOL_GUARDS_TEST)
 
 android: $(ANDROID_LIB) $(ANDROID_TEST)
 
@@ -86,6 +87,10 @@ $(QUANT_TEST): $(THIS_DIR)/tests/ob_quant_unpack_test.cpp $(HOST_LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(HOST_CXXFLAGS) $< $(HOST_LIB) -o $@ $(HOST_LDFLAGS)
 
+$(POOL_GUARDS_TEST): $(THIS_DIR)/tests/openbuenos_pool_guards_test.cpp $(HOST_LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $< $(HOST_LIB) -o $@ $(HOST_LDFLAGS)
+
 $(ANDROID_DIR)/obj/%.o: $(THIS_DIR)/src/%.cpp $(HDRS)
 	@mkdir -p $(dir $@)
 	$(ANDROID_CXX) $(ANDROID_CXXFLAGS) -c $< -o $@
@@ -102,9 +107,10 @@ $(ANDROID_TEST): $(THIS_DIR)/tests/openbuenos_selftest.cpp $(ANDROID_LIB) $(HDRS
 	@mkdir -p $(dir $@)
 	$(ANDROID_CXX) $(ANDROID_CXXFLAGS) $< $(ANDROID_LIB) -o $@ $(ANDROID_LDFLAGS)
 
-test: $(HOST_TEST) $(QUANT_TEST)
+test: $(HOST_TEST) $(QUANT_TEST) $(POOL_GUARDS_TEST)
 	$(HOST_TEST)
 	$(QUANT_TEST)
+	$(POOL_GUARDS_TEST)
 
 verify-header-host: $(THIS_DIR)/include/openbuenos.h
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror $<

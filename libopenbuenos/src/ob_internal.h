@@ -78,7 +78,7 @@ struct AsyncDequantWorker {
 struct WorkerPool {
   using TaskFn = void (*)(void* arg, uint32_t start, uint32_t end, uint32_t tid);
 
-  uint32_t num_threads = 1u;
+  std::atomic<uint32_t> num_threads{1u};
   bool started = false;
   bool stopping = false;
   std::mutex dispatch_mu;
@@ -108,7 +108,7 @@ struct WorkerPool {
   template <typename Fn>
   void parallel_for_fn(uint32_t total, uint32_t min_chunk, Fn&& fn) {
     if (total == 0u) return;
-    if (num_threads <= 1u || total <= min_chunk) {
+    if (num_threads.load(std::memory_order_acquire) <= 1u || total <= min_chunk) {
       fn(0u, total, 0u);
       return;
     }
