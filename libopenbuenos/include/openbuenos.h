@@ -190,17 +190,6 @@ typedef struct ob_config {
   uint8_t     priority;              /* VII queue priority (default 0) */
   uint8_t     perf_mode;             /* 0 = default, 1..5 = DVFS perf tier (5 = max clocks) */
   uint8_t     reserved[2];
-  /*
-   * Explicit ext[2] weight-cache byte cap. 0 selects MemAvailable auto-size.
-   * Honored only when struct_size covers this field.
-   * Environment (wins over this field):
-   *   OPENBUENOS_WEIGHT_CACHE_MB — MiB cap (16..8192). 0 / non-numeric is ignored.
-   *   OPENBUENOS_CACHE_CAP — values <= 1048576 stay the ggml graph-entry count.
-   *     Values above that are an explicit weight-cache byte cap (>= 1.5 GiB).
-   * Explicit caps are clamped to leave MemAvailable headroom (512 MiB, or half
-   * when MemAvailable is at most 640 MiB) so a request cannot exhaust RAM.
-   */
-  uint64_t    weight_cache_cap_bytes;
 } ob_config_t;
 
 /* Execution telemetry returned by invoke / wait / matmul */
@@ -241,7 +230,6 @@ typedef struct ob_profile_stats {
   uint64_t weight_cache_peak_bytes;   /* Peak resident ext[2] DMA-BUF bytes */
   uint64_t weight_cache_budget_bytes; /* Effective LMKD-safe ext[2] DMA-BUF byte cap */
   uint64_t weight_cache_evictions;    /* Cumulative weight cache LRU evictions */
-  uint64_t weight_pack_count;         /* Cold ext[2] pack/repack operations */
   uint64_t swiglu_calls;              /* Number of ob_gemm_swiglu_* calls executed */
   uint64_t swiglu_chunks_chained;     /* Single-VII in-SRAM SwiGLU chunks dispatched */
   uint64_t swiglu_fallbacks;          /* SwiGLU calls routed via M7A batched fallback */
@@ -322,8 +310,14 @@ ob_status_t ob_context_reset_profile(ob_context_t* ctx);
 
 /*
  * ext[2] weight-cache byte cap. 0 restores MemAvailable auto-size.
- * OPENBUENOS_WEIGHT_CACHE_MB and a byte-sized OPENBUENOS_CACHE_CAP still win.
+ * Environment (wins over this setter):
+ *   OPENBUENOS_WEIGHT_CACHE_MB — MiB cap (16..8192). 0 / non-numeric is ignored.
+ *   OPENBUENOS_CACHE_CAP — values <= 1048576 stay the ggml graph-entry count.
+ *     Values above that are an explicit weight-cache byte cap (>= 1.5 GiB).
+ * Explicit caps are clamped to leave MemAvailable headroom (512 MiB, or half
+ * when MemAvailable is at most 1024 MiB), subject to a 1 MiB minimum cache floor.
  */
+#define OB_HAS_WEIGHT_CACHE_STATS 1
 ob_status_t ob_context_set_weight_cache_cap(ob_context_t* ctx, uint64_t cap_bytes);
 
 /* Hit/miss/eviction + repack telemetry for the ext[2] weight cache. */

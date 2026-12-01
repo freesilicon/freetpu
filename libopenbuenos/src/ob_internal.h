@@ -349,8 +349,26 @@ ob_status_t graph_register_dgc0_internal(ob_context* ctx,
 // Platform MemAvailable (Linux /proc/meminfo, macOS vm stats). False if unknown.
 bool probe_platform_mem_available(size_t* out_bytes);
 
+// Parse Linux /proc/meminfo MemAvailable into bytes (returns false if key missing).
+bool parse_linux_meminfo_available_bytes(const char* text, size_t* out_bytes);
+
 // Compute Android LMKD-safe ext[2] weight-cache byte budget (ob_gemm.cpp).
 size_t compute_weight_cache_budget_bytes(ob_context* ctx);
+
+struct CachedWeightTile;
+
+// Evict unpinned LRU weight-cache entries until within budget (caller holds gemm_mu).
+void weight_cache_evict_locked(ob_context* ctx,
+                               size_t incoming_bytes,
+                               const CachedWeightTile* keep = nullptr,
+                               size_t incoming_entries = 1u);
+
+// Detach timed-out inflight buffers and untrack weight tile from cache (caller holds gemm_mu).
+void detach_timed_out_buffers_locked(ob_context* ctx,
+                                     ob_exec_handle_t handle,
+                                     CachedWeightTile* w_tile,
+                                     ob_buffer* in_buf,
+                                     ob_buffer* out_buf);
 
 // Admit or touch one synthetic resident tile (no DMA). Host tests only.
 // *out_hit is set when `tag` was already cached. False if the tile is not resident.
@@ -831,7 +849,7 @@ struct ob_context {
   size_t simulated_mem_available_bytes = 0; // Optional test override for LMKD budget verification
   bool simulated_mem_available_set = false; // Allows explicitly simulating MemAvailable == 0 kB
   ob::MemAvailableProbe mem_probe{};        // Test/host injection; wins over the platform probe
-  uint64_t weight_cache_cap_bytes = 0;      // 0 = auto. Explicit byte cap from API/config
+  uint64_t weight_cache_cap_bytes = 0;      // 0 = auto. Explicit byte cap from API
   uint64_t weight_cache_hits = 0;
   uint64_t weight_cache_misses = 0;
   uint64_t weight_cache_evictions = 0;

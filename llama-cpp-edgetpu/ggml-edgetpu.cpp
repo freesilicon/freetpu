@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -181,9 +183,25 @@ static edgetpu_env_config load_env_config() {
     if (const char * v = std::getenv("OPENBUENOS_CACHE_CAP")) {
         // 1..1048576 is the graph-entry count. Larger values are a weight-cache
         // byte cap consumed by libopenbuenos (supports >= 1.5 GiB) and are ignored here.
-        const long long parsed = std::atoll(v);
-        if (parsed > 0 && parsed <= 1048576LL) {
-            cfg.cache_cap = static_cast<uint32_t>(parsed);
+        const char * first = v;
+        while (*first && std::isspace(static_cast<unsigned char>(*first))) {
+            ++first;
+        }
+        if (*first == '+') {
+            ++first;
+        }
+        if (std::isdigit(static_cast<unsigned char>(*first))) {
+            errno = 0;
+            char * end = nullptr;
+            const unsigned long long parsed = std::strtoull(first, &end, 10);
+            if (errno == 0 && end != first) {
+                while (*end && std::isspace(static_cast<unsigned char>(*end))) {
+                    ++end;
+                }
+                if (*end == '\0' && parsed > 0ULL && parsed <= 1048576ULL) {
+                    cfg.cache_cap = static_cast<uint32_t>(parsed);
+                }
+            }
         }
     }
     if (const char * v = std::getenv("OPENBUENOS_POOL_MB")) {

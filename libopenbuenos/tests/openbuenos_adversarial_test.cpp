@@ -17,19 +17,24 @@
 
 namespace {
 
-int g_failures = 0;
+std::atomic<int> g_failures{0};
 
 #define CHECK(cond)                                                            \
   do {                                                                         \
     if (!(cond)) {                                                             \
       std::fprintf(stderr, "[FAIL] %s:%d: CHECK(%s)\n", __FILE__, __LINE__,   \
                    #cond);                                                     \
-      ++g_failures;                                                            \
+      g_failures.fetch_add(1, std::memory_order_relaxed);                      \
     }                                                                          \
   } while (0)
 
 constexpr uint64_t kMiB = 1024ull * 1024ull;
 constexpr uint64_t kGiB = 1024ull * kMiB;
+#if UINTPTR_MAX == UINT64_MAX
+constexpr size_t kLargeHostMem = static_cast<size_t>(16ull * kGiB);
+#else
+constexpr size_t kLargeHostMem = static_cast<size_t>(3584ull * kMiB);
+#endif
 
 struct FixedProbe {
   size_t bytes = 0;
@@ -71,42 +76,46 @@ void unset_cache_env() {
 void test_env_extremes() {
   unset_cache_env();
   FixedProbe mem;
-  mem.bytes = static_cast<size_t>(16ull * kGiB);
+  mem.bytes = kLargeHostMem;
   auto g = make_ctx(&mem);
   CHECK(g.ctx != nullptr);
 
   // OPENBUENOS_WEIGHT_CACHE_MB hostile values.
   const char* bad_mb[] = {"", "abc", "-16", "-8192", "0", "16.5", "100abc",
-                          "0x40", "1e3", "  -5", "+"};
+                          "0x40", "1e3", "  -5", "\n-16", "\v-16", "+", "+16"};
   for (const char* v : bad_mb) {
     ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", v, 1);
-    // All must be ignored -> auto 1536 MiB at 16 GiB.
+    // All must be ignored -> auto 1536 MiB at >= 4 GiB / 3.5 GiB.
     CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1536ull * kMiB);
   }
   ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "1", 1);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 16ull * kMiB);
   ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "15", 1);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 16ull * kMiB);
-  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "8193", 1);
-  CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 8192ull * kMiB);
-  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "99999999999999999999999999", 1);
-  CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 8192ull * kMiB);
+  if (sizeof(size_t) >= 8u) {
+    ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "8193", 1);
+    CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 8192ull * kMiB);
+    ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "99999999999999999999999999", 1);
+    CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 8192ull * kMiB);
+  }
   ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "  100  ", 1);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 100ull * kMiB);
   ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
 
   // OPENBUENOS_CACHE_CAP hostile values.
-  const char* small_cap[] = {"0", "1", "1048576", "-5", "-1048577", "nope", ""};
+  const char* small_cap[] = {"0", "1", "1048576", "-5", "-1048577", "\n-2000000", "nope", ""};
   for (const char* v : small_cap) {
     ::setenv("OPENBUENOS_CACHE_CAP", v, 1);
     CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1536ull * kMiB);
   }
   ::setenv("OPENBUENOS_CACHE_CAP", "1048577", 1);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1048577ull);
-  ::setenv("OPENBUENOS_CACHE_CAP", "9223372036854775807", 1);
-  CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 8192ull * kMiB);
-  ::setenv("OPENBUENOS_CACHE_CAP", "18446744073709551615", 1);
-  CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 8192ull * kMiB);
+  if (sizeof(size_t) >= 8u) {
+    ::setenv("OPENBUENOS_CACHE_CAP", "9223372036854775807", 1);
+    CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 8192ull * kMiB);
+    ::setenv("OPENBUENOS_CACHE_CAP", "18446744073709551615", 1);
+    CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 8192ull * kMiB);
+  }
   ::setenv("OPENBUENOS_CACHE_CAP", "1610612736", 1);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1536ull * kMiB);
   ::unsetenv("OPENBUENOS_CACHE_CAP");
@@ -125,6 +134,7 @@ void test_env_extremes() {
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1536ull * kMiB);
   CHECK(ob_context_set_weight_cache_cap(g.ctx, 1u) == OB_OK);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1ull * kMiB);
+#if UINTPTR_MAX == UINT64_MAX
   CHECK(ob_context_set_weight_cache_cap(g.ctx,
                                         std::numeric_limits<uint64_t>::max()) == OB_OK);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 8192ull * kMiB);
@@ -132,6 +142,7 @@ void test_env_extremes() {
   mem.bytes = static_cast<size_t>(4ull * kGiB);
   CHECK(ob_context_set_weight_cache_cap(g.ctx, 8ull * kGiB) == OB_OK);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 4ull * kGiB - 512ull * kMiB);
+#endif
   unset_cache_env();
 }
 
@@ -148,10 +159,16 @@ void test_mem_tiers() {
                {640ull * kMiB, (640ull * kMiB) / 3u},
                {641ull * kMiB, (641ull * kMiB) / 3u},
                {2ull * kGiB, 1ull * kGiB},
+#if UINTPTR_MAX == UINT64_MAX
                {4ull * kGiB, 1536ull * kMiB},
                {16ull * kGiB, 1536ull * kMiB},
-               {64ull * kGiB, 1536ull * kMiB}};
+               {64ull * kGiB, 1536ull * kMiB}
+#else
+               {3584ull * kMiB, 1536ull * kMiB}
+#endif
+  };
   for (size_t i = 0; i < sizeof(tiers) / sizeof(tiers[0]); ++i) {
+    if (tiers[i].avail > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) continue;
     mem.bytes = static_cast<size_t>(tiers[i].avail);
     CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == tiers[i].cap);
     CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) <=
@@ -171,7 +188,7 @@ void test_churn_shrink_oversize() {
   unset_cache_env();
   // Churn: 200k random-ish insert/evict ops with shrinking budget.
   FixedProbe mem;
-  mem.bytes = static_cast<size_t>(16ull * kGiB);
+  mem.bytes = kLargeHostMem;
   auto g = make_ctx(&mem);
   CHECK(g.ctx != nullptr);
   uint64_t calls = 0;
@@ -202,7 +219,7 @@ void test_churn_shrink_oversize() {
 
   // Oversized single tile: must not be resident, must not corrupt accounting.
   FixedProbe mem2;
-  mem2.bytes = static_cast<size_t>(16ull * kGiB);
+  mem2.bytes = kLargeHostMem;
   auto g2 = make_ctx(&mem2);
   CHECK(ob_context_set_weight_cache_cap(g2.ctx, 64ull * kMiB) == OB_OK);
   mem2.fail = true;
@@ -218,18 +235,40 @@ void test_churn_shrink_oversize() {
   CHECK(!hit);
   CHECK(ob_context_get_weight_cache_stats(g2.ctx, &s2) == OB_OK);
   CHECK(s2.bytes_resident == 0u);
-  // Cache still functional after hostile inputs.
+  // Idle cap shrink must trim residency immediately below the new budget.
+  CHECK(ob_context_set_weight_cache_cap(g2.ctx, 16ull * kMiB) == OB_OK);
   CHECK(ob::weight_cache_sim_access(g2.ctx, 1001u, 8ull * kMiB, &hit));
   CHECK(!hit);
+  CHECK(ob::weight_cache_sim_access(g2.ctx, 1002u, 8ull * kMiB, &hit));
+  CHECK(!hit);
   CHECK(ob_context_get_weight_cache_stats(g2.ctx, &s2) == OB_OK);
+  CHECK(s2.bytes_resident == 16ull * kMiB);
+  CHECK(ob_context_set_weight_cache_cap(g2.ctx, 8ull * kMiB) == OB_OK);
+  CHECK(ob_context_get_weight_cache_stats(g2.ctx, &s2) == OB_OK);
+  CHECK(s2.bytes_resident <= s2.budget_bytes);
   CHECK(s2.bytes_resident == 8ull * kMiB);
-  // Shrink below a resident tile, then hit it: find self-evicts and the
+
+  // Shrink below remaining tile via mem_probe: find self-evicts and the
   // host helper must reclaim the orphan (no leak, miss reported).
-  CHECK(ob_context_set_weight_cache_cap(g2.ctx, 1ull * kMiB) == OB_OK);
-  CHECK(!ob::weight_cache_sim_access(g2.ctx, 1001u, 8ull * kMiB, &hit));
+  CHECK(ob_context_set_weight_cache_cap(g2.ctx, 0u) == OB_OK);
+  mem2.fail = false;
+  mem2.bytes = static_cast<size_t>(3ull * kMiB);  // auto cap = 1 MiB
+  CHECK(!ob::weight_cache_sim_access(g2.ctx, 1002u, 8ull * kMiB, &hit));
   CHECK(!hit);
   CHECK(ob_context_get_weight_cache_stats(g2.ctx, &s2) == OB_OK);
   CHECK(s2.bytes_resident == 0u);
+  // SIZE_MAX tile with pinned non-empty residency and huge cap: must reject without wrapping.
+  mem2.fail = true;
+  CHECK(ob_context_set_weight_cache_cap(g2.ctx, std::numeric_limits<uint64_t>::max()) == OB_OK);
+  CHECK(ob::weight_cache_sim_access(g2.ctx, 1003u, 1ull * kMiB, &hit));
+  g2.ctx->weight_cache_lru.front()->in_use = 1u;
+  CHECK(!ob::weight_cache_sim_access(g2.ctx, 1004u,
+                                     std::numeric_limits<size_t>::max(), &hit));
+  CHECK(!hit);
+  CHECK(ob_context_get_weight_cache_stats(g2.ctx, &s2) == OB_OK);
+  CHECK(s2.bytes_resident == 1ull * kMiB);
+  g2.ctx->weight_cache_lru.front()->in_use = 0u;
+  CHECK(ob_context_set_weight_cache_cap(g2.ctx, 1ull * kMiB) == OB_OK);
   // Zero-byte access rejected.
   CHECK(!ob::weight_cache_sim_access(g2.ctx, 1002u, 0u, &hit));
   // Null-arg stats rejected.
@@ -242,7 +281,7 @@ void test_churn_shrink_oversize() {
 void test_concurrent() {
   unset_cache_env();
   FixedProbe mem;
-  mem.bytes = static_cast<size_t>(16ull * kGiB);
+  mem.bytes = kLargeHostMem;
   auto g = make_ctx(&mem);
   CHECK(g.ctx != nullptr);
   constexpr int kThreads = 8;
@@ -254,7 +293,8 @@ void test_concurrent() {
     ts.emplace_back([&] {
       for (int i = 0; i < kIters; ++i) {
         bool hit = false;
-        ob::weight_cache_sim_access(g.ctx, static_cast<uint64_t>(i % 1000),
+        // 1500 * 256 KiB = 375 MiB working set exceeds both 128 MiB and 256 MiB churn caps.
+        ob::weight_cache_sim_access(g.ctx, static_cast<uint64_t>(i % 1500),
                                     static_cast<size_t>(256u * 1024u), &hit);
         calls.fetch_add(1u, std::memory_order_relaxed);
         ob_weight_cache_stats_t s{};
@@ -266,10 +306,10 @@ void test_concurrent() {
     });
   }
   std::thread cap_churn([&] {
-    uint64_t v = 256ull * kMiB;
+    uint64_t v = 128ull * kMiB;
     while (!stop_caps.load(std::memory_order_relaxed)) {
       ob_context_set_weight_cache_cap(g.ctx, v);
-      v = v > 256ull * kMiB ? 256ull * kMiB : 512ull * kMiB;
+      v = v > 128ull * kMiB ? 128ull * kMiB : 256ull * kMiB;
     }
   });
   for (auto& th : ts) th.join();
@@ -277,6 +317,8 @@ void test_concurrent() {
   cap_churn.join();
   ob_weight_cache_stats_t s{};
   CHECK(ob_context_get_weight_cache_stats(g.ctx, &s) == OB_OK);
+  CHECK(s.evictions > 0u);
+  CHECK(s.bytes_resident <= s.budget_bytes);
   CHECK(s.hits + s.misses >= calls.load());
   unset_cache_env();
 }
@@ -289,10 +331,11 @@ int main() {
   test_mem_tiers();
   test_churn_shrink_oversize();
   test_concurrent();
-  if (g_failures == 0) {
+  const int fails = g_failures.load(std::memory_order_relaxed);
+  if (fails == 0) {
     std::printf("[PASS] adversarial weight-cache hardening suite\n");
     return 0;
   }
-  std::fprintf(stderr, "ADVERSARIAL SUITE FAILED (%d failures)\n", g_failures);
+  std::fprintf(stderr, "ADVERSARIAL SUITE FAILED (%d failures)\n", fails);
   return 1;
 }

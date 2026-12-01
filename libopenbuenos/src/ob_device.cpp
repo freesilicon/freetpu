@@ -1458,10 +1458,6 @@ ob_status_t ob_context_create(const ob_config_t* config, ob_context_t** out_ctx)
   ctx->mock_mode = (eff.mock_mode != 0);
   ctx->cache_capacity = eff.graph_cache_capacity;
   ctx->pool_max_bytes = static_cast<size_t>(eff.buffer_pool_max_bytes);
-  if (config &&
-      config->struct_size >= offsetof(ob_config_t, weight_cache_cap_bytes) + sizeof(uint64_t)) {
-    ctx->weight_cache_cap_bytes = config->weight_cache_cap_bytes;
-  }
 #if defined(__linux__)
   if (!ctx->mock_mode) {
     struct rlimit rl {};
@@ -1544,7 +1540,7 @@ void ob_context_destroy(ob_context_t* ctx) {
           static_cast<unsigned long long>(ps.weight_cache_budget_bytes),
           static_cast<unsigned long long>(ctx->weight_cache_map.size()),
           static_cast<unsigned long long>(ctx->weight_cache_peak_entries),
-          static_cast<unsigned long long>(ps.weight_pack_count));
+          static_cast<unsigned long long>(ctx->weight_pack_count));
     }
   }
   ctx->async_dequant.shutdown();
@@ -1634,7 +1630,6 @@ ob_status_t ob_context_get_profile(const ob_context_t* ctx, ob_profile_stats_t* 
     out_profile->weight_cache_peak_bytes = mctx->weight_cache_peak_bytes;
     out_profile->weight_cache_budget_bytes = ob::compute_weight_cache_budget_bytes(mctx);
     out_profile->weight_cache_evictions = mctx->weight_cache_evictions;
-    out_profile->weight_pack_count = mctx->weight_pack_count;
     out_profile->swiglu_calls = mctx->prof.swiglu_calls;
     out_profile->swiglu_chunks_chained = mctx->prof.swiglu_chunks_chained;
     out_profile->swiglu_fallbacks = mctx->prof.swiglu_fallbacks;
@@ -1657,6 +1652,7 @@ ob_status_t ob_context_set_weight_cache_cap(ob_context_t* ctx, uint64_t cap_byte
   std::lock_guard<std::mutex> lk(ctx->gemm_mu);
   ctx->weight_cache_cap_bytes = cap_bytes;
   ctx->weight_cache_max_bytes = 0u;
+  ob::weight_cache_evict_locked(ctx, 0u, nullptr, 0u);
   return OB_OK;
 }
 

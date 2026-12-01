@@ -31,6 +31,8 @@ void print_usage(const char* argv0) {
 void print_profile_line(const char* tag, const ob_context_t* ctx) {
   ob_profile_stats_t ps {};
   if (ob_context_get_profile(ctx, &ps) != OB_OK) return;
+  ob_weight_cache_stats_t wcs {};
+  (void)ob_context_get_weight_cache_stats(ctx, &wcs);
   std::printf(
       "profile[%s]: calls=%llu tiles=%llu horiz_fusions=%llu horiz_saved=%llu "
       "swiglu_calls=%llu swiglu_chained=%llu swiglu_fb=%llu "
@@ -67,7 +69,7 @@ void print_profile_line(const char* tag, const ob_context_t* ctx) {
       static_cast<unsigned long long>(ps.weight_cache_bytes),
       static_cast<unsigned long long>(ps.weight_cache_peak_bytes),
       static_cast<unsigned long long>(ps.weight_cache_budget_bytes),
-      static_cast<unsigned long long>(ps.weight_pack_count));
+      static_cast<unsigned long long>(wcs.pack_count));
 }
 
 bool read_file(const char* path, std::vector<uint8_t>* out) {
