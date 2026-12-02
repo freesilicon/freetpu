@@ -2672,7 +2672,7 @@ void gemm_release_pipeline_buffers(ob_context* ctx) {
   ctx->immutable_weight_regions.clear();
 }
 
-bool compute_allow_lt_64x(uint32_t k_dim,
+static bool compute_allow_lt_64x(uint32_t k_dim,
                           const ob_gemm_f32_quant_job_t* jobs,
                           uint32_t num_jobs,
                           uint32_t max_k,
@@ -2708,7 +2708,7 @@ bool compute_allow_lt_64x(uint32_t k_dim,
   return true;
 }
 
-void split_scheduled_group_subs(const ScheduledGroup& grp,
+static void split_scheduled_group_subs(const ScheduledGroup& grp,
                                 uint32_t hw_m,
                                 uint32_t max_k,
                                 uint32_t max_n,
@@ -2754,7 +2754,7 @@ void split_scheduled_group_subs(const ScheduledGroup& grp,
   }
 }
 
-WeightTileKey compute_quant_group_weight_key(const ob_context* ctx,
+static WeightTileKey compute_quant_group_weight_key(const ob_context* ctx,
                                              uint32_t k_dim,
                                              const ob_gemm_f32_quant_job_t* jobs,
                                              const ScheduledGroup& grp,
