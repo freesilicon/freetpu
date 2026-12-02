@@ -787,6 +787,32 @@ ob_status_t ob_gemm_matmul_f32_w8a16_tile(ob_context_t*      ctx,
                                           float*             c_n,
                                           ob_invoke_stats_t* out_stats);
 
+/*
+ * Zero-copy DMA-BUF native 7-chunk per-tensor W8A16(FP16) single-tile GEMM:
+ *   out_f32[n] = sum_{k=0..k_dim-1} FP16(in_f32[k]) * int8(w_nk[n, k])
+ *
+ * Operates directly on caller-mapped 36-bit EdgeTPU IOVAs returned by
+ * `ob_dmabuf_map()`, performing zero host copies, zero CPU mmap reads/writes,
+ * and zero per-call EDGETPU_MAP_DMABUF ioctls.
+ *
+ * Supported 16-core M=1 shapes: K, N in {512, 1024, 1536, 2048}.
+ * `in_iova` and `out_iova` must be distinct IOVAs currently mapped on `ctx` via
+ * `ob_dmabuf_map()` with mapped sizes >= `in_bytes` (>= k_dim * 4) and
+ * >= `out_bytes` (>= n_dim * 4). Caller manages cross-accelerator visibility
+ * (Vulkan fence/barrier or DMA_BUF_IOCTL_SYNC) and IEEE FP16 input range
+ * (|x| <= 65504.0f); per-channel scaling may be applied downstream on GPU/CPU.
+ */
+#define OB_HAS_W8A16_DMABUF 1
+ob_status_t ob_gemm_matmul_f32_w8a16_dmabuf(ob_context_t*      ctx,
+                                            uint64_t           in_iova,
+                                            size_t             in_bytes,
+                                            const int8_t*      w_nk,
+                                            uint32_t           k_dim,
+                                            uint32_t           n_dim,
+                                            uint64_t           out_iova,
+                                            size_t             out_bytes,
+                                            ob_invoke_stats_t* out_stats);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

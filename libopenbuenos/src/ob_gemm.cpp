@@ -6475,6 +6475,72 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
   return OB_OK;
 }
 
+static ob_status_t acquire_w8a16_pt_weight_tile_locked(ob_context* ctx,
+                                                       const int8_t* w_nk,
+                                                       uint32_t k_dim,
+                                                       uint32_t n_dim,
+                                                       ob::CachedWeightTile** out_tile) {
+  *out_tile = nullptr;
+  ob::WeightHash128 wh_st{};
+  const uint64_t wh_tag = 0x57384131365F5431ULL;
+  uint32_t whdr[4] = {0x57384136u, k_dim, n_dim, 2u};
+  ob::hash128_update(&wh_st, &wh_tag, sizeof(wh_tag));
+  ob::hash128_update(&wh_st, whdr, sizeof(whdr));
+  ob::hash_weight_tile_for_ctx(ctx, &wh_st, reinterpret_cast<const uint8_t*>(w_nk),
+                               k_dim, n_dim, k_dim, ctx->strict_weight_hash);
+  const ob::WeightTileKey wh = ob::finalize_weight_key(wh_st);
+  ob::CachedWeightTile* w_tile = ob::weight_cache_find_locked(ctx, wh);
+  if (w_tile) {
+    *out_tile = w_tile;
+    return OB_OK;
+  }
+
+  const size_t ext2_sz = ob::pack_w8a16_ext2_size(n_dim, k_dim);
+  bool cacheable = false;
+  uint32_t zero_inflight = 0u;
+  auto noop_drain = [&]() -> ob_status_t { return OB_OK; };
+  ob_status_t st = ob::weight_cache_prepare_space_locked(
+      ctx, ob::buffer_slab_size(ext2_sz), zero_inflight, noop_drain, &cacheable);
+  if (st != OB_OK) {
+    return st;
+  }
+  const bool prof_on = ctx->profile_enabled;
+  const uint64_t tp0 = prof_on ? ob::monotonic_now_ns() : 0u;
+  ob_buffer* wbuf = nullptr;
+  st = ob_buffer_alloc(ctx, ext2_sz, OB_BUF_BIDIRECTIONAL | OB_BUF_NO_POOL, &wbuf);
+  if (st == OB_OK) {
+    st = ob::buffer_sync_begin_write(wbuf);
+    if (st == OB_OK) {
+      ob::pack_w8a16_ext2_into(static_cast<uint8_t*>(ob_buffer_data(wbuf)), n_dim, k_dim, w_nk);
+      st = ob::buffer_sync_end_write(wbuf);
+    }
+  }
+  if (st != OB_OK) {
+    if (wbuf) ob_buffer_free(wbuf);
+    return st;
+  }
+  if (prof_on) ctx->prof.weight_pack_ns += (ob::monotonic_now_ns() - tp0);
+  ctx->weight_pack_count += 1u;
+  w_tile = new (std::nothrow) ob::CachedWeightTile();
+  if (!w_tile) {
+    ob_buffer_free(wbuf);
+    return OB_ERR_NO_MEMORY;
+  }
+  w_tile->key = wh;
+  w_tile->scale_d = 1u;
+  w_tile->hw_k = k_dim;
+  w_tile->hw_n = n_dim;
+  w_tile->ext2_buf = wbuf;
+  w_tile->ext2_bytes = wbuf->slab.alloc_size;
+  if (cacheable) {
+    ob::weight_cache_insert_locked(ctx, w_tile);
+  } else {
+    w_tile->in_cache = false;
+  }
+  *out_tile = w_tile;
+  return OB_OK;
+}
+
 ob_status_t ob_gemm_matmul_f32_w8a16_tile(ob_context_t* ctx,
                                           const float* a_k,
                                           const int8_t* w_nk,
@@ -6534,62 +6600,11 @@ ob_status_t ob_gemm_matmul_f32_w8a16_tile(ob_context_t* ctx,
   if (st != OB_OK) return st;
   const bool entry_freetile = (entry && entry->emitted_by_freetile);
 
-  // Pack [N/32, K/2, 32, 2] w_i8 ^ 0x80 weights into a DMA-BUF (cached by 128-bit content hash!)
-  ob::WeightHash128 wh_st{};
-  const uint64_t wh_tag = 0x57384131365F5431ULL;
-  uint32_t whdr[4] = {0x57384136u, k_dim, n_dim, 2u};
-  ob::hash128_update(&wh_st, &wh_tag, sizeof(wh_tag));
-  ob::hash128_update(&wh_st, whdr, sizeof(whdr));
-  ob::hash_weight_tile_for_ctx(ctx, &wh_st, reinterpret_cast<const uint8_t*>(w_nk),
-                               k_dim, n_dim, k_dim, ctx->strict_weight_hash);
-  const ob::WeightTileKey wh = ob::finalize_weight_key(wh_st);
-  ob::CachedWeightTile* w_tile = ob::weight_cache_find_locked(ctx, wh);
-  if (!w_tile) {
-    const size_t ext2_sz = ob::pack_w8a16_ext2_size(n_dim, k_dim);
-    bool cacheable = false;
-    uint32_t zero_inflight = 0u;
-    auto noop_drain = [&]() -> ob_status_t { return OB_OK; };
-    st = ob::weight_cache_prepare_space_locked(
-        ctx, ob::buffer_slab_size(ext2_sz), zero_inflight, noop_drain, &cacheable);
-    if (st != OB_OK) {
-      ob::release_tile_entry(ctx, entry);
-      return st;
-    }
-    const bool prof_on = ctx->profile_enabled;
-    const uint64_t tp0 = prof_on ? ob::monotonic_now_ns() : 0u;
-    ob_buffer* wbuf = nullptr;
-    st = ob_buffer_alloc(ctx, ext2_sz, OB_BUF_BIDIRECTIONAL | OB_BUF_NO_POOL, &wbuf);
-    if (st == OB_OK) {
-      st = ob::buffer_sync_begin_write(wbuf);
-      if (st == OB_OK) {
-        ob::pack_w8a16_ext2_into(static_cast<uint8_t*>(ob_buffer_data(wbuf)), n_dim, k_dim, w_nk);
-        st = ob::buffer_sync_end_write(wbuf);
-      }
-    }
-    if (st != OB_OK) {
-      if (wbuf) ob_buffer_free(wbuf);
-      ob::release_tile_entry(ctx, entry);
-      return st;
-    }
-    if (prof_on) ctx->prof.weight_pack_ns += (ob::monotonic_now_ns() - tp0);
-    ctx->weight_pack_count += 1u;
-    w_tile = new (std::nothrow) ob::CachedWeightTile();
-    if (!w_tile) {
-      ob_buffer_free(wbuf);
-      ob::release_tile_entry(ctx, entry);
-      return OB_ERR_NO_MEMORY;
-    }
-    w_tile->key = wh;
-    w_tile->scale_d = 1u;
-    w_tile->hw_k = k_dim;
-    w_tile->hw_n = n_dim;
-    w_tile->ext2_buf = wbuf;
-    w_tile->ext2_bytes = wbuf->slab.alloc_size;
-    if (cacheable) {
-      ob::weight_cache_insert_locked(ctx, w_tile);
-    } else {
-      w_tile->in_cache = false;
-    }
+  ob::CachedWeightTile* w_tile = nullptr;
+  st = acquire_w8a16_pt_weight_tile_locked(ctx, w_nk, k_dim, n_dim, &w_tile);
+  if (st != OB_OK) {
+    ob::release_tile_entry(ctx, entry);
+    return st;
   }
 
   ob::PinnedWeightTile pinned_w(w_tile);
@@ -6629,6 +6644,113 @@ ob_status_t ob_gemm_matmul_f32_w8a16_tile(ob_context_t* ctx,
       ob::w8a16_pt_epilogue_f32(c_n, y_raw, sb_n, n_dim, prescale_inv, true);
       st = ob::buffer_sync_end_read(out_buf);
     }
+  }
+  ob_buffer_free(in_buf);
+  ob_buffer_free(out_buf);
+  if (st == OB_OK && out_stats) {
+    *out_stats = istats;
+    out_stats->wall_time_us = (ob::monotonic_now_ns() - t0_ns) / 1000ULL;
+    out_stats->tiles_dispatched = 1u;
+    out_stats->cache_hits = was_hit ? 1u : 0u;
+    out_stats->flags |= OB_STAT_FLAG_EMITTER_USED;
+    if (entry_freetile) out_stats->flags |= OB_STAT_FLAG_FREETILE;
+    if (was_hit) out_stats->flags |= OB_STAT_FLAG_CACHE_HIT;
+  }
+  return st;
+}
+
+ob_status_t ob_gemm_matmul_f32_w8a16_dmabuf(ob_context_t* ctx,
+                                            uint64_t in_iova,
+                                            size_t in_bytes,
+                                            const int8_t* w_nk,
+                                            uint32_t k_dim,
+                                            uint32_t n_dim,
+                                            uint64_t out_iova,
+                                            size_t out_bytes,
+                                            ob_invoke_stats_t* out_stats) {
+  if (!ctx || !w_nk || in_iova == 0u || out_iova == 0u || in_iova == out_iova) {
+    return OB_ERR_INVALID_ARG;
+  }
+  if (!ob::is_w8a16_pt_1x_shape(1u, k_dim, n_dim)) {
+    return OB_ERR_UNSUPPORTED;
+  }
+  const size_t min_in_bytes = static_cast<size_t>(k_dim) * sizeof(float);
+  const size_t min_out_bytes = static_cast<size_t>(n_dim) * sizeof(float);
+  if (in_bytes < min_in_bytes || out_bytes < min_out_bytes) {
+    return OB_ERR_INVALID_ARG;
+  }
+
+  ob_buffer* in_buf = nullptr;
+  ob_buffer* out_buf = nullptr;
+  {
+    std::lock_guard<std::mutex> plk(ctx->pool_mu);
+    auto it_in = ctx->ext_dmabuf_maps.find(in_iova);
+    auto it_out = ctx->ext_dmabuf_maps.find(out_iova);
+    if (it_in == ctx->ext_dmabuf_maps.end() || it_out == ctx->ext_dmabuf_maps.end() ||
+        !it_in->second.buf || !it_out->second.buf) {
+      ob::set_last_error(ctx, "ob_gemm_matmul_f32_w8a16_dmabuf: IOVA not mapped via ob_dmabuf_map");
+      return OB_ERR_NOT_FOUND;
+    }
+    if (in_bytes > it_in->second.size || out_bytes > it_out->second.size) {
+      ob::set_last_error(ctx, "ob_gemm_matmul_f32_w8a16_dmabuf: tensor bytes exceed mapped DMA-BUF");
+      return OB_ERR_INVALID_ARG;
+    }
+    in_buf = it_in->second.buf;
+    out_buf = it_out->second.buf;
+    ob::buffer_retain(in_buf);
+    ob::buffer_retain(out_buf);
+  }
+
+  const uint64_t t0_ns = ob::monotonic_now_ns();
+  std::lock_guard<std::mutex> lk(ctx->gemm_mu);
+
+  if (ctx->mock_mode || !ctx->builtin_emitter_active || ctx->builtin_dive_interp.empty()) {
+    ob_buffer_free(in_buf);
+    ob_buffer_free(out_buf);
+    if (out_stats) {
+      std::memset(out_stats, 0, sizeof(*out_stats));
+      out_stats->wall_time_us = (ob::monotonic_now_ns() - t0_ns) / 1000ULL;
+      out_stats->tiles_dispatched = 0u;
+      if (ctx->mock_mode) out_stats->flags |= OB_STAT_FLAG_MOCK;
+      out_stats->flags |= OB_STAT_FLAG_CPU_FALLBACK;
+    }
+    return OB_OK;
+  }
+
+  ob::CachedGraph* entry = nullptr;
+  bool was_hit = false;
+  ob_status_t st = ob::acquire_w8a16_pt_1x_entry(ctx, k_dim, n_dim, 1.0f, 0u, &entry, &was_hit);
+  if (st != OB_OK) {
+    ob_buffer_free(in_buf);
+    ob_buffer_free(out_buf);
+    return st;
+  }
+  const bool entry_freetile = (entry && entry->emitted_by_freetile);
+
+  ob::CachedWeightTile* w_tile = nullptr;
+  st = acquire_w8a16_pt_weight_tile_locked(ctx, w_nk, k_dim, n_dim, &w_tile);
+  if (st != OB_OK) {
+    ob::release_tile_entry(ctx, entry);
+    ob_buffer_free(in_buf);
+    ob_buffer_free(out_buf);
+    return st;
+  }
+
+  ob::PinnedWeightTile pinned_w(w_tile);
+  ob_exec_handle_t exec_h = 0u;
+  st = ob::device_submit_execute_async(
+      ctx, entry, &in_buf, 1u, &out_buf, 1u, &exec_h, w_tile->ext2_buf);
+  if (st != OB_OK) {
+    ob::release_tile_entry(ctx, entry);
+    ob_buffer_free(in_buf);
+    ob_buffer_free(out_buf);
+    return st;
+  }
+
+  ob_invoke_stats_t istats {};
+  st = ob::device_wait_handle(ctx, exec_h, ctx->cfg.timeout_ms, &istats);
+  if (st != OB_OK) {
+    ob::detach_timed_out_buffers_locked(ctx, exec_h, w_tile, in_buf, out_buf);
   }
   ob_buffer_free(in_buf);
   ob_buffer_free(out_buf);

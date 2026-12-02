@@ -214,23 +214,18 @@ void buffer_pool_clear(ob_context* ctx) {
 
 void ext_dmabuf_clear(ob_context* ctx) {
   if (!ctx) return;
-  std::lock_guard<std::mutex> lk(ctx->pool_mu);
-#if defined(__linux__)
-  if (!ctx->mock_mode && ctx->tpu_fd >= 0) {
+  std::vector<ob_buffer*> to_free;
+  {
+    std::lock_guard<std::mutex> lk(ctx->pool_mu);
+    to_free.reserve(ctx->ext_dmabuf_maps.size());
     for (const auto& kv : ctx->ext_dmabuf_maps) {
-      const ExternalDmabufMap& rec = kv.second;
-      struct edgetpu_map_dmabuf_ioctl u {};
-      u.offset = rec.offset;
-      u.size = rec.size;
-      u.device_address = rec.iova;
-      u.dmabuf_fd = rec.dmabuf_fd;
-      u.flags = rec.map_flags;
-      u.die_index = rec.die_index;
-      ::ioctl(ctx->tpu_fd, EDGETPU_UNMAP_DMABUF, &u);
+      if (kv.second.buf) to_free.push_back(kv.second.buf);
     }
+    ctx->ext_dmabuf_maps.clear();
   }
-#endif
-  ctx->ext_dmabuf_maps.clear();
+  for (ob_buffer* b : to_free) {
+    ob_buffer_free(b);
+  }
 }
 
 ob_status_t buffer_sync_begin_read(ob_buffer* buf) {
@@ -413,9 +408,28 @@ void ob_buffer_free(ob_buffer_t* buf) {
   ob_context* ctx = buf->ctx;
   ob::PooledSlab slab = buf->slab;
   uint32_t flags = buf->flags;
+  const bool is_external = buf->is_external_dmabuf;
+  const uint64_t ext_offset = buf->external_offset;
   delete buf;
 
   if (!ctx) return;
+  if (is_external) {
+#if defined(__linux__)
+    if (!ctx->mock_mode && slab.iova_mapped && ctx->tpu_fd >= 0) {
+      struct edgetpu_map_dmabuf_ioctl u {};
+      u.offset = ext_offset;
+      u.size = slab.alloc_size;
+      u.device_address = slab.iova;
+      u.dmabuf_fd = slab.dmabuf_fd;
+      u.flags = slab.map_flags;
+      u.die_index = slab.die_index;
+      ::ioctl(ctx->tpu_fd, EDGETPU_UNMAP_DMABUF, &u);
+    }
+#else
+    (void)ext_offset;
+#endif
+    return;
+  }
   if ((flags & OB_BUF_NO_POOL) || ctx->pool_max_bytes == 0 ||
       slab.alloc_size > ctx->pool_max_bytes) {
     ob::buffer_destroy_slab(ctx, &slab);
@@ -592,6 +606,22 @@ ob_status_t ob_dmabuf_map(ob_context_t* ctx,
     const uint64_t aligned = (size + 4095ULL) & ~4095ULL;
     const uint64_t iova = ctx->next_mock_iova;
     ctx->next_mock_iova += (aligned > 0u) ? aligned : 4096ULL;
+    ob_buffer* ext_buf = new (std::nothrow) ob_buffer();
+    if (!ext_buf) {
+      return OB_ERR_NO_MEMORY;
+    }
+    ext_buf->ctx = ctx;
+    ext_buf->is_external_dmabuf = true;
+    ext_buf->external_offset = offset;
+    ext_buf->requested_size = static_cast<size_t>(size);
+    ext_buf->flags = flags | OB_BUF_NO_POOL;
+    ext_buf->slab.dmabuf_fd = dmabuf_fd;
+    ext_buf->slab.alloc_size = static_cast<size_t>(size);
+    ext_buf->slab.iova = iova;
+    ext_buf->slab.map_flags = map_flags;
+    ext_buf->slab.die_index = 0xffffffffu;
+    ext_buf->slab.iova_mapped = true;
+
     ob::ExternalDmabufMap rec{};
     rec.dmabuf_fd = dmabuf_fd;
     rec.offset = offset;
@@ -599,6 +629,7 @@ ob_status_t ob_dmabuf_map(ob_context_t* ctx,
     rec.iova = iova;
     rec.map_flags = map_flags;
     rec.die_index = 0xffffffffu;
+    rec.buf = ext_buf;
     ctx->ext_dmabuf_maps[iova] = rec;
     *out_iova = iova;
     return OB_OK;
@@ -620,6 +651,30 @@ ob_status_t ob_dmabuf_map(ob_context_t* ctx,
     ob::set_last_error(ctx, "EDGETPU_MAP_DMABUF failed errno=" + std::to_string(e));
     return OB_ERR_IOCTL;
   }
+  ob_buffer* ext_buf = new (std::nothrow) ob_buffer();
+  if (!ext_buf) {
+    struct edgetpu_map_dmabuf_ioctl u {};
+    u.offset = offset;
+    u.size = size;
+    u.device_address = m.device_address;
+    u.dmabuf_fd = dmabuf_fd;
+    u.flags = map_flags;
+    u.die_index = m.die_index;
+    ::ioctl(ctx->tpu_fd, EDGETPU_UNMAP_DMABUF, &u);
+    return OB_ERR_NO_MEMORY;
+  }
+  ext_buf->ctx = ctx;
+  ext_buf->is_external_dmabuf = true;
+  ext_buf->external_offset = offset;
+  ext_buf->requested_size = static_cast<size_t>(size);
+  ext_buf->flags = flags | OB_BUF_NO_POOL;
+  ext_buf->slab.dmabuf_fd = dmabuf_fd;
+  ext_buf->slab.alloc_size = static_cast<size_t>(size);
+  ext_buf->slab.iova = m.device_address;
+  ext_buf->slab.map_flags = map_flags;
+  ext_buf->slab.die_index = m.die_index;
+  ext_buf->slab.iova_mapped = true;
+
   ob::ExternalDmabufMap rec{};
   rec.dmabuf_fd = dmabuf_fd;
   rec.offset = offset;
@@ -627,6 +682,7 @@ ob_status_t ob_dmabuf_map(ob_context_t* ctx,
   rec.iova = m.device_address;
   rec.map_flags = map_flags;
   rec.die_index = m.die_index;
+  rec.buf = ext_buf;
   ctx->ext_dmabuf_maps[m.device_address] = rec;
   *out_iova = m.device_address;
   return OB_OK;
@@ -641,24 +697,35 @@ ob_status_t ob_dmabuf_unmap(ob_context_t* ctx, uint64_t iova) {
     return OB_ERR_INVALID_ARG;
   }
 
-  std::lock_guard<std::mutex> lk(ctx->pool_mu);
-  auto it = ctx->ext_dmabuf_maps.find(iova);
-  if (it == ctx->ext_dmabuf_maps.end()) {
-    return OB_ERR_NOT_FOUND;
+  ob::ExternalDmabufMap rec{};
+  {
+    std::lock_guard<std::mutex> lk(ctx->pool_mu);
+    auto it = ctx->ext_dmabuf_maps.find(iova);
+    if (it == ctx->ext_dmabuf_maps.end()) {
+      return OB_ERR_NOT_FOUND;
+    }
+    rec = it->second;
+    ctx->ext_dmabuf_maps.erase(it);
   }
-#if defined(__linux__)
-  const ob::ExternalDmabufMap rec = it->second;
-#endif
-  ctx->ext_dmabuf_maps.erase(it);
 
   if (ctx->mock_mode) {
+    if (rec.buf) ob_buffer_free(rec.buf);
     return OB_OK;
   }
 
 #if defined(__linux__)
   if (ctx->tpu_fd < 0) {
+    if (rec.buf) {
+      rec.buf->slab.iova_mapped = false;
+      ob_buffer_free(rec.buf);
+    }
     ob::set_last_error(ctx, "ob_dmabuf_unmap: EdgeTPU device fd is not open");
     return OB_ERR_DEVICE;
+  }
+  if (rec.buf && rec.buf->refcnt.load(std::memory_order_acquire) > 1u) {
+    // An abandoned timed-out credit still retains this IOVA; defer unmap until reaped.
+    ob_buffer_free(rec.buf);
+    return OB_OK;
   }
   struct edgetpu_map_dmabuf_ioctl u {};
   u.offset = rec.offset;
@@ -667,13 +734,19 @@ ob_status_t ob_dmabuf_unmap(ob_context_t* ctx, uint64_t iova) {
   u.dmabuf_fd = rec.dmabuf_fd;
   u.flags = rec.map_flags;
   u.die_index = rec.die_index;
-  if (::ioctl(ctx->tpu_fd, EDGETPU_UNMAP_DMABUF, &u) != 0) {
-    const int e = errno;
-    ob::set_last_error(ctx, "EDGETPU_UNMAP_DMABUF failed errno=" + std::to_string(e));
+  const int rc = ::ioctl(ctx->tpu_fd, EDGETPU_UNMAP_DMABUF, &u);
+  const int saved_errno = (rc != 0) ? errno : 0;
+  if (rec.buf) {
+    rec.buf->slab.iova_mapped = false;
+    ob_buffer_free(rec.buf);
+  }
+  if (rc != 0) {
+    ob::set_last_error(ctx, "EDGETPU_UNMAP_DMABUF failed errno=" + std::to_string(saved_errno));
     return OB_ERR_IOCTL;
   }
   return OB_OK;
 #else
+  if (rec.buf) ob_buffer_free(rec.buf);
   ob::set_last_error(ctx, "Non-mock DMA-BUF unmapping requires Linux/Android");
   return OB_ERR_UNSUPPORTED;
 #endif

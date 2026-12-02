@@ -6537,6 +6537,26 @@ void test_external_dmabuf_map_unmap() {
   CHECK((iova2 & 4095ULL) == 0u);
 
   CHECK(ctx->ext_dmabuf_maps.size() == 2u);
+
+  // Verify ob_gemm_matmul_f32_w8a16_dmabuf validation, bounds, and mock execution.
+  std::vector<int8_t> w_nk(512u * 512u, 1);
+  ob_invoke_stats_t dmabuf_stats{};
+  CHECK(ob_gemm_matmul_f32_w8a16_dmabuf(nullptr, iova1, 2048u, w_nk.data(), 512u, 512u, iova2,
+                                        2048u, &dmabuf_stats) == OB_ERR_INVALID_ARG);
+  CHECK(ob_gemm_matmul_f32_w8a16_dmabuf(ctx, iova1, 2048u, w_nk.data(), 512u, 512u, iova1,
+                                        2048u, &dmabuf_stats) == OB_ERR_INVALID_ARG);
+  CHECK(ob_gemm_matmul_f32_w8a16_dmabuf(ctx, iova1, 2048u, w_nk.data(), 256u, 512u, iova2,
+                                        2048u, &dmabuf_stats) == OB_ERR_UNSUPPORTED);
+  CHECK(ob_gemm_matmul_f32_w8a16_dmabuf(ctx, iova1, 1024u, w_nk.data(), 512u, 512u, iova2,
+                                        2048u, &dmabuf_stats) == OB_ERR_INVALID_ARG);
+  CHECK(ob_gemm_matmul_f32_w8a16_dmabuf(ctx, iova1, 8192u, w_nk.data(), 512u, 512u, iova2,
+                                        2048u, &dmabuf_stats) == OB_ERR_INVALID_ARG);
+  CHECK(ob_gemm_matmul_f32_w8a16_dmabuf(ctx, 0xdeadbeefULL, 2048u, w_nk.data(), 512u, 512u, iova2,
+                                        2048u, &dmabuf_stats) == OB_ERR_NOT_FOUND);
+  CHECK(ob_gemm_matmul_f32_w8a16_dmabuf(ctx, iova1, 2048u, w_nk.data(), 512u, 512u, iova2,
+                                        2048u, &dmabuf_stats) == OB_OK);
+  CHECK((dmabuf_stats.flags & OB_STAT_FLAG_MOCK) != 0u);
+
   CHECK(ob_dmabuf_unmap(ctx, iova1) == OB_OK);
   CHECK(ob_dmabuf_unmap(ctx, iova1) == OB_ERR_NOT_FOUND);
   CHECK(ctx->ext_dmabuf_maps.size() == 1u);

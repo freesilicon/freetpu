@@ -202,6 +202,7 @@ struct ExternalDmabufMap {
   uint64_t iova = 0;
   uint32_t map_flags = 0;
   uint32_t die_index = 0xffffffffu;
+  ob_buffer* buf = nullptr;
 };
 
 struct CachedGraph {
@@ -719,6 +720,8 @@ struct ob_buffer {
   ob::PooledSlab slab{};
   size_t requested_size = 0;
   uint32_t flags = 0;
+  bool is_external_dmabuf = false;
+  uint64_t external_offset = 0;
   std::atomic<uint32_t> refcnt{1u};
 };
 
