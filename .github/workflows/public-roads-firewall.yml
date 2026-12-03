@@ -1,0 +1,116 @@
+# Clean-room release hygiene and PR diff / aot-guard firewall
+name: Public Roads Firewall
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  public-roads-firewall:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify aot-guard SPDX headers and PR diff clean-room hygiene
+        shell: bash
+        env:
+          FIREWALL_DENYLIST_REGEX: ${{ secrets.FIREWALL_DENYLIST_REGEX }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          host_path_re = re.compile("/" + r"(?:Users|home)/[^/\s]+/")
+          device_tmp_re = re.compile("/" + r"data/local/tmp/")
+          secret_re = re.compile(
+              r"(?:" + "BEGIN " + r"[A-Z0-9 ]*PRIVATE KEY|"
+              + r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,})\b)"
+          )
+          adb_serial_re = re.compile(
+              r"(?:\badb\s+-s\s+[A-Za-z0-9:._-]{6,}|"
+              + r"ANDROID_SERIAL\s*=\s*['\"]?[A-Za-z0-9]{6,})"
+          )
+
+          raw_denylist = os.environ.get("FIREWALL_DENYLIST_REGEX", "").strip()
+          denylist_re = re.compile(raw_denylist, re.IGNORECASE) if raw_denylist else None
+
+          failures = []
+          source_exts = (".c", ".h", ".hpp", ".cpp")
+
+          if not os.path.isfile("LICENSE"):
+              failures.append("Missing LICENSE file")
+          else:
+              with open("LICENSE", "r", encoding="utf-8") as lf:
+                  lic_text = lf.read()
+              if len(lic_text) <= 10000 or "Apache License" not in lic_text or "Version 2.0, January 2004" not in lic_text:
+                  failures.append("LICENSE is not complete Apache-2.0 text (>10 KB)")
+
+          def check_line(label, line, check_device_tmp=False):
+              if host_path_re.search(line):
+                  failures.append(f"Local machine path in {label}")
+              if check_device_tmp and device_tmp_re.search(line):
+                  failures.append(f"Device tmp path in {label}")
+              if secret_re.search(line):
+                  failures.append(f"Secret or private key marker in {label}")
+              if adb_serial_re.search(line):
+                  failures.append(f"Raw ADB serial reference in {label}")
+              if denylist_re is not None and denylist_re.search(line):
+                  failures.append(f"Denylist content match in {label}")
+
+          for root, dirs, files in os.walk("aot-guard"):
+              dirs[:] = [d for d in dirs if d not in (".git", "build", "build-cmake")]
+              for fname in sorted(files):
+                  rel = os.path.join(root, fname)
+                  if denylist_re is not None and denylist_re.search(rel):
+                      failures.append(f"Denylist filename match: {rel}")
+                  try:
+                      with open(rel, "r", encoding="utf-8") as fh:
+                          content = fh.read()
+                  except UnicodeDecodeError:
+                      continue
+                  for lineno, line in enumerate(content.splitlines(), 1):
+                      check_line(f"{rel}:{lineno}", line, check_device_tmp=True)
+                  if rel.endswith(source_exts):
+                      if "SPDX-License-Identifier: Apache-2.0" not in content:
+                          failures.append(f"Missing SPDX Apache-2.0 header in {rel}")
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          diff_range = None
+          if event_name == "pull_request" and os.environ.get("BASE_REF"):
+              diff_range = f"origin/{os.environ['BASE_REF']}...HEAD"
+          elif event_name == "push":
+              before = os.environ.get("BEFORE_SHA", "")
+              if before and set(before) != {"0"}:
+                  diff_range = f"{before}..{os.environ['HEAD_SHA']}"
+
+          if diff_range:
+              diff_text = subprocess.check_output(
+                  ["git", "diff", "--unified=0", "--no-color", diff_range],
+                  text=True,
+                  errors="replace",
+              )
+              cur_file = "<diff>"
+              for raw_line in diff_text.splitlines():
+                  if raw_line.startswith("+++ b/"):
+                      cur_file = raw_line[6:]
+                      if denylist_re is not None and denylist_re.search(cur_file):
+                          failures.append(f"Denylist filename match in diff: {cur_file}")
+                  elif raw_line.startswith("+") and not raw_line.startswith("+++"):
+                      check_line(f"diff:{cur_file}", raw_line[1:], check_device_tmp=False)
+
+          if failures:
+              for item in failures:
+                  print(f"FIREWALL FAIL: {item}", file=sys.stderr)
+              sys.exit(1)
+          print("Public roads firewall passed with 0 violations.")
+          PY

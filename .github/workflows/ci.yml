@@ -30,6 +30,17 @@ jobs:
           cmake --build build-freetile -j"$(nproc)"
           ctest --test-dir build-freetile --output-on-failure
 
+      - name: Configure & test aot-guard (CMake + -fno-exceptions + Make + ASan/UBSan)
+        run: |
+          cmake -S aot-guard -B build-aot-guard -G Ninja -DCMAKE_BUILD_TYPE=Release -DFREETPU_AOT_GUARD_BUILD_TESTS=ON
+          cmake --build build-aot-guard -j"$(nproc)"
+          ctest --test-dir build-aot-guard --output-on-failure
+          make -C aot-guard clean
+          make -C aot-guard test
+          make -C aot-guard clean
+          make -C aot-guard test CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" CXXFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer"
+          make -C aot-guard clean
+
       - name: Configure & test llama-cpp-cloudtpu (Host Mock PJRT)
         run: |
           cmake -S llama-cpp-cloudtpu -B build-cloudtpu -G Ninja -DCMAKE_BUILD_TYPE=Release
