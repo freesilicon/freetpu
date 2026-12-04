@@ -326,6 +326,72 @@ void test_tile_ir_planning() {
     }
     std::printf("[PASS] test_tile_ir_planning (v5e/v6e x 2304/3072/4096/6144)\n");
 }
+void test_packed_codebook4_and_portable_op() {
+    std::mt19937 rng(4343);
+    const uint16_t d = f32_to_fp16(0.025f);
+    for (auto cb : {freetile::Codebook4::NF4, freetile::Codebook4::FP4_E2M1, freetile::Codebook4::IQ4_NL}) {
+        for (uint32_t k : {0u, 1u, 17u, 32u, 257u, 2304u}) {
+            const size_t nb = k == 0u ? 1u : (static_cast<size_t>(k - 1u) / 32u) + 1u;
+            std::vector<uint8_t> raw(nb * sizeof(freetile::BlockCodebook4));
+            for (auto& b : raw) b = static_cast<uint8_t>(rng() & 0xFFu);
+            for (size_t i = 0; i < nb; ++i) write_u16_le(raw.data() + i * sizeof(freetile::BlockCodebook4), d);
+            std::vector<float> a(k), b(k);
+            freetile::dequant_packed_codebook4_row(cb, raw.data(), k, a.data(), true);
+            freetile::dequant_packed_codebook4_row(cb, raw.data(), k, b.data(), false);
+            CHECK(vec_bit_exact_finite(a, b), "packed codebook4 dequant bit-exact");
+        }
+    }
+
+    // Generic 2-bit (3 selects) and 3-bit (7 selects) scalar sub-lookup StableHLO emission
+    // (composable primitive for future grid-codebook sub-tables such as IQ2_XXS/IQ3_XXS).
+    const float t2[4] = {-1.5f, -0.5f, 0.5f, 1.5f};
+    const float t3[8] = {-3.5f, -2.5f, -1.5f, -0.5f, 0.5f, 1.5f, 2.5f, 3.5f};
+    std::string out2, out3;
+    const std::string mlir2 =
+        freetile::emit_stablehlo_select_tree_lut("%arg0", {2304, 2304}, t2, 2u, "lut2", 0, &out2);
+    const std::string mlir3 =
+        freetile::emit_stablehlo_select_tree_lut("%arg0", {3072, 3072}, t3, 3u, "lut3", 0, &out3);
+    CHECK(!out2.empty() && freetile::count_mlir_ops(mlir2, "\"stablehlo.select\"") == 3 &&
+              freetile::count_mlir_ops(mlir2, "stablehlo.gather") == 0,
+          "2-bit scalar sub-lookup emits 3 selects, 0 gather");
+    CHECK(!out3.empty() && freetile::count_mlir_ops(mlir3, "\"stablehlo.select\"") == 7 &&
+              freetile::count_mlir_ops(mlir3, "stablehlo.gather") == 0,
+          "3-bit scalar sub-lookup emits 7 selects, 0 gather");
+
+    // Portable FreeTile `codebook_dequant` semantic op across all 4 hardware targets
+    // and v5e 16 MiB VMEM gather-cliff boundary characterization (<= 5.31M vs >= 9.44M).
+    const auto op_v5e_cliff = freetile::plan_codebook_dequant_op(
+        freetile::QuantFormat::IQ4_XS, 2304, 2304, freetile::CodebookTargetBackend::CLOUD_TPU_SELECT_TREE);
+    CHECK(op_v5e_cliff.index_bits == 4u && op_v5e_cliff.select_ops == 15u &&
+              op_v5e_cliff.v5e_gather_cliff_zone &&
+              std::string(op_v5e_cliff.target_primitive) == "stablehlo.select_tree",
+          "2304x2304 IQ4_XS is inside v5e gather-cliff band");
+    const auto op_v5e_above = freetile::plan_codebook_dequant_op(
+        freetile::QuantFormat::IQ4_XS, 3072, 3072, freetile::CodebookTargetBackend::CLOUD_TPU_SELECT_TREE);
+    CHECK(!op_v5e_above.v5e_gather_cliff_zone && op_v5e_above.weight_elements == 3072u * 3072u,
+          "3072x3072 IQ4_XS exceeds 5.31M v5e cliff band");
+
+    const auto op_sme2 = freetile::plan_codebook_dequant_op(
+        freetile::QuantFormat::IQ4_XS, 2304, 2304, freetile::CodebookTargetBackend::ARM_SME2_LUTI4);
+    CHECK(std::string(op_sme2.target_primitive) == "sme2.luti4" &&
+              std::string(freetile::codebook_backend_name(op_sme2.backend)) == "arm_sme2_luti4",
+          "ARM SME2 lowers IQ4_XS to sme2.luti4");
+    const auto op_hvx = freetile::plan_codebook_dequant_op(
+        freetile::QuantFormat::IQ4_NL, 4096, 4096, freetile::CodebookTargetBackend::QUALCOMM_HVX_VLUT);
+    CHECK(op_hvx.index_bits == 4u && op_hvx.select_ops == 15u &&
+              std::string(op_hvx.target_primitive) == "hvx.vlut",
+          "Qualcomm HVX lowers IQ4_NL to hvx.vlut");
+    const auto op_pvr = freetile::plan_codebook_dequant_op(
+        freetile::QuantFormat::NF4, 6144, 6144, freetile::CodebookTargetBackend::POWERVR_VOLCANIC_SELECT_TREE);
+    CHECK(std::string(op_pvr.target_primitive) == "volcanic.select_tree",
+          "PowerVR Volcanic lowers NF4 to volcanic.select_tree");
+
+    bool rejected = false;
+    try { (void)freetile::plan_codebook_dequant_op(freetile::QuantFormat::Q4_K, 2304, 2304); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    CHECK(rejected, "non-codebook format rejected by plan_codebook_dequant_op");
+    std::printf("[PASS] test_packed_codebook4_and_portable_op (packed NF4/FP4, 2/3-bit 3/7-select IR, 4 backends)\n");
+}
 } // namespace
 
 int main() {
@@ -336,6 +402,7 @@ int main() {
     test_iq4xs_matmul_shapes();
     test_stablehlo_emission_zero_gather();
     test_tile_ir_planning();
+    test_packed_codebook4_and_portable_op();
     if (g_fail != 0) { std::printf("FAILED (%d)\n", g_fail); return 1; }
     std::printf("ALL PASSED (select-tree LUT, 0 failures)\n");
     return 0;

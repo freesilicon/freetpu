@@ -165,9 +165,9 @@ MosaicEmitResult emit_mosaic_kernel(const TileKernel& kernel, int64_t mosaic_ver
         throw std::runtime_error(std::string("emit_mosaic_kernel: target ") + prof.name +
                                  " does not support Mosaic tpu_custom_call");
     }
-    if (quant_is_codebook4(kernel.matmul.quant)) {
+    if (quant_is_codebook(kernel.matmul.quant)) {
         // Codebook indices must resolve through the branchless select-tree
-        // LUT (select_tree_lut.hpp / StableHLO path), never a numeric
+        // LUT (codebook_dequant / StableHLO path), never a numeric
         // uitofp + scale, which would dequantize to wrong values.
         throw std::runtime_error(
             "emit_mosaic_kernel: codebook quant format requires the StableHLO "
