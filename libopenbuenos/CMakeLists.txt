@@ -40,48 +40,61 @@ if (OPENBUENOS_ENABLE_FREETILE AND EXISTS "${OPENBUENOS_ROOT}/freetile/include/f
   endif()
 endif()
 
-add_library(openbuenos STATIC ${OPENBUENOS_SOURCES})
-
-add_library(openbuenos::openbuenos ALIAS openbuenos)
-
-set_target_properties(openbuenos PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_compile_features(openbuenos PUBLIC cxx_std_17)
-target_compile_options(openbuenos PRIVATE ${OPENBUENOS_COMPILE_FLAGS})
+add_library(openbuenos_obj OBJECT ${OPENBUENOS_SOURCES})
+set_target_properties(openbuenos_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_features(openbuenos_obj PUBLIC cxx_std_17)
+target_compile_options(openbuenos_obj PRIVATE ${OPENBUENOS_COMPILE_FLAGS})
 
 if (_ob_use_freetile)
-  target_compile_definitions(openbuenos PRIVATE OPENBUENOS_WITH_FREETILE=1)
+  target_compile_definitions(openbuenos_obj PRIVATE OPENBUENOS_WITH_FREETILE=1)
   if (OPENBUENOS_FREETILE_DEFAULT_ON)
-    target_compile_definitions(openbuenos PRIVATE OPENBUENOS_FREETILE_DEFAULT_ON_VAL=1)
+    target_compile_definitions(openbuenos_obj PRIVATE OPENBUENOS_FREETILE_DEFAULT_ON_VAL=1)
   else()
-    target_compile_definitions(openbuenos PRIVATE OPENBUENOS_FREETILE_DEFAULT_ON_VAL=0)
+    target_compile_definitions(openbuenos_obj PRIVATE OPENBUENOS_FREETILE_DEFAULT_ON_VAL=0)
   endif()
   if (TARGET freetile)
-    target_link_libraries(openbuenos PRIVATE $<BUILD_INTERFACE:freetile>)
+    target_link_libraries(openbuenos_obj PRIVATE $<BUILD_INTERFACE:freetile>)
   endif()
 else()
-  target_compile_definitions(openbuenos PRIVATE OPENBUENOS_WITH_FREETILE=0 OPENBUENOS_FREETILE_DEFAULT_ON_VAL=0)
+  target_compile_definitions(openbuenos_obj PRIVATE OPENBUENOS_WITH_FREETILE=0 OPENBUENOS_FREETILE_DEFAULT_ON_VAL=0)
 endif()
 
-target_include_directories(openbuenos
-  PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+target_include_directories(openbuenos_obj
   PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
     $<BUILD_INTERFACE:${OPENBUENOS_ROOT}/freetile/include>
     $<BUILD_INTERFACE:${OPENBUENOS_ROOT}/docs/baremetal-vii>
     $<BUILD_INTERFACE:${OPENBUENOS_ROOT}/docs/kernel-abi>
 )
 
-if (UNIX AND NOT APPLE)
-  target_link_libraries(openbuenos PUBLIC m)
-  if (NOT ANDROID)
-    find_package(Threads REQUIRED)
-    target_link_libraries(openbuenos PUBLIC Threads::Threads)
+add_library(openbuenos STATIC $<TARGET_OBJECTS:openbuenos_obj>)
+add_library(openbuenos::openbuenos ALIAS openbuenos)
+
+add_library(freetpu STATIC $<TARGET_OBJECTS:openbuenos_obj>)
+add_library(freetpu::freetpu ALIAS freetpu)
+
+foreach(_ob_target IN ITEMS openbuenos freetpu)
+  set_target_properties(${_ob_target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_compile_features(${_ob_target} PUBLIC cxx_std_17)
+  if (_ob_use_freetile AND TARGET freetile)
+    target_link_libraries(${_ob_target} PRIVATE $<BUILD_INTERFACE:freetile>)
   endif()
-elseif (APPLE)
-  target_link_libraries(openbuenos PUBLIC m)
-endif()
+  target_include_directories(${_ob_target}
+    PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+      $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  )
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(${_ob_target} PUBLIC m)
+    if (NOT ANDROID)
+      find_package(Threads REQUIRED)
+      target_link_libraries(${_ob_target} PUBLIC Threads::Threads)
+    endif()
+  elseif (APPLE)
+    target_link_libraries(${_ob_target} PUBLIC m)
+  endif()
+endforeach()
 
 if (OPENBUENOS_BUILD_TESTS)
   add_executable(openbuenos_selftest tests/openbuenos_selftest.cpp)
@@ -168,7 +181,12 @@ install(TARGETS openbuenos
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
-install(FILES include/openbuenos.h
+install(TARGETS freetpu
+  EXPORT freetpuTargets
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+)
+install(FILES include/openbuenos.h include/freetpu.h
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 install(FILES ${OPENBUENOS_ROOT}/docs/kernel-abi/edgetpu_buenos_uapi.h
@@ -178,6 +196,11 @@ install(EXPORT openbuenosTargets
   FILE openbuenosTargets.cmake
   NAMESPACE openbuenos::
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/openbuenos
+)
+install(EXPORT freetpuTargets
+  FILE freetpuTargets.cmake
+  NAMESPACE freetpu::
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/freetpu
 )
 configure_package_config_file(
   ${CMAKE_CURRENT_SOURCE_DIR}/cmake/openbuenosConfig.cmake.in
@@ -193,4 +216,19 @@ install(FILES
   ${CMAKE_CURRENT_BINARY_DIR}/openbuenosConfig.cmake
   ${CMAKE_CURRENT_BINARY_DIR}/openbuenosConfigVersion.cmake
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/openbuenos
+)
+configure_package_config_file(
+  ${CMAKE_CURRENT_SOURCE_DIR}/cmake/freetpuConfig.cmake.in
+  ${CMAKE_CURRENT_BINARY_DIR}/freetpuConfig.cmake
+  INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/freetpu
+)
+write_basic_package_version_file(
+  ${CMAKE_CURRENT_BINARY_DIR}/freetpuConfigVersion.cmake
+  VERSION ${PROJECT_VERSION}
+  COMPATIBILITY SameMajorVersion
+)
+install(FILES
+  ${CMAKE_CURRENT_BINARY_DIR}/freetpuConfig.cmake
+  ${CMAKE_CURRENT_BINARY_DIR}/freetpuConfigVersion.cmake
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/freetpu
 )
