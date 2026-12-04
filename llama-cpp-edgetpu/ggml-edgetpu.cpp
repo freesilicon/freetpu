@@ -6,7 +6,7 @@
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
 
-#include "openbuenos.h"
+#include "freetpu.h"
 
 #include <algorithm>
 #include <atomic>

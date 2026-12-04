@@ -1,6 +1,6 @@
 // Standalone Android ARM64 PIE self-test binary for libopenbuenos.
 // Links ONLY against libopenbuenos.a + libc/libm (zero Google/vendor .so).
-#include "openbuenos.h"
+#include "freetpu.h"
 #include "ob_internal.h"
 
 #include <algorithm>

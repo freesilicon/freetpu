@@ -1,6 +1,6 @@
 // Clean-room /dev/edgetpu-soc live UAPI + SMMUv3 DMA-BUF + minimal INT8 GEMM probe.
 // Designed for standalone Linux ARM64 (OmaMobile / Arch Linux ARM) and host --mock CI.
-#include "openbuenos.h"
+#include "freetpu.h"
 
 #include <algorithm>
 #include <cerrno>

@@ -40,15 +40,15 @@ target_link_libraries(test_select_tree_lut PRIVATE freetile)
 target_compile_options(test_select_tree_lut PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME freetile_select_tree_lut_tests COMMAND test_select_tree_lut)
 
-option(FREETILE_BUILD_BUENOS_PARITY_TEST "Build bit-exact parity test against sibling libopenbuenos" ON)
+option(FREETILE_BUILD_BUENOS_PARITY_TEST "Build bit-exact parity test against sibling libfreetpu" ON)
 option(FREETILE_BUILD_DIGITAL_TWIN "Build freetile-twin digital twin library, CLI, and tests" ON)
 
 if((FREETILE_BUILD_BUENOS_PARITY_TEST OR FREETILE_BUILD_DIGITAL_TWIN)
-   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../libopenbuenos/CMakeLists.txt")
-    set(OPENBUENOS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../libfreetpu/CMakeLists.txt")
+    set(FREETPU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     add_subdirectory(
-        "${CMAKE_CURRENT_SOURCE_DIR}/../libopenbuenos"
-        "${CMAKE_CURRENT_BINARY_DIR}/openbuenos_ref"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../libfreetpu"
+        "${CMAKE_CURRENT_BINARY_DIR}/freetpu_ref"
         EXCLUDE_FROM_ALL
     )
 
@@ -56,10 +56,10 @@ if((FREETILE_BUILD_BUENOS_PARITY_TEST OR FREETILE_BUILD_DIGITAL_TWIN)
         add_executable(test_buenos_parity
             tests/test_buenos_parity.cpp
         )
-        target_link_libraries(test_buenos_parity PRIVATE freetile openbuenos)
+        target_link_libraries(test_buenos_parity PRIVATE freetile freetpu)
         target_include_directories(test_buenos_parity SYSTEM PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/../libopenbuenos/include"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../libopenbuenos/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../libfreetpu/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../libfreetpu/src"
             "${CMAKE_CURRENT_SOURCE_DIR}/../docs/baremetal-vii"
             "${CMAKE_CURRENT_SOURCE_DIR}/../docs/kernel-abi"
         )
@@ -71,13 +71,13 @@ if((FREETILE_BUILD_BUENOS_PARITY_TEST OR FREETILE_BUILD_DIGITAL_TWIN)
         add_library(freetile_twin STATIC
             src/twin.cpp
         )
-        target_link_libraries(freetile_twin PUBLIC freetile PRIVATE openbuenos)
+        target_link_libraries(freetile_twin PUBLIC freetile PRIVATE freetpu)
         target_include_directories(freetile_twin PUBLIC
             "${CMAKE_CURRENT_SOURCE_DIR}/include"
         )
         target_include_directories(freetile_twin SYSTEM PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/../libopenbuenos/include"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../libopenbuenos/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../libfreetpu/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../libfreetpu/src"
             "${CMAKE_CURRENT_SOURCE_DIR}/../docs/baremetal-vii"
             "${CMAKE_CURRENT_SOURCE_DIR}/../docs/kernel-abi"
         )
@@ -87,14 +87,14 @@ if((FREETILE_BUILD_BUENOS_PARITY_TEST OR FREETILE_BUILD_DIGITAL_TWIN)
         add_executable(freetile-twin
             tools/freetile_twin_cli.cpp
         )
-        target_link_libraries(freetile-twin PRIVATE freetile_twin freetile openbuenos)
+        target_link_libraries(freetile-twin PRIVATE freetile_twin freetile freetpu)
         target_compile_options(freetile-twin PRIVATE
             -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
 
         add_executable(test_freetile_twin
             tests/test_freetile_twin.cpp
         )
-        target_link_libraries(test_freetile_twin PRIVATE freetile_twin freetile openbuenos)
+        target_link_libraries(test_freetile_twin PRIVATE freetile_twin freetile freetpu)
         target_compile_options(test_freetile_twin PRIVATE
             -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
         add_test(NAME freetile_twin_tests COMMAND test_freetile_twin)

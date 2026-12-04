@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$ROOT/.." && pwd)"
 SRC="${LLAMA_CPP_DIR:-$ROOT/upstream/llama.cpp-b12608}"
-OB="${OPENBUENOS_DIR:-$REPO_ROOT/libopenbuenos}"
+OB="${FREETPU_DIR:-$REPO_ROOT/libfreetpu}"
 CMAKE="${CMAKE:-$(command -v cmake || echo /opt/homebrew/share/android-commandlinetools/cmake/3.22.1/bin/cmake)}"
 NINJA="${NINJA:-$(command -v ninja || echo /opt/homebrew/share/android-commandlinetools/cmake/3.22.1/bin/ninja)}"
 NDK="${NDK:-/opt/homebrew/share/android-commandlinetools/ndk/26.1.10909125}"
@@ -50,7 +50,7 @@ build_host() {
         -DLLAMA_BUILD_TESTS=ON \
         -DLLAMA_BUILD_TOOLS=ON \
         -DLLAMA_OPENSSL=OFF \
-        -DOPENBUENOS_DIR="$OB"
+        -DFREETPU_DIR="$OB"
     "$CMAKE" --build "$ROOT/build-host" --target test-backend-ops llama-cli llama-bench llama-completion ggml-rpc-server -j"$JOBS"
 }
 
@@ -73,7 +73,7 @@ build_android() {
         -DLLAMA_BUILD_TESTS=ON \
         -DLLAMA_BUILD_TOOLS=ON \
         -DLLAMA_OPENSSL=OFF \
-        -DOPENBUENOS_DIR="$OB"
+        -DFREETPU_DIR="$OB"
     "$CMAKE" --build "$ROOT/build-android-arm64" --target test-backend-ops llama-cli llama-bench llama-completion ggml-rpc-server -j"$JOBS"
 
     echo "=== Stripping & verifying zero-Google-.so Android ARM64 binaries ==="
@@ -109,7 +109,7 @@ build_linux_arm64() {
         mkdir -p "$OB/build/linux-arm64"
     fi
 
-    echo "=== Building libopenbuenos (${ob_build#$OB/}) ==="
+    echo "=== Building libfreetpu (${ob_build#$OB/}) ==="
     "$CMAKE" -S "$OB" -B "$ob_build" -G Ninja \
         -DCMAKE_MAKE_PROGRAM="$NINJA" \
         -DCMAKE_BUILD_TYPE=Release \
@@ -117,7 +117,7 @@ build_linux_arm64() {
         ${static_flags[@]+"${static_flags[@]}"}
     "$CMAKE" --build "$ob_build" -j"$JOBS"
     if [[ "$is_static" == "1" ]]; then
-        cp "$ob_build/libopenbuenos.a" "$OB/build/linux-arm64/libopenbuenos.a"
+        cp "$ob_build/libfreetpu.a" "$OB/build/linux-arm64/libfreetpu.a"
     fi
 
     overlay_backend
@@ -135,7 +135,7 @@ build_linux_arm64() {
         -DLLAMA_BUILD_TESTS=ON \
         -DLLAMA_BUILD_TOOLS=ON \
         -DLLAMA_OPENSSL=OFF \
-        -DOPENBUENOS_DIR="$OB"
+        -DFREETPU_DIR="$OB"
     "$CMAKE" --build "$llama_build" --target test-backend-ops llama-cli llama-bench llama-completion ggml-rpc-server -j"$JOBS"
 
     if command -v readelf >/dev/null 2>&1; then

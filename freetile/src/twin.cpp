@@ -19,7 +19,7 @@
 
 #include "ob_internal.h"
 #include "ob_quant_unpack.hpp"
-#include "openbuenos.h"
+#include "freetpu.h"
 
 #include <algorithm>
 #include <array>

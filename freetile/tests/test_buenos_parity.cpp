@@ -3,7 +3,7 @@
 #include "freetile/tile_ir.hpp"
 
 #include "ob_internal.h"
-#include "openbuenos.h"
+#include "freetpu.h"
 
 #include <cmath>
 #include <cstdint>

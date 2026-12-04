@@ -4,7 +4,7 @@
 #ifndef OPENBUENOS_QUANT_UNPACK_HPP_
 #define OPENBUENOS_QUANT_UNPACK_HPP_
 
-#include "openbuenos.h"
+#include "freetpu.h"
 
 #include <cstddef>
 #include <cstdint>

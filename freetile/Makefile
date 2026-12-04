@@ -4,8 +4,8 @@ HOST_AR  ?= ar
 
 THIS_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 ROOT     := $(abspath $(THIS_DIR)/..)
-OB_DIR   := $(ROOT)/libopenbuenos
-OB_LIB   := $(OB_DIR)/build/host/libopenbuenos.a
+OB_DIR   := $(ROOT)/libfreetpu
+OB_LIB   := $(OB_DIR)/build/host/libfreetpu.a
 
 BUILD_DIR    := $(THIS_DIR)/build/host
 ROOT_BIN_DIR := $(ROOT)/build
@@ -57,7 +57,7 @@ TEST_PARITY       := $(BUILD_DIR)/test_buenos_parity
 TEST_TWIN         := $(BUILD_DIR)/test_freetile_twin
 TEST_SELECT_TREE  := $(BUILD_DIR)/test_select_tree_lut
 
-.PHONY: all host twin test verify-header clean openbuenos-host
+.PHONY: all host twin test verify-header clean freetpu-host
 
 all: host
 
@@ -66,10 +66,10 @@ host: $(FREETILE_LIB) $(FREETILE_TWIN_LIB) $(TWIN_CLI) $(ROOT_TWIN_CLI) \
 
 twin: $(TWIN_CLI) $(ROOT_TWIN_CLI)
 
-openbuenos-host:
+freetpu-host:
 	$(MAKE) -C $(OB_DIR) host
 
-$(OB_LIB): openbuenos-host
+$(OB_LIB): freetpu-host
 
 $(BUILD_DIR)/obj/%.o: $(THIS_DIR)/src/%.cpp $(CORE_HDRS)
 	@mkdir -p $(dir $@)

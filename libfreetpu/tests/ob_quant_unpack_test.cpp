@@ -2,7 +2,7 @@
 // Dedicated unit & numerical accuracy test suite for modern GGUF quant formats
 // (Q4_K, Q6_K, IQ4_NL, IQ4_XS) + Q8_0/Q4_0 regression in libopenbuenos.
 
-#include "openbuenos.h"
+#include "freetpu.h"
 #include "ob_internal.h"
 #include "ob_quant_unpack.hpp"
 
