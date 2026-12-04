@@ -472,10 +472,11 @@ size_t clamp_explicit_request(uint64_t bytes) {
   return static_cast<size_t>(bytes);
 }
 
-// OPENBUENOS_WEIGHT_CACHE_MB. 0, negative and non-numeric values are not an override.
-bool parse_weight_cache_mb_env(size_t* out_bytes) {
+// FREETPU_WEIGHT_CACHE_MB / legacy OPENBUENOS_WEIGHT_CACHE_MB.
+// 0, negative and non-numeric values are not an override.
+bool parse_weight_cache_mb_env_var(const char* name, size_t* out_bytes) {
   uint64_t mb = 0ull;
-  if (!out_bytes || !parse_env_u64("OPENBUENOS_WEIGHT_CACHE_MB", &mb) || mb == 0ull) {
+  if (!out_bytes || !parse_env_u64(name, &mb) || mb == 0ull) {
     return false;
   }
   uint64_t clamped = mb;
@@ -485,16 +486,41 @@ bool parse_weight_cache_mb_env(size_t* out_bytes) {
   return true;
 }
 
-// OPENBUENOS_CACHE_CAP. Values <= 1048576 remain the graph-entry count.
-// Larger values are an explicit weight-cache byte cap (supports >= 1.5 GiB).
-bool parse_cache_cap_bytes_env(size_t* out_bytes) {
+// FREETPU_CACHE_CAP / legacy OPENBUENOS_CACHE_CAP. Values <= 1048576 remain the
+// graph-entry count; larger values are an explicit weight-cache byte cap (>= 1.5 GiB).
+bool parse_cache_cap_bytes_env_var(const char* name, size_t* out_bytes) {
   uint64_t parsed = 0ull;
-  if (!out_bytes || !parse_env_u64("OPENBUENOS_CACHE_CAP", &parsed) ||
+  if (!out_bytes || !parse_env_u64(name, &parsed) ||
       parsed <= kGraphCacheCapMax) {
     return false;
   }
   *out_bytes = clamp_explicit_request(parsed);
   return true;
+}
+
+bool parse_weight_cache_cap_env(size_t* out_bytes) {
+  if (!out_bytes) return false;
+  // Canonical FREETPU_* overrides win over legacy OPENBUENOS_* fallbacks.
+  // Resolve FREETPU_CACHE_CAP before interpreting units so a valid canonical
+  // graph-entry count (<= 1048576) never falls through to a legacy byte cap.
+  if (parse_weight_cache_mb_env_var("FREETPU_WEIGHT_CACHE_MB", out_bytes)) {
+    return true;
+  }
+  uint64_t canonical_cap = 0ull;
+  const bool has_canonical_cap =
+      parse_env_u64("FREETPU_CACHE_CAP", &canonical_cap) && canonical_cap > 0ull;
+  if (has_canonical_cap && canonical_cap > kGraphCacheCapMax) {
+    *out_bytes = clamp_explicit_request(canonical_cap);
+    return true;
+  }
+  if (parse_weight_cache_mb_env_var("OPENBUENOS_WEIGHT_CACHE_MB", out_bytes)) {
+    return true;
+  }
+  if (!has_canonical_cap &&
+      parse_cache_cap_bytes_env_var("OPENBUENOS_CACHE_CAP", out_bytes)) {
+    return true;
+  }
+  return false;
 }
 
 // Auto cap from a MemAvailable sample.
@@ -609,9 +635,7 @@ size_t compute_weight_cache_budget_bytes_impl(ob_context* ctx,
   if (!ctx) return 0u;
   size_t requested = 0u;
   bool explicit_cap = false;
-  if (parse_weight_cache_mb_env(&requested)) {
-    explicit_cap = true;
-  } else if (parse_cache_cap_bytes_env(&requested)) {
+  if (parse_weight_cache_cap_env(&requested)) {
     explicit_cap = true;
   } else if (ctx->weight_cache_cap_bytes > 0u) {
     requested = clamp_explicit_request(ctx->weight_cache_cap_bytes);
@@ -672,9 +696,15 @@ void ensure_weight_cache_budget(ob_context* ctx,
   }
   if (ctx->weight_cache_max_entries == 0u) {
     uint64_t lim = 0ull;
-    if (parse_env_u64("OPENBUENOS_WEIGHT_CACHE_ENTRIES", &lim)) {
+    if (parse_env_u64("FREETPU_WEIGHT_CACHE_ENTRIES", &lim) ||
+        parse_env_u64("OPENBUENOS_WEIGHT_CACHE_ENTRIES", &lim)) {
       if (lim < 64ull) lim = 64ull;
-      if (lim > 32768ull) lim = 32768ull;
+      uint64_t max_lim = 32768ull;
+      if (ctx->weight_cache_default_max_entries < ob::kDefaultWeightCacheMaxEntries) {
+        // Low RLIMIT_NOFILE safeguard set during context creation: never exceed device FD ceiling.
+        max_lim = static_cast<uint64_t>(ctx->weight_cache_default_max_entries);
+      }
+      if (lim > max_lim) lim = max_lim;
       ctx->weight_cache_max_entries = static_cast<size_t>(lim);
     } else {
       ctx->weight_cache_max_entries = ctx->weight_cache_default_max_entries;

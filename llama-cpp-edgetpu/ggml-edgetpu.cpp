@@ -180,9 +180,11 @@ static edgetpu_env_config load_env_config() {
             }
         }
     }
-    if (const char * v = std::getenv("OPENBUENOS_CACHE_CAP")) {
-        // 1..1048576 is the graph-entry count. Larger values are a weight-cache
-        // byte cap consumed by libopenbuenos (supports >= 1.5 GiB) and are ignored here.
+    auto parse_cache_cap_u64 = [](const char * name, unsigned long long * out_val) -> bool {
+        const char * v = std::getenv(name);
+        if (!v || !out_val) {
+            return false;
+        }
         const char * first = v;
         while (*first && std::isspace(static_cast<unsigned char>(*first))) {
             ++first;
@@ -190,18 +192,32 @@ static edgetpu_env_config load_env_config() {
         if (*first == '+') {
             ++first;
         }
-        if (std::isdigit(static_cast<unsigned char>(*first))) {
-            errno = 0;
-            char * end = nullptr;
-            const unsigned long long parsed = std::strtoull(first, &end, 10);
-            if (errno == 0 && end != first) {
-                while (*end && std::isspace(static_cast<unsigned char>(*end))) {
-                    ++end;
-                }
-                if (*end == '\0' && parsed > 0ULL && parsed <= 1048576ULL) {
-                    cfg.cache_cap = static_cast<uint32_t>(parsed);
-                }
-            }
+        if (!std::isdigit(static_cast<unsigned char>(*first))) {
+            return false;
+        }
+        errno = 0;
+        char * end = nullptr;
+        const unsigned long long parsed = std::strtoull(first, &end, 10);
+        if (errno != 0 || end == first) {
+            return false;
+        }
+        while (*end && std::isspace(static_cast<unsigned char>(*end))) {
+            ++end;
+        }
+        if (*end == '\0' && parsed > 0ULL) {
+            *out_val = parsed;
+            return true;
+        }
+        return false;
+    };
+    // Resolve canonical FREETPU_CACHE_CAP before interpreting units so a valid canonical
+    // weight-cache byte cap (> 1048576) never falls through to a legacy graph-entry count.
+    unsigned long long cache_cap_val = 0ULL;
+    if (parse_cache_cap_u64("FREETPU_CACHE_CAP", &cache_cap_val) ||
+        parse_cache_cap_u64("OPENBUENOS_CACHE_CAP", &cache_cap_val)) {
+        // 1..1048576 is the graph-entry count; larger values belong to libfreetpu's weight-cache cap.
+        if (cache_cap_val <= 1048576ULL) {
+            cfg.cache_cap = static_cast<uint32_t>(cache_cap_val);
         }
     }
     if (const char * v = std::getenv("OPENBUENOS_POOL_MB")) {

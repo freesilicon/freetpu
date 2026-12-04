@@ -54,6 +54,7 @@ ANDROID_OBJS := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_DIR)/obj/%.o,$(SRCS))
 
 HOST_LIB         := $(HOST_DIR)/libfreetpu.a
 HOST_TEST        := $(HOST_DIR)/openbuenos_host_test
+ADVERSARIAL_TEST := $(HOST_DIR)/openbuenos_adversarial_test
 QUANT_TEST       := $(HOST_DIR)/ob_quant_unpack_test
 POOL_GUARDS_TEST := $(HOST_DIR)/openbuenos_pool_guards_test
 ANDROID_LIB      := $(ANDROID_DIR)/libfreetpu.a
@@ -63,7 +64,7 @@ ANDROID_TEST     := $(ANDROID_DIR)/openbuenos_selftest
 
 all: host android
 
-host: $(HOST_LIB) $(HOST_TEST) $(QUANT_TEST) $(POOL_GUARDS_TEST)
+host: $(HOST_LIB) $(HOST_TEST) $(ADVERSARIAL_TEST) $(QUANT_TEST) $(POOL_GUARDS_TEST)
 
 android: $(ANDROID_LIB) $(ANDROID_TEST)
 
@@ -80,6 +81,10 @@ $(HOST_LIB): $(HOST_OBJS)
 	$(HOST_AR) rcs $@ $(HOST_OBJS)
 
 $(HOST_TEST): $(THIS_DIR)/tests/openbuenos_host_test.cpp $(HOST_LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $< $(HOST_LIB) -o $@ $(HOST_LDFLAGS)
+
+$(ADVERSARIAL_TEST): $(THIS_DIR)/tests/openbuenos_adversarial_test.cpp $(HOST_LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(HOST_CXXFLAGS) $< $(HOST_LIB) -o $@ $(HOST_LDFLAGS)
 
@@ -107,8 +112,9 @@ $(ANDROID_TEST): $(THIS_DIR)/tests/openbuenos_selftest.cpp $(ANDROID_LIB) $(HDRS
 	@mkdir -p $(dir $@)
 	$(ANDROID_CXX) $(ANDROID_CXXFLAGS) $< $(ANDROID_LIB) -o $@ $(ANDROID_LDFLAGS)
 
-test: $(HOST_TEST) $(QUANT_TEST) $(POOL_GUARDS_TEST)
+test: $(HOST_TEST) $(ADVERSARIAL_TEST) $(QUANT_TEST) $(POOL_GUARDS_TEST)
 	$(HOST_TEST)
+	$(ADVERSARIAL_TEST)
 	$(QUANT_TEST)
 	$(POOL_GUARDS_TEST)
 
