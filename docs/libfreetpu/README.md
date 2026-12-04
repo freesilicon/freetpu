@@ -1,8 +1,8 @@
-# `libopenbuenos` — Zero-Google-`.so` Bare-Metal Tensor G5 TPU Runtime
+# `libfreetpu` — Zero-Google-`.so` Bare-Metal Tensor G5 TPU Runtime
 
-Reusable C/C++ runtime library (`libopenbuenos.a`) driving Pixel 10 Pro Fold (`rango`, Tensor G5 / `buenos.ko`) directly over `/dev/edgetpu-soc` (Litebuf VII) and `/dev/dma_heap/system` (`EDGETPU_MAP_DMABUF`), built specifically to power the `llama.cpp` (`ggml-edgetpu`) backend and standalone native TPU runners.
+Reusable C/C++ runtime library (`libfreetpu.a`) driving Pixel 10 (`rango`, Tensor G5 / `buenos.ko`) directly over `/dev/edgetpu-soc` (Litebuf VII) and `/dev/dma_heap/system` (`EDGETPU_MAP_DMABUF`), built specifically to power the `llama.cpp` (`ggml-edgetpu`) backend and standalone native TPU runners.
 
-- **Public C11/C++17 ABI header**: [`libopenbuenos/include/openbuenos.h`](../../libopenbuenos/include/openbuenos.h)
+- **Public C11/C++17 ABI header**: [`libfreetpu/include/freetpu.h`](../../libfreetpu/include/freetpu.h)
 - **Wire & kernel ABI inputs** (read-only):
   - [`docs/baremetal-vii/litebuf_vii_wire.h`](../baremetal-vii/litebuf_vii_wire.h)
   - [`docs/kernel-abi/edgetpu_buenos_uapi.h`](../kernel-abi/edgetpu_buenos_uapi.h)
@@ -28,6 +28,7 @@ Reusable C/C++ runtime library (`libopenbuenos.a`) driving Pixel 10 Pro Fold (`r
    - **DVFS Power Profiles (`0..5`, default `5`) & Firmware WakeLock (`ob_context_set_perf_mode`)**: Corrected `+0x1c..+0x20` Litebuf wire mapping (`fw_priority`, `tpu_core_power_state`, `memory_power_state`, `qos_class`, `cluster_id`) + Litebuf `AcquireWakeLock` (`union_type=4`, `bitset=0x04`) / `ReleaseWakeLock` (`union_type=5`). Unlocks full **`1,286.4 MHz`** OPP (`27.59 GB/s` sustained weight BW on `1x2048x2048` at `152 us hw`, **`983.6 INT8 GOPS` @ `177.2 mW` = `5.55 TOPS/W`** on `64x1536x1536`). See [`docs/baremetal-vii/dvfs_power_states.md`](../baremetal-vii/dvfs_power_states.md).
    - **Built-in Clean-Room C++17 VLIW Emitter (`ob_gemm_register_builtin_emitter`)**: Synthesizes multi-tile (`81/81`), `M=1` hardware-looped `lt_1x*` (`6/6`, up to `2048x2048`), `M=64` batched prefill `lt_64x*` (`5/5`, up to `64x1536x1536`), and Mode-A zero-overhead (`+0 B`) fused `GEMM + SiLU/GELU` kernels directly in C++17 (**92/92 bit-exact** parity).
    - **Native `Q8_0` & `Q4_0` + Shared-`A` Batched Async Dispatch (`ob_gemm_matmul_f32_quant_batch`)**: Dispatches sibling `Q/K/V` and `gate/up` projections with a single activation quantization pass, `O(1)` strided-hash weight DMA-BUF caching (FD-capped at `<= 4096` weight tiles + `<= 256` pooled slabs), outlier channel peeling + RMS `D`-downshift + `{1.25x, 1.5x, 2.0x, 4.0x, 4.0x}` saturation retry.
+   - **Auto-Sized `ext[2]` Weight Cache & Telemetry (`#40`)**: Dynamically auto-sizes the `ext[2]` DMA-BUF weight cache from system available memory (`/proc/meminfo` `MemAvailable` on Linux/Android; `vm_statistics64` on macOS): `MemAvailable / 3` below `2 GiB` and `min(1536 MiB, MemAvailable / 2)` at `>= 2 GiB` (e.g., `1344 MiB` at `2.6 GiB` and `1536 MiB` on `4..16+ GiB` hosts — eliminating eviction thrashing on `916 MiB` working sets). Supports explicit overrides (`>= 1.5 GiB`, up to `8192 MiB`) via canonical `FREETPU_WEIGHT_CACHE_MB` / `FREETPU_CACHE_CAP` / `FREETPU_WEIGHT_CACHE_ENTRIES` (with legacy `OPENBUENOS_*` fallback) and `freetpu_context_set_weight_cache_cap()` / `freetpu_context_get_weight_cache_stats()` (`ob_context_*`), clamped whenever a system memory sample is available to preserve safe OOM headroom (`512 MiB`, or half of `MemAvailable` when `<= 1024 MiB`, with a `1 MiB` floor).
    - `ob_gemm_pack_weights_int8` emits exact `ext[2]` layout (`int32[n_pad]` LE bias + `uint8[k_pad/4, n_pad, 4]` `(w + 128) & 0xff`, padded channels raw `0x00`).
 
 ---

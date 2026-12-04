@@ -310,14 +310,21 @@ ob_status_t ob_context_reset_profile(ob_context_t* ctx);
 
 /*
  * ext[2] weight-cache byte cap. 0 restores MemAvailable auto-size.
- * Environment (wins over this setter):
- *   OPENBUENOS_WEIGHT_CACHE_MB — MiB cap (16..8192). 0 / non-numeric is ignored.
- *   OPENBUENOS_CACHE_CAP — values <= 1048576 stay the ggml graph-entry count.
- *     Values above that are an explicit weight-cache byte cap (>= 1.5 GiB).
+ * Auto-size defaults to MemAvailable/3 below 2 GiB and min(1536 MiB, MemAvailable/2)
+ * at >= 2 GiB (e.g. 1344 MiB at 2.6 GiB, 1536 MiB on 4..16+ GiB systems).
+ * Environment (wins over this setter; canonical FREETPU_* wins over OPENBUENOS_*):
+ *   FREETPU_WEIGHT_CACHE_MB / OPENBUENOS_WEIGHT_CACHE_MB — MiB cap (16..8192).
+ *     0 / negative / non-numeric is ignored.
+ *   FREETPU_CACHE_CAP / OPENBUENOS_CACHE_CAP — values <= 1048576 stay the ggml
+ *     graph-entry count; values above that are an explicit weight-cache byte cap
+ *     (supports >= 1.5 GiB).
+ *   FREETPU_WEIGHT_CACHE_ENTRIES / OPENBUENOS_WEIGHT_CACHE_ENTRIES — FD-safe
+ *     entry count cap (64..32768).
  * Explicit caps are clamped to leave MemAvailable headroom (512 MiB, or half
  * when MemAvailable is at most 1024 MiB), subject to a 1 MiB minimum cache floor.
  */
 #define OB_HAS_WEIGHT_CACHE_STATS 1
+#define FREETPU_HAS_WEIGHT_CACHE_STATS OB_HAS_WEIGHT_CACHE_STATS
 ob_status_t ob_context_set_weight_cache_cap(ob_context_t* ctx, uint64_t cap_bytes);
 
 /* Hit/miss/eviction + repack telemetry for the ext[2] weight cache. */
@@ -334,8 +341,13 @@ typedef struct ob_weight_cache_stats {
   uint32_t reserved;
 } ob_weight_cache_stats_t;
 
+typedef ob_weight_cache_stats_t freetpu_weight_cache_stats_t;
+
 ob_status_t ob_context_get_weight_cache_stats(const ob_context_t* ctx,
                                               ob_weight_cache_stats_t* out_stats);
+
+#define freetpu_context_set_weight_cache_cap   ob_context_set_weight_cache_cap
+#define freetpu_context_get_weight_cache_stats ob_context_get_weight_cache_stats
 
 /*
  * Opt-in / defaultable FreeTile BUENOS_A0 VLIW/DGC0 emitter switch.

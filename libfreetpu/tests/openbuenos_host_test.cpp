@@ -6572,8 +6572,12 @@ void test_weight_cache_cap_autosize_and_telemetry() {
     EnvGuard(const char* n) : name(n) { ::unsetenv(name); }
     ~EnvGuard() { ::unsetenv(name); }
   };
+  EnvGuard guard_ft_mb("FREETPU_WEIGHT_CACHE_MB");
+  EnvGuard guard_ft_cap("FREETPU_CACHE_CAP");
+  EnvGuard guard_ft_entries("FREETPU_WEIGHT_CACHE_ENTRIES");
   EnvGuard guard_mb("OPENBUENOS_WEIGHT_CACHE_MB");
   EnvGuard guard_cap("OPENBUENOS_CACHE_CAP");
+  EnvGuard guard_entries("OPENBUENOS_WEIGHT_CACHE_ENTRIES");
 
   struct FixedProbe {
     size_t bytes = 0;
@@ -6649,6 +6653,27 @@ void test_weight_cache_cap_autosize_and_telemetry() {
   ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "99999", 1);
   CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 8192ull * kMiB);
 #endif
+  ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
+
+  // Canonical FREETPU_CACHE_CAP / FREETPU_WEIGHT_CACHE_MB (>= 1.5 GiB + headroom clamp + precedence).
+  ::setenv("FREETPU_CACHE_CAP", "1610612736", 1); // 1.5 GiB
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1536ull * kMiB);
+  ::setenv("FREETPU_CACHE_CAP", "2147483648", 1); // 2 GiB
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 2ull * kGiB);
+  ::setenv("FREETPU_CACHE_CAP", "2048", 1); // graph-entry count passthrough
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1536ull * kMiB);
+  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "512", 1);
+  ::setenv("FREETPU_CACHE_CAP", "2147483648", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 2ull * kGiB);
+  ::setenv("FREETPU_WEIGHT_CACHE_MB", "1792", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == 1792ull * kMiB);
+#if UINTPTR_MAX == UINT64_MAX
+  mem.bytes = static_cast<size_t>(4ull * kGiB);
+  ::setenv("FREETPU_WEIGHT_CACHE_MB", "4096", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(ctx) == (4ull * kGiB - 512ull * kMiB));
+#endif
+  ::unsetenv("FREETPU_WEIGHT_CACHE_MB");
+  ::unsetenv("FREETPU_CACHE_CAP");
   ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
 
   // Explicit byte cap is clamped to MemAvailable - 512 MiB.
@@ -6739,6 +6764,28 @@ void test_weight_cache_cap_autosize_and_telemetry() {
   CHECK(cold_evict == 0u);
   CHECK(steady_evict == 0u);
 
+  // Pixel 10 pocket (2688 MiB): auto-size lands at 1344 MiB (0 evictions at 916 MiB);
+  // explicit FREETPU_CACHE_CAP=1536 MiB is distinct from 1344 MiB auto and also 0 evictions.
+  const size_t kPixelPocketMem = static_cast<size_t>(896ull * 3ull * kMiB);
+  cold_evict = 1u;
+  steady_evict = 1u;
+  budget = 0u;
+  run_working_set(kPixelPocketMem, nullptr, &cold_evict, &steady_evict, &budget);
+  CHECK(budget == 1344ull * kMiB);
+  CHECK(cold_evict == 0u);
+  CHECK(steady_evict == 0u);
+
+  const std::string cap_1536 = std::to_string(1536ull * kMiB);
+  ::setenv("FREETPU_CACHE_CAP", cap_1536.c_str(), 1);
+  cold_evict = 1u;
+  steady_evict = 1u;
+  budget = 0u;
+  run_working_set(kPixelPocketMem, nullptr, &cold_evict, &steady_evict, &budget);
+  CHECK(budget == 1536ull * kMiB);
+  CHECK(cold_evict == 0u);
+  CHECK(steady_evict == 0u);
+  ::unsetenv("FREETPU_CACHE_CAP");
+
   const std::string cap_896 = std::to_string(896ull * kMiB);
   cold_evict = 0u;
   steady_evict = 0u;
@@ -6747,6 +6794,8 @@ void test_weight_cache_cap_autosize_and_telemetry() {
   CHECK(budget == 896ull * kMiB);
   CHECK(cold_evict > 0u);
   CHECK(steady_evict > 0u);
+  ::unsetenv("FREETPU_CACHE_CAP");
+  ::unsetenv("FREETPU_WEIGHT_CACHE_MB");
   ::unsetenv("OPENBUENOS_CACHE_CAP");
   ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
 
@@ -7152,6 +7201,9 @@ int main() {
       "OPENBUENOS_SWIGLU_EXACT_CLIP_CHECK",
       "OPENBUENOS_SWIGLU_MAX_CREST",
       "OPENBUENOS_STRICT_WEIGHT_HASH",
+      "FREETPU_WEIGHT_CACHE_MB",
+      "FREETPU_WEIGHT_CACHE_ENTRIES",
+      "FREETPU_CACHE_CAP",
       "OPENBUENOS_WEIGHT_CACHE_MB",
       "OPENBUENOS_WEIGHT_CACHE_ENTRIES",
       "OPENBUENOS_CACHE_CAP",

@@ -1027,6 +1027,16 @@ void test_swiglu_modern_quants() {
 }  // namespace
 
 int main() {
+  for (const char* env_name : {
+           "FREETPU_WEIGHT_CACHE_MB",
+           "FREETPU_CACHE_CAP",
+           "FREETPU_WEIGHT_CACHE_ENTRIES",
+           "OPENBUENOS_WEIGHT_CACHE_MB",
+           "OPENBUENOS_CACHE_CAP",
+           "OPENBUENOS_WEIGHT_CACHE_ENTRIES",
+       }) {
+    ::unsetenv(env_name);
+  }
   test_abi_and_validation();
   test_bit_exact_dequant_and_column_extract();
   test_q4_k_algebraic_dmin_centering();

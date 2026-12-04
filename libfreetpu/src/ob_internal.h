@@ -845,7 +845,7 @@ struct ob_context {
   size_t weight_cache_peak_entries = 0;
   size_t weight_cache_max_bytes = 0;   // lazily initialized (auto ceiling 1536 MiB, >= 512 MiB headroom)
   size_t weight_cache_default_max_entries = ob::kDefaultWeightCacheMaxEntries;
-  size_t weight_cache_max_entries = 0; // FD-safe cap (default 16384, env OPENBUENOS_WEIGHT_CACHE_ENTRIES)
+  size_t weight_cache_max_entries = 0; // FD-safe cap (default 16384, env FREETPU_/OPENBUENOS_WEIGHT_CACHE_ENTRIES)
   size_t outlier_cache_bytes = 0;      // Separate tracked total of cached FP32 outlier columns
   std::vector<ob::ImmutableWeightRegion> immutable_weight_regions;
   uint64_t next_immutable_region_gen = 1u;

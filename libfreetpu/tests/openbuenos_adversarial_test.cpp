@@ -68,6 +68,9 @@ CtxGuard make_ctx(FixedProbe* mem) {
 }
 
 void unset_cache_env() {
+  ::unsetenv("FREETPU_WEIGHT_CACHE_MB");
+  ::unsetenv("FREETPU_CACHE_CAP");
+  ::unsetenv("FREETPU_WEIGHT_CACHE_ENTRIES");
   ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
   ::unsetenv("OPENBUENOS_CACHE_CAP");
   ::unsetenv("OPENBUENOS_WEIGHT_CACHE_ENTRIES");
@@ -133,15 +136,72 @@ void test_env_extremes() {
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1536ull * kMiB);
   ::unsetenv("OPENBUENOS_CACHE_CAP");
 
-  // Precedence: MB env beats CACHE_CAP env beats API cap.
+  // Canonical FREETPU_* overrides: hostile values, >= 1.5 GiB support, entry cap, and precedence.
+  for (const char* v : bad_mb) {
+    ::setenv("FREETPU_WEIGHT_CACHE_MB", v, 1);
+    CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1536ull * kMiB);
+  }
+  ::unsetenv("FREETPU_WEIGHT_CACHE_MB");
+  for (const char* v : small_cap) {
+    ::setenv("FREETPU_CACHE_CAP", v, 1);
+    CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1536ull * kMiB);
+  }
+  ::setenv("FREETPU_CACHE_CAP", "1610612736", 1);  // 1.5 GiB
+  CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1536ull * kMiB);
+  ::setenv("FREETPU_CACHE_CAP", "2147483648", 1);  // 2 GiB
+  if (sizeof(size_t) >= 8u) {
+    CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 2ull * kGiB);
+  }
+  // Canonical FREETPU_CACHE_CAP beats legacy OPENBUENOS_WEIGHT_CACHE_MB and OPENBUENOS_CACHE_CAP.
+  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "512", 1);
+  ::setenv("OPENBUENOS_CACHE_CAP", "1073741824", 1);
+  if (sizeof(size_t) >= 8u) {
+    CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 2ull * kGiB);
+  }
+  // Canonical FREETPU_WEIGHT_CACHE_MB beats FREETPU_CACHE_CAP and all legacy/API caps.
+  ::setenv("FREETPU_WEIGHT_CACHE_MB", "1700", 1);
+  CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1700ull * kMiB);
+  // Cross-unit canonical alias precedence: valid canonical graph-entry count
+  // (<= 1048576) must NOT fall through to a legacy OPENBUENOS_CACHE_CAP byte cap.
+  unset_cache_env();
+  ::setenv("FREETPU_CACHE_CAP", "4096", 1);
+  ::setenv("OPENBUENOS_CACHE_CAP", "939524096", 1);  // 896 MiB legacy byte cap
+  CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1536ull * kMiB);
+  unset_cache_env();
+
+  // Canonical FREETPU_WEIGHT_CACHE_ENTRIES beats OPENBUENOS_WEIGHT_CACHE_ENTRIES,
+  // and respects low-FD ceiling when device RLIMIT_NOFILE narrowed default_max_entries.
+  ::setenv("OPENBUENOS_WEIGHT_CACHE_ENTRIES", "128", 1);
+  ::setenv("FREETPU_WEIGHT_CACHE_ENTRIES", "256", 1);
+  g.ctx->weight_cache_max_entries = 0u;
+  (void)ob::weight_cache_sim_access(g.ctx, 9998u, 1ull * kMiB, nullptr);
+  CHECK(g.ctx->weight_cache_max_entries == 256u);
+  const size_t saved_default_entries = g.ctx->weight_cache_default_max_entries;
+  g.ctx->weight_cache_default_max_entries = 256u;
+  ::setenv("FREETPU_WEIGHT_CACHE_ENTRIES", "4096", 1);
+  g.ctx->weight_cache_max_entries = 0u;
+  (void)ob::weight_cache_sim_access(g.ctx, 9997u, 1ull * kMiB, nullptr);
+  CHECK(g.ctx->weight_cache_max_entries == 256u);
+  g.ctx->weight_cache_default_max_entries = saved_default_entries;
+  g.ctx->weight_cache_max_entries = 0u;
+  unset_cache_env();
+
+  // Precedence: legacy MB env beats legacy CACHE_CAP env beats API cap.
   ::setenv("OPENBUENOS_CACHE_CAP", "2147483648", 1);
-  CHECK(ob_context_set_weight_cache_cap(g.ctx, 1024ull * kMiB) == OB_OK);
+  CHECK(freetpu_context_set_weight_cache_cap(g.ctx, 1024ull * kMiB) == OB_OK);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 2ull * kGiB);
   ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "1600", 1);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1600ull * kMiB);
   ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
   ::unsetenv("OPENBUENOS_CACHE_CAP");
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1024ull * kMiB);
+  // Canonical API alias telemetry check.
+#if !defined(FREETPU_HAS_WEIGHT_CACHE_STATS) || !FREETPU_HAS_WEIGHT_CACHE_STATS
+#error "FREETPU_HAS_WEIGHT_CACHE_STATS must be defined and non-zero"
+#endif
+  freetpu_weight_cache_stats_t ft_stats{};
+  CHECK(freetpu_context_get_weight_cache_stats(g.ctx, &ft_stats) == OB_OK);
+  CHECK(ft_stats.budget_bytes == 1024ull * kMiB);
   // API caps 0 / 1 / UINT64_MAX.
   CHECK(ob_context_set_weight_cache_cap(g.ctx, 0u) == OB_OK);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1536ull * kMiB);
