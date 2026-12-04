@@ -12,7 +12,7 @@ TPUs (`v5e`, `v6e`, `tpu7x`), and non-NVIDIA AI ASICs.
 
 - Clean-room native C++17 userspace runtimes, VLIW ISA specifications, and
   `llama.cpp` backends across edge and cloud TPUs:
-  - **Edge (`Pixel Tensor G5/G6`):** `libopenbuenos` + `ggml-edgetpu` directly
+  - **Edge (`Pixel Tensor G5/G6`):** `libfreetpu` + `ggml-edgetpu` directly
     over `/dev/edgetpu-soc` with zero proprietary vendor `.so` dependencies.
   - **Cloud native runtime (`v5e` / `v6e` / `tpu7x`):** `ggml-cloudtpu` over
     the open C `PJRT_Api` (zero Python, JAX, or `vllm-tpu` at runtime).

@@ -1,8 +1,8 @@
 /*
- * libopenbuenos - Zero-Google-.so Bare-Metal Tensor G5 (Buenos A0 / rango) TPU Runtime
+ * libfreetpu - Zero-Google-.so Bare-Metal Tensor G5 (Buenos A0 / rango) TPU Runtime
  *
  * Public C11 / C++17 ABI header.
- * Designed for direct consumption by llama.cpp (ggml-edgetpu) and standalone C/C++ tools.
+ * Designed for direct consumption by llama.cpp (ggml-edgetpu / ggml-freetpu) and standalone C/C++ tools.
  *
  * Transport:
  *   - Device node : /dev/edgetpu-soc (buenos.ko ioctl ABI 1.4, Litebuf VII)
@@ -10,8 +10,8 @@
  *   - Concurrency : Up to 16 in-flight VII credits (credit_size=16) over eventfd
  *   - Host testing: Set ob_config_t::mock_mode = 1 to run offline without /dev/edgetpu-soc
  */
-#ifndef OPENBUENOS_H_
-#define OPENBUENOS_H_
+#ifndef FREETPU_H_
+#define FREETPU_H_
 
 #include <stddef.h>
 #include <stdint.h>
@@ -813,8 +813,12 @@ ob_status_t ob_gemm_matmul_f32_w8a16_dmabuf(ob_context_t*      ctx,
                                             size_t             out_bytes,
                                             ob_invoke_stats_t* out_stats);
 
+#define FREETPU_API_VERSION_MAJOR OB_API_VERSION_MAJOR
+#define FREETPU_API_VERSION_MINOR OB_API_VERSION_MINOR
+#define FREETPU_API_VERSION_PATCH OB_API_VERSION_PATCH
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
 
-#endif /* OPENBUENOS_H_ */
+#endif /* FREETPU_H_ */

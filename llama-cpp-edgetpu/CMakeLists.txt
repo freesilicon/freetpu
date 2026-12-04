@@ -1,102 +1,102 @@
-set(OPENBUENOS_DIR "" CACHE PATH "ggml-edgetpu: path to libopenbuenos root or install prefix")
-option(GGML_EDGETPU_ALLOW_MOCK_SHIM "Allow built-in mock shim when libopenbuenos is not found" OFF)
+set(FREETPU_DIR "" CACHE PATH "ggml-edgetpu: path to libfreetpu root or install prefix")
+option(GGML_EDGETPU_ALLOW_MOCK_SHIM "Allow built-in mock shim when libfreetpu is not found" OFF)
 
-if (NOT OPENBUENOS_DIR)
-    if (DEFINED ENV{OPENBUENOS_DIR} AND NOT "$ENV{OPENBUENOS_DIR}" STREQUAL "")
-        set(OPENBUENOS_DIR "$ENV{OPENBUENOS_DIR}")
+if (NOT FREETPU_DIR)
+    if (DEFINED ENV{FREETPU_DIR} AND NOT "$ENV{FREETPU_DIR}" STREQUAL "")
+        set(FREETPU_DIR "$ENV{FREETPU_DIR}")
     else()
-        get_filename_component(_ob_default "${CMAKE_CURRENT_LIST_DIR}/../../../../../libopenbuenos" ABSOLUTE)
-        get_filename_component(_ob_sibling "${CMAKE_CURRENT_LIST_DIR}/../libopenbuenos" ABSOLUTE)
-        if (EXISTS "${_ob_default}/include/openbuenos.h")
-            set(OPENBUENOS_DIR "${_ob_default}")
-        elseif (EXISTS "${_ob_sibling}/include/openbuenos.h")
-            set(OPENBUENOS_DIR "${_ob_sibling}")
+        get_filename_component(_freetpu_default "${CMAKE_CURRENT_LIST_DIR}/../../../../../libfreetpu" ABSOLUTE)
+        get_filename_component(_freetpu_sibling "${CMAKE_CURRENT_LIST_DIR}/../libfreetpu" ABSOLUTE)
+        if (EXISTS "${_freetpu_default}/include/freetpu.h")
+            set(FREETPU_DIR "${_freetpu_default}")
+        elseif (EXISTS "${_freetpu_sibling}/include/freetpu.h")
+            set(FREETPU_DIR "${_freetpu_sibling}")
         endif()
     endif()
 endif()
 
-set(_ob_target "")
-set(_ob_lib "")
-set(_ob_inc "")
+set(_freetpu_target "")
+set(_freetpu_lib "")
+set(_freetpu_inc "")
 
-if (OPENBUENOS_DIR)
+if (FREETPU_DIR)
     if (ANDROID)
-        set(_ob_candidates
-            "${OPENBUENOS_DIR}/build/android-arm64/libopenbuenos.a"
-            "${OPENBUENOS_DIR}/lib/android-arm64/libopenbuenos.a"
-            "${OPENBUENOS_DIR}/build/libopenbuenos.a")
+        set(_freetpu_candidates
+            "${FREETPU_DIR}/build/android-arm64/libfreetpu.a"
+            "${FREETPU_DIR}/lib/android-arm64/libfreetpu.a"
+            "${FREETPU_DIR}/build/libfreetpu.a")
     else()
-        set(_ob_candidates
-            "${OPENBUENOS_DIR}/build/linux-arm64/libopenbuenos.a"
-            "${OPENBUENOS_DIR}/build/host/libopenbuenos.a"
-            "${OPENBUENOS_DIR}/lib/linux-arm64/libopenbuenos.a"
-            "${OPENBUENOS_DIR}/lib/host/libopenbuenos.a"
-            "${OPENBUENOS_DIR}/lib/aarch64-linux-gnu/libopenbuenos.a"
-            "${OPENBUENOS_DIR}/lib/libopenbuenos.a"
-            "${OPENBUENOS_DIR}/lib64/libopenbuenos.a"
-            "${OPENBUENOS_DIR}/build/libopenbuenos.a")
+        set(_freetpu_candidates
+            "${FREETPU_DIR}/build/linux-arm64/libfreetpu.a"
+            "${FREETPU_DIR}/build/host/libfreetpu.a"
+            "${FREETPU_DIR}/lib/linux-arm64/libfreetpu.a"
+            "${FREETPU_DIR}/lib/host/libfreetpu.a"
+            "${FREETPU_DIR}/lib/aarch64-linux-gnu/libfreetpu.a"
+            "${FREETPU_DIR}/lib/libfreetpu.a"
+            "${FREETPU_DIR}/lib64/libfreetpu.a"
+            "${FREETPU_DIR}/build/libfreetpu.a")
     endif()
-    foreach(_cand IN LISTS _ob_candidates)
+    foreach(_cand IN LISTS _freetpu_candidates)
         if (EXISTS "${_cand}")
-            set(_ob_lib "${_cand}")
+            set(_freetpu_lib "${_cand}")
             break()
         endif()
     endforeach()
-    if (EXISTS "${OPENBUENOS_DIR}/include/openbuenos.h")
-        set(_ob_inc "${OPENBUENOS_DIR}/include")
+    if (EXISTS "${FREETPU_DIR}/include/freetpu.h")
+        set(_freetpu_inc "${FREETPU_DIR}/include")
     endif()
 endif()
 
-if (NOT _ob_lib AND NOT ANDROID)
-    find_package(openbuenos CONFIG QUIET)
-    if (TARGET openbuenos::openbuenos)
-        set(_ob_target openbuenos::openbuenos)
+if (NOT _freetpu_lib AND NOT ANDROID)
+    find_package(freetpu CONFIG QUIET)
+    if (TARGET freetpu::freetpu)
+        set(_freetpu_target freetpu::freetpu)
     else()
-        find_library(_ob_sys_lib NAMES openbuenos
+        find_library(_freetpu_sys_lib NAMES freetpu
             PATHS /usr /usr/local
             PATH_SUFFIXES lib lib64 lib/aarch64-linux-gnu)
-        find_path(_ob_sys_inc NAMES openbuenos.h
+        find_path(_freetpu_sys_inc NAMES freetpu.h
             PATHS /usr /usr/local
             PATH_SUFFIXES include)
-        if (_ob_sys_lib AND _ob_sys_inc)
-            set(_ob_lib "${_ob_sys_lib}")
-            set(_ob_inc "${_ob_sys_inc}")
+        if (_freetpu_sys_lib AND _freetpu_sys_inc)
+            set(_freetpu_lib "${_freetpu_sys_lib}")
+            set(_freetpu_inc "${_freetpu_sys_inc}")
         endif()
     endif()
 endif()
 
 set(GGML_EDGETPU_SOURCES ggml-edgetpu.cpp)
 
-if (_ob_target)
-    message(STATUS "ggml-edgetpu: linking installed CMake target ${_ob_target}")
-elseif (_ob_lib)
-    message(STATUS "ggml-edgetpu: linking libopenbuenos library: ${_ob_lib}")
+if (_freetpu_target)
+    message(STATUS "ggml-edgetpu: linking installed CMake target ${_freetpu_target}")
+elseif (_freetpu_lib)
+    message(STATUS "ggml-edgetpu: linking libfreetpu library: ${_freetpu_lib}")
 elseif (GGML_EDGETPU_ALLOW_MOCK_SHIM)
-    message(STATUS "ggml-edgetpu: libopenbuenos not found; compiling built-in mock shim (GGML_EDGETPU_ALLOW_MOCK_SHIM=ON)")
+    message(STATUS "ggml-edgetpu: libfreetpu not found; compiling built-in mock shim (GGML_EDGETPU_ALLOW_MOCK_SHIM=ON)")
     list(APPEND GGML_EDGETPU_SOURCES openbuenos_shim.c)
 else()
-    message(FATAL_ERROR "ggml-edgetpu: libopenbuenos not found (install omamobile-freetpu, set -DOPENBUENOS_DIR=<path>, or pass -DGGML_EDGETPU_ALLOW_MOCK_SHIM=ON)")
+    message(FATAL_ERROR "ggml-edgetpu: libfreetpu not found (install omamobile-freetpu, set -DFREETPU_DIR=<path>, or pass -DGGML_EDGETPU_ALLOW_MOCK_SHIM=ON)")
 endif()
 
 ggml_add_backend_library(ggml-edgetpu ${GGML_EDGETPU_SOURCES})
 
-if (_ob_target)
-    target_link_libraries(ggml-edgetpu PRIVATE ${_ob_target})
+if (_freetpu_target)
+    target_link_libraries(ggml-edgetpu PRIVATE ${_freetpu_target})
     target_compile_definitions(ggml-edgetpu PRIVATE GGML_EDGETPU_LINKED_LIBOPENBUENOS=1)
-elseif (_ob_lib)
-    if (NOT _ob_inc)
-        message(FATAL_ERROR "ggml-edgetpu: openbuenos.h not found alongside ${_ob_lib} (set -DOPENBUENOS_DIR=<path>)")
+elseif (_freetpu_lib)
+    if (NOT _freetpu_inc)
+        message(FATAL_ERROR "ggml-edgetpu: freetpu.h not found alongside ${_freetpu_lib} (set -DFREETPU_DIR=<path>)")
     endif()
-    target_include_directories(ggml-edgetpu PRIVATE "${_ob_inc}")
-    target_link_libraries(ggml-edgetpu PRIVATE "${_ob_lib}")
+    target_include_directories(ggml-edgetpu PRIVATE "${_freetpu_inc}")
+    target_link_libraries(ggml-edgetpu PRIVATE "${_freetpu_lib}")
     target_compile_definitions(ggml-edgetpu PRIVATE GGML_EDGETPU_LINKED_LIBOPENBUENOS=1)
 else()
-    if (_ob_inc)
-        target_include_directories(ggml-edgetpu PRIVATE "${_ob_inc}")
-    elseif (OPENBUENOS_DIR AND EXISTS "${OPENBUENOS_DIR}/include/openbuenos.h")
-        target_include_directories(ggml-edgetpu PRIVATE "${OPENBUENOS_DIR}/include")
+    if (_freetpu_inc)
+        target_include_directories(ggml-edgetpu PRIVATE "${_freetpu_inc}")
+    elseif (FREETPU_DIR AND EXISTS "${FREETPU_DIR}/include/freetpu.h")
+        target_include_directories(ggml-edgetpu PRIVATE "${FREETPU_DIR}/include")
     else()
-        message(FATAL_ERROR "ggml-edgetpu: openbuenos.h not found for mock shim (set -DOPENBUENOS_DIR=<path>)")
+        message(FATAL_ERROR "ggml-edgetpu: freetpu.h not found for mock shim (set -DFREETPU_DIR=<path>)")
     endif()
     target_compile_definitions(ggml-edgetpu PRIVATE GGML_EDGETPU_LINKED_LIBOPENBUENOS=0)
 endif()

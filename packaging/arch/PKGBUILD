@@ -2,14 +2,14 @@
 # Maintainer: OmaMobile Contributors
 #
 # Clean-room userspace stack for Tensor G5 (laguna) EdgeTPU (/dev/edgetpu-soc):
-#   - libopenbuenos static library (built -fPIC, wired with FreeTile BUENOS_A0) + CMake package + headers
+#   - libfreetpu static library (built -fPIC, wired with FreeTile BUENOS_A0) + CMake package + headers
 #   - tpu_soc_probe, openbuenos_selftest, and tpu_baremetal_runner CLI utilities
 #   - udev rules for non-root access to /dev/edgetpu-soc and /dev/dma_heap/system
 #
 # Runtime emitter selection:
 #   - OPENBUENOS_FREETILE=1 enables the zero-dep C++17 FreeTile BUENOS_A0 VLIW/DGC0
 #     emitter with automatic fallback to legacy ob_gemm_emitter for unsupported shapes/epilogues.
-#   - Set -DOPENBUENOS_FREETILE_DEFAULT_ON=ON at build time to make FreeTile default-on.
+#   - Set -DFREETPU_FREETILE_DEFAULT_ON=ON at build time to make FreeTile default-on.
 #
 # Proprietary firmware (google/edgetpu-buenos.fw) and the RV64 interpreter binary
 # (dive_interp_rv64.bin) are NOT packaged here; extract them from the device
@@ -27,7 +27,7 @@ makedepends=(cmake ninja gcc)
 optdepends=(
   'linux-omamobile: mainline Tensor G5 EdgeTPU kernel driver (/dev/edgetpu-soc)'
 )
-provides=(libopenbuenos freetpu freetile)
+provides=(libfreetpu freetpu freetile)
 source=(
   "freetpu-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz"
   99-edgetpu.rules
@@ -35,15 +35,15 @@ source=(
 sha256sums=('SKIP' 'SKIP')
 
 build() {
-  cmake -S "freetpu-$pkgver/libopenbuenos" -B build-lib -G Ninja \
+  cmake -S "freetpu-$pkgver/libfreetpu" -B build-lib -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/usr \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-    -DOPENBUENOS_ENABLE_FREETILE=ON \
-    -DOPENBUENOS_FREETILE_DEFAULT_ON=OFF \
-    -DOPENBUENOS_BUILD_TESTS=ON \
-    -DOPENBUENOS_INSTALL_SELFTEST=ON \
-    -DOPENBUENOS_WERROR=OFF
+    -DFREETPU_ENABLE_FREETILE=ON \
+    -DFREETPU_FREETILE_DEFAULT_ON=OFF \
+    -DFREETPU_BUILD_TESTS=ON \
+    -DFREETPU_INSTALL_SELFTEST=ON \
+    -DFREETPU_WERROR=OFF
   cmake --build build-lib
 
   cmake -S "freetpu-$pkgver/runtime" -B build-runtime -G Ninja \

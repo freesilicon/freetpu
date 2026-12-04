@@ -1,7 +1,7 @@
 #ifndef OPENBUENOS_INTERNAL_H_
 #define OPENBUENOS_INTERNAL_H_
 
-#include "openbuenos.h"
+#include "freetpu.h"
 #include "litebuf_vii_wire.h"
 
 #include <array>

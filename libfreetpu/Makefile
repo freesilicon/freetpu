@@ -36,7 +36,7 @@ FREETILE_SRCS := \
 	$(ROOT)/freetile/src/buenos_emitter.cpp
 
 HDRS := \
-	$(THIS_DIR)/include/openbuenos.h \
+	$(THIS_DIR)/include/freetpu.h \
 	$(THIS_DIR)/src/ob_internal.h \
 	$(THIS_DIR)/src/ob_quant_unpack.hpp \
 	$(ROOT)/freetile/include/freetile/tile_ir.hpp \
@@ -52,11 +52,11 @@ HOST_OBJS    := $(patsubst $(THIS_DIR)/src/%.cpp,$(HOST_DIR)/obj/%.o,$(SRCS)) \
 ANDROID_OBJS := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_DIR)/obj/%.o,$(SRCS)) \
                 $(patsubst $(ROOT)/freetile/src/%.cpp,$(ANDROID_DIR)/obj/freetile_%.o,$(FREETILE_SRCS))
 
-HOST_LIB         := $(HOST_DIR)/libopenbuenos.a
+HOST_LIB         := $(HOST_DIR)/libfreetpu.a
 HOST_TEST        := $(HOST_DIR)/openbuenos_host_test
 QUANT_TEST       := $(HOST_DIR)/ob_quant_unpack_test
 POOL_GUARDS_TEST := $(HOST_DIR)/openbuenos_pool_guards_test
-ANDROID_LIB      := $(ANDROID_DIR)/libopenbuenos.a
+ANDROID_LIB      := $(ANDROID_DIR)/libfreetpu.a
 ANDROID_TEST     := $(ANDROID_DIR)/openbuenos_selftest
 
 .PHONY: all host android test verify-header verify-header-host verify-android verify clean
@@ -112,11 +112,11 @@ test: $(HOST_TEST) $(QUANT_TEST) $(POOL_GUARDS_TEST)
 	$(QUANT_TEST)
 	$(POOL_GUARDS_TEST)
 
-verify-header-host: $(THIS_DIR)/include/openbuenos.h
+verify-header-host: $(THIS_DIR)/include/freetpu.h
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror $<
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror $<
 
-verify-header: $(THIS_DIR)/include/openbuenos.h verify-header-host
+verify-header: $(THIS_DIR)/include/freetpu.h verify-header-host
 	$(ANDROID_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror $<
 	$(ANDROID_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror $<
 
