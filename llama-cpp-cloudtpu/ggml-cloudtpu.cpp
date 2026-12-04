@@ -272,14 +272,15 @@ static bool is_dense_supported_type(enum ggml_type t) {
 }
 
 static bool is_quant_split_type(enum ggml_type t) {
-    return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q6_K;
+    return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q6_K ||
+           t == GGML_TYPE_IQ4_XS || t == GGML_TYPE_IQ4_NL;
 }
 
 static int64_t quant_split_k_alignment(enum ggml_type t) {
-    if (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q6_K) {
+    if (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_IQ4_XS) {
         return QK_K;
     }
-    if (t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0) {
+    if (t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_IQ4_NL) {
         return QK8_0;
     }
     return 1;
@@ -934,6 +935,22 @@ static Q4SlotPlan resolve_q4_slot_plan(enum ggml_type t,
         plan.q_dtype = cloudtpu::PjrtDType::U8;
         return plan;
     }
+    if (t == GGML_TYPE_IQ4_XS || t == GGML_TYPE_IQ4_NL) {
+        const int64_t k_align = (t == GGML_TYPE_IQ4_XS) ? QK_K : QK4_NL;
+        if ((K % k_align) != 0) {
+            return plan;
+        }
+        const int64_t n_local = (spmd_chips > 1 && sh == cloudtpu::TensorShardingKind::SHARD_N) ? (N / spmd_chips) : N;
+        plan.storage = (t == GGML_TYPE_IQ4_XS) ? cloudtpu::TensorStorageKind::IQ4_XS_LUT
+                                               : cloudtpu::TensorStorageKind::IQ4_NL_LUT;
+        plan.bitcast_target = cloudtpu::PjrtDType::U4;
+        if (q4_mode == CloudTpuQ4Mode::BITCAST && (n_local % 2) == 0) {
+            plan.q_dtype = cloudtpu::PjrtDType::U8;
+        } else {
+            plan.q_dtype = cloudtpu::PjrtDType::U4;
+        }
+        return plan;
+    }
     return plan;
 }
 
@@ -1160,6 +1177,225 @@ static void pack_i4_to_q4_K(const uint8_t* qs_km,
     }
 }
 
+static_assert(sizeof(block_iq4_nl) == 18, "block_iq4_nl must be 18 bytes");
+static_assert(sizeof(block_iq4_xs) == 136, "block_iq4_xs must be 136 bytes");
+static_assert(offsetof(block_iq4_nl, d) == 0 && offsetof(block_iq4_nl, qs) == 2,
+              "block_iq4_nl wire offsets mismatch");
+static_assert(offsetof(block_iq4_xs, d) == 0 && offsetof(block_iq4_xs, scales_h) == 2 &&
+                  offsetof(block_iq4_xs, scales_l) == 4 && offsetof(block_iq4_xs, qs) == 8,
+              "block_iq4_xs wire offsets mismatch");
+
+static void unpack_iq4_nl_to_u4(const void* src_raw,
+                                size_t B,
+                                size_t N,
+                                size_t nb,
+                                bool packed_nibbles,
+                                std::vector<uint8_t>& out_qs,
+                                std::vector<uint16_t>& out_d_km) {
+    const auto* src = static_cast<const uint8_t*>(src_raw);
+    out_d_km.resize(B * nb * N);
+    const size_t total_elems = B * nb * QK4_NL * N;
+    out_qs.assign(packed_nibbles ? cloudtpu::pjrt_dtype_nbytes(cloudtpu::PjrtDType::U4, total_elems) : total_elems, 0);
+
+    for (size_t b = 0; b < B; ++b) {
+        for (size_t n = 0; n < N; ++n) {
+            const uint8_t* row = src + (b * N + n) * nb * sizeof(block_iq4_nl);
+            for (size_t blk = 0; blk < nb; ++blk) {
+                std::memcpy(&out_d_km[(b * nb + blk) * N + n], row + blk * sizeof(block_iq4_nl), sizeof(uint16_t));
+            }
+        }
+        if (!packed_nibbles) {
+            for (size_t blk = 0; blk < nb; ++blk) {
+                for (size_t n = 0; n < N; ++n) {
+                    const uint8_t* sq = src + (((b * N + n) * nb) + blk) * sizeof(block_iq4_nl) + 2;
+                    for (size_t j = 0; j < QK4_NL / 2; ++j) {
+                        const uint8_t byte = sq[j];
+                        out_qs[((b * nb + blk) * QK4_NL + j) * N + n] = byte & 0x0FU;
+                        out_qs[((b * nb + blk) * QK4_NL + (j + 16)) * N + n] = byte >> 4;
+                    }
+                }
+            }
+        } else if ((N & 1U) == 0U) {
+            const size_t n_half = N / 2;
+            for (size_t blk = 0; blk < nb; ++blk) {
+                for (size_t j = 0; j < QK4_NL / 2; ++j) {
+                    uint8_t* dst_lo = out_qs.data() + (((b * nb + blk) * QK4_NL + j) * n_half);
+                    uint8_t* dst_hi = out_qs.data() + (((b * nb + blk) * QK4_NL + (j + 16)) * n_half);
+                    for (size_t nh = 0; nh < n_half; ++nh) {
+                        const uint8_t b0 = src[(((b * N + (2 * nh + 0)) * nb) + blk) * sizeof(block_iq4_nl) + 2 + j];
+                        const uint8_t b1 = src[(((b * N + (2 * nh + 1)) * nb) + blk) * sizeof(block_iq4_nl) + 2 + j];
+                        dst_lo[nh] = static_cast<uint8_t>((b0 & 0x0FU) | ((b1 & 0x0FU) << 4));
+                        dst_hi[nh] = static_cast<uint8_t>(((b0 >> 4) & 0x0FU) | (((b1 >> 4) & 0x0FU) << 4));
+                    }
+                }
+            }
+        } else {
+            for (size_t blk = 0; blk < nb; ++blk) {
+                for (size_t n = 0; n < N; ++n) {
+                    const uint8_t* sq = src + (((b * N + n) * nb) + blk) * sizeof(block_iq4_nl) + 2;
+                    for (size_t j = 0; j < QK4_NL / 2; ++j) {
+                        const uint8_t byte = sq[j];
+                        const size_t idx_lo = (((b * nb + blk) * QK4_NL + j) * N + n);
+                        const size_t idx_hi = (((b * nb + blk) * QK4_NL + (j + 16)) * N + n);
+                        write_nibble_4bit(out_qs.data(), idx_lo, byte & 0x0FU);
+                        write_nibble_4bit(out_qs.data(), idx_hi, (byte >> 4) & 0x0FU);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void pack_u4_to_iq4_nl(const uint8_t* qs_km,
+                              const uint16_t* d_km,
+                              size_t B,
+                              size_t N,
+                              size_t nb,
+                              bool packed_nibbles,
+                              void* dst_raw) {
+    auto* dst = static_cast<uint8_t*>(dst_raw);
+    for (size_t b = 0; b < B; ++b) {
+        for (size_t n = 0; n < N; ++n) {
+            uint8_t* row = dst + (b * N + n) * nb * sizeof(block_iq4_nl);
+            for (size_t blk = 0; blk < nb; ++blk) {
+                uint8_t* blk_dst = row + blk * sizeof(block_iq4_nl);
+                std::memcpy(blk_dst, &d_km[(b * nb + blk) * N + n], sizeof(uint16_t));
+                uint8_t* q = blk_dst + 2;
+                for (size_t j = 0; j < QK4_NL / 2; ++j) {
+                    const size_t idx_lo = (((b * nb + blk) * QK4_NL + j) * N + n);
+                    const size_t idx_hi = (((b * nb + blk) * QK4_NL + (j + 16)) * N + n);
+                    const uint8_t lo = packed_nibbles ? read_nibble_4bit(qs_km, idx_lo) : (qs_km[idx_lo] & 0x0FU);
+                    const uint8_t hi = packed_nibbles ? read_nibble_4bit(qs_km, idx_hi) : (qs_km[idx_hi] & 0x0FU);
+                    q[j] = static_cast<uint8_t>((lo & 0x0FU) | ((hi & 0x0FU) << 4));
+                }
+            }
+        }
+    }
+}
+
+// Canonical 136-byte / 256-weight IQ4_XS unpack into K-major U4 indices [B, K/32, 32, N]
+// + per-subblock effective scales d_eff = d * (ls - 32) [B, K/32, N] (freetpu#43).
+// Reads via byte offsets + memcpy to stay alignment-safe on arbitrary caller buffers.
+static void unpack_iq4_xs_to_u4(const void* src_raw,
+                                size_t B,
+                                size_t N,
+                                size_t nb_k,
+                                bool packed_nibbles,
+                                std::vector<uint8_t>& out_qs,
+                                std::vector<float>& out_d_km) {
+    const auto* src = static_cast<const uint8_t*>(src_raw);
+    const size_t nb32 = nb_k * 8;
+    out_d_km.resize(B * nb32 * N);
+    const size_t total_elems = B * nb32 * 32 * N;
+    out_qs.assign(packed_nibbles ? cloudtpu::pjrt_dtype_nbytes(cloudtpu::PjrtDType::U4, total_elems) : total_elems, 0);
+
+    for (size_t b = 0; b < B; ++b) {
+        for (size_t n = 0; n < N; ++n) {
+            const uint8_t* row = src + (b * N + n) * nb_k * sizeof(block_iq4_xs);
+            for (size_t bk = 0; bk < nb_k; ++bk) {
+                const uint8_t* blk = row + bk * sizeof(block_iq4_xs);
+                uint16_t d16 = 0;
+                uint16_t scales_h = 0;
+                std::memcpy(&d16, blk + 0, sizeof(uint16_t));
+                std::memcpy(&scales_h, blk + 2, sizeof(uint16_t));
+                const uint8_t* scales_l = blk + 4;
+                const float d = cloudtpu::f16_to_f32(d16);
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int ls = ((scales_l[ib / 2] >> (4 * (ib & 1))) & 0x0F) |
+                                   (((scales_h >> (2 * ib)) & 3) << 4);
+                    const float dl = d * static_cast<float>(ls - 32);
+                    const size_t sub = bk * 8 + static_cast<size_t>(ib);
+                    out_d_km[(b * nb32 + sub) * N + n] = dl;
+                }
+            }
+        }
+        if (!packed_nibbles) {
+            for (size_t bk = 0; bk < nb_k; ++bk) {
+                for (size_t n = 0; n < N; ++n) {
+                    const uint8_t* sq = src + (((b * N + n) * nb_k) + bk) * sizeof(block_iq4_xs) + 8;
+                    for (int ib = 0; ib < 8; ++ib) {
+                        const size_t sub = bk * 8 + static_cast<size_t>(ib);
+                        const uint8_t* sub_qs = sq + ib * 16;
+                        for (size_t j = 0; j < 16; ++j) {
+                            const uint8_t byte = sub_qs[j];
+                            out_qs[((b * nb32 + sub) * 32 + j) * N + n] = byte & 0x0FU;
+                            out_qs[((b * nb32 + sub) * 32 + (j + 16)) * N + n] = byte >> 4;
+                        }
+                    }
+                }
+            }
+        } else if ((N & 1U) == 0U) {
+            const size_t n_half = N / 2;
+            for (size_t bk = 0; bk < nb_k; ++bk) {
+                for (int ib = 0; ib < 8; ++ib) {
+                    const size_t sub = bk * 8 + static_cast<size_t>(ib);
+                    for (size_t j = 0; j < 16; ++j) {
+                        uint8_t* dst_lo = out_qs.data() + (((b * nb32 + sub) * 32 + j) * n_half);
+                        uint8_t* dst_hi = out_qs.data() + (((b * nb32 + sub) * 32 + (j + 16)) * n_half);
+                        for (size_t nh = 0; nh < n_half; ++nh) {
+                            const uint8_t b0 =
+                                src[(((b * N + (2 * nh + 0)) * nb_k) + bk) * sizeof(block_iq4_xs) + 8 + ib * 16 + j];
+                            const uint8_t b1 =
+                                src[(((b * N + (2 * nh + 1)) * nb_k) + bk) * sizeof(block_iq4_xs) + 8 + ib * 16 + j];
+                            dst_lo[nh] = static_cast<uint8_t>((b0 & 0x0FU) | ((b1 & 0x0FU) << 4));
+                            dst_hi[nh] = static_cast<uint8_t>(((b0 >> 4) & 0x0FU) | (((b1 >> 4) & 0x0FU) << 4));
+                        }
+                    }
+                }
+            }
+        } else {
+            for (size_t bk = 0; bk < nb_k; ++bk) {
+                for (size_t n = 0; n < N; ++n) {
+                    const uint8_t* sq = src + (((b * N + n) * nb_k) + bk) * sizeof(block_iq4_xs) + 8;
+                    for (int ib = 0; ib < 8; ++ib) {
+                        const size_t sub = bk * 8 + static_cast<size_t>(ib);
+                        const uint8_t* sub_qs = sq + ib * 16;
+                        for (size_t j = 0; j < 16; ++j) {
+                            const uint8_t byte = sub_qs[j];
+                            const size_t idx_lo = (((b * nb32 + sub) * 32 + j) * N + n);
+                            const size_t idx_hi = (((b * nb32 + sub) * 32 + (j + 16)) * N + n);
+                            write_nibble_4bit(out_qs.data(), idx_lo, byte & 0x0FU);
+                            write_nibble_4bit(out_qs.data(), idx_hi, (byte >> 4) & 0x0FU);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void pack_u4_to_iq4_xs(const uint8_t* qs_km,
+                              const uint8_t* meta,
+                              size_t B,
+                              size_t N,
+                              size_t nb_k,
+                              bool packed_nibbles,
+                              void* dst_raw) {
+    auto* dst = static_cast<uint8_t*>(dst_raw);
+    const size_t nb32 = nb_k * 8;
+    for (size_t b = 0; b < B; ++b) {
+        for (size_t n = 0; n < N; ++n) {
+            const size_t row_blk_base = (b * N + n) * nb_k;
+            for (size_t bk = 0; bk < nb_k; ++bk) {
+                const size_t bi = row_blk_base + bk;
+                uint8_t* blk_dst = dst + bi * sizeof(block_iq4_xs);
+                std::memcpy(blk_dst, meta + bi * 8, 8);
+                uint8_t* q = blk_dst + 8;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const size_t sub = bk * 8 + static_cast<size_t>(ib);
+                    for (size_t j = 0; j < 16; ++j) {
+                        const size_t idx_lo = (((b * nb32 + sub) * 32 + j) * N + n);
+                        const size_t idx_hi = (((b * nb32 + sub) * 32 + (j + 16)) * N + n);
+                        const uint8_t lo = packed_nibbles ? read_nibble_4bit(qs_km, idx_lo) : (qs_km[idx_lo] & 0x0FU);
+                        const uint8_t hi = packed_nibbles ? read_nibble_4bit(qs_km, idx_hi) : (qs_km[idx_hi] & 0x0FU);
+                        q[ib * 16 + j] = static_cast<uint8_t>((lo & 0x0FU) | ((hi & 0x0FU) << 4));
+                    }
+                }
+            }
+        }
+    }
+}
+
 static cloudtpu::TensorShardingKind choose_upload_sharding(const struct ggml_tensor* tensor,
                                                            int spmd_chips,
                                                            int spmd_min_rows,
@@ -1194,7 +1430,8 @@ static cloudtpu::TensorShardingKind choose_upload_sharding(const struct ggml_ten
     // Packed U8 bitcast mode stores two rows per byte and requires an even per-chip N;
     // native S4/U4 mode transfers 1 host byte/element and supports arbitrary odd per-chip N.
     const bool is_q4_bitcast =
-        (tensor->type == GGML_TYPE_Q4_0 || tensor->type == GGML_TYPE_Q4_K) &&
+        (tensor->type == GGML_TYPE_Q4_0 || tensor->type == GGML_TYPE_Q4_K ||
+         tensor->type == GGML_TYPE_IQ4_XS || tensor->type == GGML_TYPE_IQ4_NL) &&
         (q4_mode == CloudTpuQ4Mode::BITCAST);
     const int64_t n_align = is_q4_bitcast ? (static_cast<int64_t>(spmd_chips) * 2) : static_cast<int64_t>(spmd_chips);
     // Prefer SHARD_K for row-parallel FFN down projections and embedding tables (enables 1-collective
@@ -1549,6 +1786,66 @@ static void upload_raw_tensor_to_slot(cloudtpu::PjrtRuntime& rt,
                 {B3, B2, nb16, N}, q4_shard_ax);
         }
         slot.hbm_mins.clear();
+    } else if (is_contig && tensor->type == GGML_TYPE_IQ4_NL && (K % QK4_NL) == 0) {
+        const size_t nb = static_cast<size_t>(K / QK4_NL);
+        const Q4SlotPlan q4p = resolve_q4_slot_plan(tensor->type, K, N, spmd_chips, sh, q4_mode, q4k_u4);
+        slot.storage = q4p.storage;
+        slot.dtype = q4p.q_dtype;
+        slot.scale_dtype = cloudtpu::PjrtDType::F16;
+        slot.bitcast_target = cloudtpu::PjrtDType::U4;
+        std::vector<uint8_t> qs_data;
+        std::vector<uint16_t> d_km;
+        const bool packed_nibbles = (q4p.q_dtype == cloudtpu::PjrtDType::U8);
+        unpack_iq4_nl_to_u4(raw_data, B, static_cast<size_t>(N), nb,
+                            packed_nibbles, qs_data, d_km);
+        const std::vector<int64_t> qs_dims = packed_nibbles
+                                                 ? std::vector<int64_t>{B3, B2, static_cast<int64_t>(nb), QK4_NL, N / 2}
+                                                 : std::vector<int64_t>{B3, B2, static_cast<int64_t>(nb), QK4_NL, N};
+        slot.hbm_primary = upload_sharded_part(
+            rt, device_index, spmd_chips, sh, qs_data.data(), q4p.q_dtype, qs_dims, q5_shard_ax);
+        slot.hbm_scales = upload_sharded_part(
+            rt, device_index, spmd_chips, sh, d_km.data(), cloudtpu::PjrtDType::F16,
+            {B3, B2, static_cast<int64_t>(nb), N}, q4_shard_ax);
+        slot.hbm_mins.clear();
+    } else if (is_contig && tensor->type == GGML_TYPE_IQ4_XS && (K % QK_K) == 0) {
+        const size_t nb_k = static_cast<size_t>(K / QK_K);
+        const int64_t nb32 = K / 32;
+        const size_t nrows = static_cast<size_t>(B3 * B2 * N);
+        const size_t total_k_blocks = nrows * nb_k;
+        const auto* src_bytes = static_cast<const uint8_t*>(raw_data);
+        slot.quant_meta.resize(total_k_blocks * 8);
+        for (size_t b = 0; b < total_k_blocks; ++b) {
+            std::memcpy(slot.quant_meta.data() + b * 8, src_bytes + b * sizeof(block_iq4_xs), 8);
+        }
+        const Q4SlotPlan q4p = resolve_q4_slot_plan(tensor->type, K, N, spmd_chips, sh, q4_mode, q4k_u4);
+        slot.storage = q4p.storage;
+        slot.dtype = q4p.q_dtype;
+        slot.bitcast_target = cloudtpu::PjrtDType::U4;
+        std::vector<uint8_t> qs_data;
+        std::vector<float> d_km_f32;
+        const bool packed_nibbles = (q4p.q_dtype == cloudtpu::PjrtDType::U8);
+        unpack_iq4_xs_to_u4(raw_data, B, static_cast<size_t>(N), nb_k, packed_nibbles, qs_data, d_km_f32);
+        const std::vector<int64_t> qs_dims = packed_nibbles
+                                                 ? std::vector<int64_t>{B3, B2, nb32, 32, N / 2}
+                                                 : std::vector<int64_t>{B3, B2, nb32, 32, N};
+        slot.hbm_primary = upload_sharded_part(
+            rt, device_index, spmd_chips, sh, qs_data.data(), q4p.q_dtype, qs_dims, q5_shard_ax);
+        if (q4k_bf16_scales) {
+            std::vector<uint16_t> d_km_bf16(d_km_f32.size());
+            for (size_t i = 0; i < d_km_f32.size(); ++i) {
+                d_km_bf16[i] = cloudtpu::f32_to_bf16(d_km_f32[i]);
+            }
+            slot.scale_dtype = cloudtpu::PjrtDType::BF16;
+            slot.hbm_scales = upload_sharded_part(
+                rt, device_index, spmd_chips, sh, d_km_bf16.data(), cloudtpu::PjrtDType::BF16,
+                {B3, B2, nb32, N}, q4_shard_ax);
+        } else {
+            slot.scale_dtype = cloudtpu::PjrtDType::F32;
+            slot.hbm_scales = upload_sharded_part(
+                rt, device_index, spmd_chips, sh, d_km_f32.data(), cloudtpu::PjrtDType::F32,
+                {B3, B2, nb32, N}, q4_shard_ax);
+        }
+        slot.hbm_mins.clear();
     } else {
         const cloudtpu::PjrtDType pdt = ggml_type_to_pjrt(tensor->type);
         if (pdt != cloudtpu::PjrtDType::INVALID && is_contig) {
@@ -1652,6 +1949,26 @@ static void download_slot_to_host(cloudtpu::PjrtRuntime& rt,
         download_sharded_part(rt, slot.sharding, slot.hbm_primary, qs_km.data(), qs_km.size(), q5_shard_ax);
         auto qs = transpose_minor_to_n(qs_km.data(), B, N, K);
         pack_split_to_q6_K(qs.data(), slot.quant_meta.data(), total_k_blocks, static_cast<block_q6_K*>(dst_full));
+    } else if (slot.storage == cloudtpu::TensorStorageKind::IQ4_NL_LUT) {
+        const size_t total_blocks = slot.hbm_scales[0]->num_elements() * shard_mul;
+        const size_t nb = K / QK4_NL;
+        const size_t total_elems = total_blocks * QK4_NL;
+        const bool packed_nibbles = (slot.dtype == cloudtpu::PjrtDType::U8);
+        std::vector<uint8_t> qs_data(
+            packed_nibbles ? cloudtpu::pjrt_dtype_nbytes(cloudtpu::PjrtDType::U4, total_elems) : total_elems);
+        std::vector<uint16_t> d_km(total_blocks);
+        download_sharded_part(rt, slot.sharding, slot.hbm_primary, qs_data.data(), qs_data.size(), q5_shard_ax);
+        download_sharded_part(rt, slot.sharding, slot.hbm_scales, d_km.data(), d_km.size() * sizeof(uint16_t), q4_shard_ax);
+        pack_u4_to_iq4_nl(qs_data.data(), d_km.data(), B, N, nb, packed_nibbles, dst_full);
+    } else if (slot.storage == cloudtpu::TensorStorageKind::IQ4_XS_LUT) {
+        const size_t total_sub = slot.hbm_scales[0]->num_elements() * shard_mul;
+        const size_t nb_k = K / QK_K;
+        const size_t total_elems = total_sub * 32;
+        const bool packed_nibbles = (slot.dtype == cloudtpu::PjrtDType::U8);
+        std::vector<uint8_t> qs_data(
+            packed_nibbles ? cloudtpu::pjrt_dtype_nbytes(cloudtpu::PjrtDType::U4, total_elems) : total_elems);
+        download_sharded_part(rt, slot.sharding, slot.hbm_primary, qs_data.data(), qs_data.size(), q5_shard_ax);
+        pack_u4_to_iq4_xs(qs_data.data(), slot.quant_meta.data(), B, N, nb_k, packed_nibbles, dst_full);
     } else if (slot.hbm_token_axis >= 0 && slot.hbm_token_axis < 4 &&
                slot.hbm_dims[slot.hbm_token_axis] > slot.dims[slot.hbm_token_axis] &&
                slot.storage == cloudtpu::TensorStorageKind::DENSE) {
@@ -1707,7 +2024,12 @@ static bool patch_view_into_root_slot_locked(cloudtpu::PjrtRuntime& rt,
         return false;
     }
     auto pit = bctx->slots.find(root_off);
-    if (pit == bctx->slots.end() || pit->second.nbytes != root_bytes) {
+    const bool root_matches_slot =
+        (pit != bctx->slots.end() && pit->second.nbytes == root_bytes &&
+         pit->second.ggml_dt == root->type &&
+         pit->second.dims[0] == root->ne[3] && pit->second.dims[1] == root->ne[2] &&
+         pit->second.dims[2] == root->ne[1] && pit->second.dims[3] == root->ne[0]);
+    if (!root_matches_slot) {
         const cloudtpu::TensorShardingKind root_sh = choose_upload_sharding(
             root, bctx->spmd_chips, bctx->spmd_min_rows, /*allow_sharding=*/true, bctx->q4_mode);
         const size_t rel_new = (t_off - root_off) + offset;
@@ -1741,6 +2063,11 @@ static bool patch_view_into_root_slot_locked(cloudtpu::PjrtRuntime& rt,
         CloudTpuTensorSlot& parent = bctx->slots[root_off];
         parent.offset = root_off;
         parent.nbytes = root_bytes;
+        parent.ggml_dt = root->type;
+        parent.dims[0] = root->ne[3];
+        parent.dims[1] = root->ne[2];
+        parent.dims[2] = root->ne[1];
+        parent.dims[3] = root->ne[0];
         parent.sharding = root_sh;
         parent.hbm_primary.clear();
         parent.hbm_scales.clear();
@@ -1924,6 +2251,11 @@ static void ggml_backend_cloudtpu_buffer_memset_tensor(ggml_backend_buffer_t buf
                 CloudTpuTensorSlot& slot = bctx->slots[t_off];
                 slot.offset = t_off;
                 slot.nbytes = t_bytes;
+                slot.ggml_dt = tensor->type;
+                slot.dims[0] = tensor->ne[3];
+                slot.dims[1] = tensor->ne[2];
+                slot.dims[2] = tensor->ne[1];
+                slot.dims[3] = tensor->ne[0];
                 slot.sharding = choose_upload_sharding(
                     tensor, bctx->spmd_chips, bctx->spmd_min_rows, /*allow_sharding=*/true, bctx->q4_mode);
                 slot.hbm_primary.clear();
@@ -2004,6 +2336,11 @@ static void ggml_backend_cloudtpu_buffer_set_tensor(ggml_backend_buffer_t buffer
                 CloudTpuTensorSlot& slot = bctx->slots[t_off];
                 slot.offset = t_off;
                 slot.nbytes = t_bytes;
+                slot.ggml_dt = tensor->type;
+                slot.dims[0] = tensor->ne[3];
+                slot.dims[1] = tensor->ne[2];
+                slot.dims[2] = tensor->ne[1];
+                slot.dims[3] = tensor->ne[0];
                 slot.sharding = choose_upload_sharding(
                     tensor, bctx->spmd_chips, bctx->spmd_min_rows, /*allow_sharding=*/true, bctx->q4_mode);
                 slot.hbm_primary.clear();
@@ -2303,15 +2640,19 @@ static size_t ggml_backend_cloudtpu_buffer_type_get_alloc_size(ggml_backend_buff
     const bool bf16_scales = (btc && btc->q4k_bf16_scales);
     size_t base_size = ggml_nbytes(tensor);
     const int64_t K = tensor->ne[0];
-    if (K > 0 && (K % QK_K) == 0 && (tensor->type == GGML_TYPE_Q4_K || tensor->type == GGML_TYPE_Q6_K)) {
+    if (K > 0 && (K % QK_K) == 0 &&
+        (tensor->type == GGML_TYPE_Q4_K || tensor->type == GGML_TYPE_Q6_K || tensor->type == GGML_TYPE_IQ4_XS)) {
         const size_t n_blocks = static_cast<size_t>(K / QK_K) *
                                 static_cast<size_t>(std::max<int64_t>(1, tensor->ne[1])) *
                                 static_cast<size_t>(std::max<int64_t>(1, tensor->ne[2])) *
                                 static_cast<size_t>(std::max<int64_t>(1, tensor->ne[3]));
-        // Split HBM representation expands Q4_K (128B u8 + 32B/16B d + 32B/16B m = 192B/160B/block)
-        // and Q6_K (256B s8 + 64B/32B d = 320B/288B/block) relative to packed GGML blocks.
+        // Split HBM representation expands Q4_K (128B u8 + 32B/16B d + 32B/16B m = 192B/160B/block),
+        // Q6_K (256B s8 + 64B/32B d = 320B/288B/block), and IQ4_XS (128B u4 + 32B/16B d_eff = 160B/144B/block).
         const size_t bytes_per_block =
-            (tensor->type == GGML_TYPE_Q4_K) ? (bf16_scales ? 160U : 192U) : (bf16_scales ? 288U : 320U);
+            (tensor->type == GGML_TYPE_Q4_K)
+                ? (bf16_scales ? 160U : 192U)
+                : ((tensor->type == GGML_TYPE_IQ4_XS) ? (bf16_scales ? 144U : 160U)
+                                                      : (bf16_scales ? 288U : 320U));
         if (n_blocks <= SIZE_MAX / bytes_per_block) {
             base_size = std::max(base_size, n_blocks * bytes_per_block);
         }
@@ -2989,6 +3330,17 @@ static cloudtpu::TensorSpec tensor_to_spec(const struct ggml_tensor* t,
     } else if (t->type == GGML_TYPE_Q6_K) {
         ts.storage = cloudtpu::TensorStorageKind::Q6_K_SPLIT;
         ts.dtype = cloudtpu::PjrtDType::S8;
+    } else if (t->type == GGML_TYPE_IQ4_XS || t->type == GGML_TYPE_IQ4_NL) {
+        if (q4_plan && q4_plan->storage != cloudtpu::TensorStorageKind::DENSE) {
+            ts.storage = q4_plan->storage;
+            ts.dtype = q4_plan->q_dtype;
+            ts.bitcast_target = cloudtpu::PjrtDType::U4;
+        } else {
+            ts.storage = (t->type == GGML_TYPE_IQ4_XS) ? cloudtpu::TensorStorageKind::IQ4_XS_LUT
+                                                       : cloudtpu::TensorStorageKind::IQ4_NL_LUT;
+            ts.dtype = cloudtpu::PjrtDType::U4;
+            ts.bitcast_target = cloudtpu::PjrtDType::U4;
+        }
     } else {
         ts.storage = cloudtpu::TensorStorageKind::DENSE;
         ts.dtype = ggml_type_to_pjrt(t->type);
@@ -3030,7 +3382,8 @@ static Q4SlotPlan lookup_tensor_q4_plan(const struct ggml_tensor* t,
                                         cloudtpu::TensorShardingKind sh,
                                         CloudTpuQ4Mode default_q4_mode,
                                         bool default_q4k_u4) {
-    if (!t || (t->type != GGML_TYPE_Q4_0 && t->type != GGML_TYPE_Q4_K)) {
+    if (!t || (t->type != GGML_TYPE_Q4_0 && t->type != GGML_TYPE_Q4_K &&
+               t->type != GGML_TYPE_IQ4_XS && t->type != GGML_TYPE_IQ4_NL)) {
         return {};
     }
     if (t->buffer && is_cloudtpu_buffer(t->buffer)) {
@@ -3078,7 +3431,7 @@ static cloudtpu::PjrtDType lookup_tensor_scale_dtype(const struct ggml_tensor* t
     if (!t || !is_quant_split_type(t->type)) {
         return cloudtpu::PjrtDType::INVALID;
     }
-    if (t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_Q4_0) {
+    if (t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_Q4_0 || t->type == GGML_TYPE_IQ4_NL) {
         return cloudtpu::PjrtDType::F16;
     }
     if (t->buffer && is_cloudtpu_buffer(t->buffer)) {
@@ -3086,7 +3439,11 @@ static cloudtpu::PjrtDType lookup_tensor_scale_dtype(const struct ggml_tensor* t
         const size_t t_off = tensor_offset_in_buffer(bctx, t);
         std::lock_guard<std::mutex> lock(bctx->mu);
         auto it = bctx->slots.find(t_off);
-        if (it != bctx->slots.end() && it->second.scale_dtype != cloudtpu::PjrtDType::INVALID) {
+        if (it != bctx->slots.end() &&
+            it->second.ggml_dt == t->type &&
+            it->second.dims[0] == t->ne[3] && it->second.dims[1] == t->ne[2] &&
+            it->second.dims[2] == t->ne[1] && it->second.dims[3] == t->ne[0] &&
+            it->second.scale_dtype != cloudtpu::PjrtDType::INVALID) {
             return it->second.scale_dtype;
         }
         return bctx->q4k_bf16_scales ? cloudtpu::PjrtDType::BF16 : cloudtpu::PjrtDType::F32;

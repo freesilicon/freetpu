@@ -635,6 +635,43 @@ SsaValue apply_fp8_scales(StableHloBuilder& b,
     return b.emit_binary("stablehlo.multiply", dot_f32, scale_b);
 }
 
+// Canonical GGUF IQ4_NL / IQ4_XS 16-entry non-linear codebook (exact integer values in F32).
+constexpr std::array<float, 16> kIq4NlTableF32 = {
+    -127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
+    1.0f,    13.0f,   25.0f,  38.0f,  53.0f,  69.0f,  89.0f,  113.0f,
+};
+
+// Branchless 4-bit select-tree LUT on an unsigned integer index tensor (freetpu#43):
+// b0..b3 predicates, 16 splat leaves, 8->4->2->1 stablehlo.select levels (15 selects, 0 gather).
+SsaValue select_tree_lut4_value(StableHloBuilder& b, const SsaValue& idx,
+                                const std::array<float, 16>& table16) {
+    if (idx.dtype != PjrtDType::U32 && idx.dtype != PjrtDType::U8 && idx.dtype != PjrtDType::U4) {
+        throw std::invalid_argument("select_tree_lut4_value: idx dtype must be U32, U8, or U4");
+    }
+    const SsaValue idx_u32 = (idx.dtype == PjrtDType::U32) ? idx : b.emit_convert(idx, PjrtDType::U32);
+    SsaValue zero = b.emit_const_splat_int(0, idx_u32.dims, PjrtDType::U32);
+    SsaValue one = b.emit_const_splat_int(1, idx_u32.dims, PjrtDType::U32);
+    std::vector<SsaValue> pred;
+    for (int bit = 0; bit < 4; ++bit) {
+        SsaValue bits = idx_u32;
+        if (bit > 0) {
+            SsaValue shamt = b.emit_const_splat_int(bit, idx_u32.dims, PjrtDType::U32);
+            bits = b.emit_binary("stablehlo.shift_right_logical", idx_u32, shamt);
+        }
+        SsaValue bitv = b.emit_binary("stablehlo.and", bits, one);
+        pred.push_back(b.emit_compare("NE", bitv, zero));
+    }
+    std::vector<SsaValue> level;
+    for (float v : table16) level.push_back(b.emit_const_splat_f32(v, idx_u32.dims, PjrtDType::F32));
+    for (int bit = 0; bit < 4; ++bit) {
+        std::vector<SsaValue> up;
+        for (size_t i = 0; i + 1 < level.size(); i += 2)
+            up.push_back(b.emit_select(pred[static_cast<size_t>(bit)], level[i + 1], level[i]));
+        level = std::move(up);
+    }
+    return level[0];
+}
+
 // Dequantizes row-major [B3, B2, N_idx, NB, qs_blk] + [B3, B2, N_idx, NB] blocks (used by GET_ROWS
 // after gathering only the small selected subset of rows).
 SsaValue dequantize_row_major_blocks(StableHloBuilder& b,
@@ -655,6 +692,16 @@ SsaValue dequantize_row_major_blocks(StableHloBuilder& b,
 
     if (storage == TensorStorageKind::Q8_0_SPLIT || storage == TensorStorageKind::Q6_K_SPLIT) {
         SsaValue q_f = b.emit_convert(qs, calc_dt);
+        SsaValue d_c = b.emit_convert(d, calc_dt);
+        SsaValue d_b = b.emit_broadcast_in_dim(d_c, {0, 1, 2, 3}, blk_dims);
+        SsaValue scaled = b.emit_binary("stablehlo.multiply", q_f, d_b);
+        return b.emit_convert(b.emit_reshape(scaled, {B3, B2, N, K}), out_dt);
+    }
+    if (storage == TensorStorageKind::IQ4_XS_LUT || storage == TensorStorageKind::IQ4_NL_LUT) {
+        const SsaValue qs_u = (qs.dtype == PjrtDType::U4 || qs.dtype == PjrtDType::U8 || qs.dtype == PjrtDType::U32)
+                                  ? qs
+                                  : b.emit_convert(qs, PjrtDType::U32);
+        SsaValue q_f = select_tree_lut4_value(b, qs_u, kIq4NlTableF32);
         SsaValue d_c = b.emit_convert(d, calc_dt);
         SsaValue d_b = b.emit_broadcast_in_dim(d_c, {0, 1, 2, 3}, blk_dims);
         SsaValue scaled = b.emit_binary("stablehlo.multiply", q_f, d_b);
@@ -730,6 +777,8 @@ SsaValue materialize_q4_i4_nibbles(StableHloBuilder& b,
 //   Q6_K_SPLIT: qs [B3, B2, NB, 16, N] S8,      d [B3, B2, NB, N] F32/BF16 -> [B3, B2, NB, 16, N]
 //   Q4_0_I4:    qs [B3, B2, NB, 32, N] S4/U4,   d [B3, B2, NB, N] F16      -> [B3, B2, NB, 32, N]
 //   Q4_K_I4:    qs [B3, B2, NB, 32, N] S4/U4, d/m [B3, B2, NB, N] F32/BF16 -> [B3, B2, NB, 32, N]
+//   IQ4_XS_LUT: qs [B3, B2, NB, 32, N] U4,      d [B3, B2, NB, N] F32/BF16 -> [B3, B2, NB, 32, N] (15 selects, 0 gather)
+//   IQ4_NL_LUT: qs [B3, B2, NB, 32, N] U4,      d [B3, B2, NB, N] F16      -> [B3, B2, NB, 32, N] (15 selects, 0 gather)
 SsaValue dequantize_k_major_blocks(StableHloBuilder& b,
                                    TensorStorageKind storage,
                                    const SsaValue& qs,
@@ -743,6 +792,15 @@ SsaValue dequantize_k_major_blocks(StableHloBuilder& b,
     const int64_t N = d.dims[3];
     const int64_t blk_elems = (storage == TensorStorageKind::Q6_K_SPLIT) ? 16 : 32;
     const std::vector<int64_t> km_dims = {B3, B2, NB, blk_elems, N};
+
+    if (storage == TensorStorageKind::IQ4_XS_LUT || storage == TensorStorageKind::IQ4_NL_LUT) {
+        SsaValue qs_u4 = materialize_q4_i4_nibbles(b, qs, PjrtDType::U4, N);
+        SsaValue q_f = select_tree_lut4_value(b, qs_u4, kIq4NlTableF32);
+        SsaValue d_c = b.emit_convert(d, PjrtDType::F32);
+        SsaValue d_b = b.emit_broadcast_in_dim(d_c, {0, 1, 2, 4}, km_dims);
+        SsaValue scaled = b.emit_binary("stablehlo.multiply", q_f, d_b);
+        return b.emit_convert(scaled, out_dt);
+    }
 
     SsaValue qs_eff = qs;
     if (storage == TensorStorageKind::Q4_0_I4 || storage == TensorStorageKind::Q4_K_I4) {
@@ -841,7 +899,8 @@ SsaValue dequantize_split_weight(StableHloBuilder& b,
     const int64_t K = NB * blk_elems;
 
     if (storage == TensorStorageKind::Q8_0_SPLIT || storage == TensorStorageKind::Q6_K_SPLIT ||
-        storage == TensorStorageKind::Q4_0_I4 || storage == TensorStorageKind::Q4_K_I4) {
+        storage == TensorStorageKind::Q4_0_I4 || storage == TensorStorageKind::Q4_K_I4 ||
+        storage == TensorStorageKind::IQ4_XS_LUT || storage == TensorStorageKind::IQ4_NL_LUT) {
         SsaValue km = dequantize_k_major_blocks(b, storage, qs, d, m_opt, bitcast_target, out_dt);
         SsaValue nm = b.emit_transpose(km, {0, 1, 4, 2, 3});
         return b.emit_reshape(nm, {B3, B2, N, K});
@@ -975,37 +1034,6 @@ std::string build_canonical_cache_key(const std::string& mlir_text,
     return oss.str();
 }
 
-// Branchless 4-bit select-tree LUT on an unsigned integer index tensor (freetpu#43):
-// b0..b3 predicates, 16 splat leaves, 8->4->2->1 stablehlo.select levels.
-SsaValue select_tree_lut4_value(StableHloBuilder& b, const SsaValue& idx,
-                                const std::array<float, 16>& table16) {
-    if (idx.dtype != PjrtDType::U32 && idx.dtype != PjrtDType::U8 && idx.dtype != PjrtDType::U4) {
-        throw std::invalid_argument("select_tree_lut4_value: idx dtype must be U32, U8, or U4");
-    }
-    const SsaValue idx_u32 = (idx.dtype == PjrtDType::U32) ? idx : b.emit_convert(idx, PjrtDType::U32);
-    SsaValue zero = b.emit_const_splat_int(0, idx_u32.dims, PjrtDType::U32);
-    SsaValue one = b.emit_const_splat_int(1, idx_u32.dims, PjrtDType::U32);
-    std::vector<SsaValue> pred;
-    for (int bit = 0; bit < 4; ++bit) {
-        SsaValue bits = idx_u32;
-        if (bit > 0) {
-            SsaValue shamt = b.emit_const_splat_int(bit, idx_u32.dims, PjrtDType::U32);
-            bits = b.emit_binary("stablehlo.shift_right_logical", idx_u32, shamt);
-        }
-        SsaValue bitv = b.emit_binary("stablehlo.and", bits, one);
-        pred.push_back(b.emit_compare("NE", bitv, zero));
-    }
-    std::vector<SsaValue> level;
-    for (float v : table16) level.push_back(b.emit_const_splat_f32(v, idx_u32.dims, PjrtDType::F32));
-    for (int bit = 0; bit < 4; ++bit) {
-        std::vector<SsaValue> up;
-        for (size_t i = 0; i + 1 < level.size(); i += 2)
-            up.push_back(b.emit_select(pred[static_cast<size_t>(bit)], level[i + 1], level[i]));
-        level = std::move(up);
-    }
-    return level[0];
-}
-
 }  // namespace
 
 std::string emit_select_tree_lut4_program(const std::vector<int64_t>& dims,
@@ -1137,8 +1165,10 @@ EmittedProgram emit_stablehlo_program(const GraphProgramSpec& spec) {
             th.dense = builder.arg_val(arg_idx - 1);
             prog.input_bindings.push_back({in.id, 0, in.dtype, std::move(dims), alias_out >= 0});
         } else {
+            const bool is_iq4_lut =
+                (in.storage == TensorStorageKind::IQ4_XS_LUT || in.storage == TensorStorageKind::IQ4_NL_LUT);
             const bool is_i4_storage =
-                (in.storage == TensorStorageKind::Q4_0_I4 || in.storage == TensorStorageKind::Q4_K_I4);
+                (in.storage == TensorStorageKind::Q4_0_I4 || in.storage == TensorStorageKind::Q4_K_I4 || is_iq4_lut);
             const int64_t blk_elems = (in.storage == TensorStorageKind::Q6_K_SPLIT) ? 16 : 32;
             if (K <= 0 || (K % blk_elems) != 0) {
                 throw std::runtime_error("emit_stablehlo_program: quantized tensor K alignment error");
@@ -1154,18 +1184,22 @@ EmittedProgram emit_stablehlo_program(const GraphProgramSpec& spec) {
                 qs_blk = 32;
                 if (in.dtype == PjrtDType::U8) {
                     if ((M_or_N % 2) != 0) {
-                        throw std::runtime_error("emit_stablehlo_program: Q4_*_I4 bitcast mode requires even local N");
+                        throw std::runtime_error("emit_stablehlo_program: Q4/IQ4 bitcast mode requires even local N");
                     }
                     q_dt = PjrtDType::U8;
                     qs_n = M_or_N / 2;
+                    if (is_iq4_lut) {
+                        th.bitcast_target = PjrtDType::U4;
+                    }
                 } else {
-                    q_dt = (in.dtype == PjrtDType::U4) ? PjrtDType::U4 : PjrtDType::S4;
+                    q_dt = (is_iq4_lut || in.dtype == PjrtDType::U4) ? PjrtDType::U4 : PjrtDType::S4;
                 }
             }
             const PjrtDType default_d_dt =
                 (in.storage == TensorStorageKind::Q4_K_SPLIT ||
                  in.storage == TensorStorageKind::Q4_K_I4 ||
-                 in.storage == TensorStorageKind::Q6_K_SPLIT)
+                 in.storage == TensorStorageKind::Q6_K_SPLIT ||
+                 in.storage == TensorStorageKind::IQ4_XS_LUT)
                     ? PjrtDType::F32
                     : PjrtDType::F16;
             const PjrtDType d_dt = (in.scale_dtype != PjrtDType::INVALID) ? in.scale_dtype : default_d_dt;
@@ -1402,6 +1436,8 @@ EmittedProgram emit_stablehlo_program(const GraphProgramSpec& spec) {
                         x.dims[0] == 1 && x.dims[1] == 1 &&
                         m_orig >= 1 && m_orig < spec.mm_pad_m &&
                         (w_th.storage == TensorStorageKind::Q6_K_SPLIT ||
+                         w_th.storage == TensorStorageKind::IQ4_XS_LUT ||
+                         w_th.storage == TensorStorageKind::IQ4_NL_LUT ||
                          (is_q4_factored && spec.mm_pad_m <= 32));
                     SsaValue x_mm = x;
                     if (apply_pad_m) {
@@ -1415,7 +1451,9 @@ EmittedProgram emit_stablehlo_program(const GraphProgramSpec& spec) {
                     if (emitted_freetile_mosaic) {
                         // Collectives handled uniformly below (skipping apply_pad_m slice).
                     } else if (w_th.storage == TensorStorageKind::Q8_0_SPLIT ||
-                        w_th.storage == TensorStorageKind::Q6_K_SPLIT) {
+                               w_th.storage == TensorStorageKind::Q6_K_SPLIT ||
+                               w_th.storage == TensorStorageKind::IQ4_XS_LUT ||
+                               w_th.storage == TensorStorageKind::IQ4_NL_LUT) {
                         SsaValue w_km = dequantize_k_major_blocks(
                             builder, w_th.storage, w_th.q_qs, w_th.q_d,
                             nullptr, w_th.bitcast_target, mm_dt);
@@ -1432,9 +1470,17 @@ EmittedProgram emit_stablehlo_program(const GraphProgramSpec& spec) {
                                 apply_fp8_scales(builder, dot_f32, qx.scale_f32, &qw.scale_f32);
                             local_out = builder.emit_convert(scaled_out, op.dst.dtype);
                         } else {
+                            // On Cloud TPU, F32 dot_general defaults to BF16 MXU operand rounding
+                            // unless precision = [HIGHEST, HIGHEST] is requested; enforce HIGHEST
+                            // on the F32 IQ4 select-tree path to preserve exact F32 parity.
+                            const bool dot_high_precision =
+                                op.high_precision ||
+                                ((w_th.storage == TensorStorageKind::IQ4_XS_LUT ||
+                                  w_th.storage == TensorStorageKind::IQ4_NL_LUT) &&
+                                 mm_dt == PjrtDType::F32);
                             local_out = builder.emit_dot_general(
                                 x_blk, w_km, {0, 1}, {0, 1}, {3, 4}, {2, 3}, dot_out_dims, op.dst.dtype,
-                                op.high_precision);
+                                dot_high_precision);
                         }
                     } else if (is_q4_i4) {
                         if (is_q4_factored) {
@@ -1932,7 +1978,9 @@ EmittedProgram emit_stablehlo_program(const GraphProgramSpec& spec) {
                     SsaValue g_qs;
                     PjrtDType eff_q_dt = tbl.q_qs.dtype;
                     if ((tbl.storage == TensorStorageKind::Q4_0_I4 ||
-                         tbl.storage == TensorStorageKind::Q4_K_I4) &&
+                         tbl.storage == TensorStorageKind::Q4_K_I4 ||
+                         tbl.storage == TensorStorageKind::IQ4_XS_LUT ||
+                         tbl.storage == TensorStorageKind::IQ4_NL_LUT) &&
                         tbl.q_qs.dtype == PjrtDType::U8) {
                         // Packed bitcast U8 [..., 32, N_local/2]: gather byte (eff_idx1 >> 1), extract nibble (eff_idx1 & 1).
                         SsaValue one = builder.emit_const_splat_int(1, idx_col_dims, PjrtDType::S32);

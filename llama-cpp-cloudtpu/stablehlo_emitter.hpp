@@ -17,6 +17,8 @@ enum class TensorStorageKind {
     Q6_K_SPLIT,  // K-major N-minor: (qs: [B3, B2, K/16, 16, N] S8, d_eff: [B3, B2, K/16, N] F32/BF16)
     Q4_0_I4,     // Single-read K-major: (qs: [B3, B2, K/32, 32, N] S4/U4 or [..., N/2] U8 bitcast, d: [B3, B2, K/32, N] F16)
     Q4_K_I4,     // Single-read K-major: (qs: [B3, B2, K/32, 32, N] S4/U4 or [..., N/2] U8 bitcast, d_eff/m_eff: [B3, B2, K/32, N] F32/BF16)
+    IQ4_XS_LUT,  // Branchless VREG select-tree LUT (freetpu#43): (qs: [B3, B2, K/32, 32, N] U4 or [..., N/2] U8 bitcast, d_eff: [B3, B2, K/32, N] F32/BF16)
+    IQ4_NL_LUT,  // Branchless VREG select-tree LUT (freetpu#43): (qs: [B3, B2, K/32, 32, N] U4 or [..., N/2] U8 bitcast, d: [B3, B2, K/32, N] F16)
 };
 
 enum class TensorShardingKind {

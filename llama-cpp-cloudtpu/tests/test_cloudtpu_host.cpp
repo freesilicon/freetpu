@@ -367,6 +367,300 @@ void test_select_tree_lut4_program(cloudtpu::PjrtRuntime& rt) {
     }
 }
 
+void test_iq4xs_select_tree_matmul_and_get_rows(cloudtpu::PjrtRuntime& rt) {
+    const int fail_before = g_failures;
+    const std::array<float, 16> iq4 = {-127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f,
+                                       1.f, 13.f, 25.f, 38.f, 53.f, 69.f, 89.f, 113.f};
+    auto count = [](const std::string& s, const char* needle) {
+        size_t c = 0, p = 0;
+        while ((p = s.find(needle, p)) != std::string::npos) { ++c; p += std::strlen(needle); }
+        return c;
+    };
+
+    // 1) MLIR structural checks across non-power-of-2 MoE shapes (2304, 3072, 4096, 6144)
+    //    for both decode (M=1, M=64) and prefill (M=128): 15 selects, 0 gather.
+    for (int64_t kn : {2304, 3072, 4096, 6144}) {
+        for (int64_t m : {1, 64, 128}) {
+            cloudtpu::GraphProgramSpec spec;
+            spec.bf16_matmul = (m != 1);
+            spec.mm_pad_m = 8;
+            cloudtpu::TensorSpec w{1, cloudtpu::PjrtDType::U4, cloudtpu::TensorStorageKind::IQ4_XS_LUT, {1, 1, kn, kn}};
+            w.scale_dtype = cloudtpu::PjrtDType::F32;
+            cloudtpu::TensorSpec x{2, cloudtpu::PjrtDType::F32, cloudtpu::TensorStorageKind::DENSE, {1, 1, m, kn}};
+            spec.inputs = {w, x};
+            cloudtpu::OpNodeSpec op;
+            op.kind = cloudtpu::CloudOpKind::MUL_MAT;
+            op.src_ids = {1, 2};
+            op.dst = {3, cloudtpu::PjrtDType::F32, cloudtpu::TensorStorageKind::DENSE, {1, 1, m, kn}};
+            spec.ops = {op};
+            spec.output_ids = {3};
+            const auto prog = cloudtpu::emit_stablehlo_program(spec);
+            CHECK_TRUE(count(prog.mlir_text, "\"stablehlo.select\"") == 15, "IQ4_XS_LUT MUL_MAT emits 15 selects");
+            CHECK_TRUE(count(prog.mlir_text, "stablehlo.gather") == 0, "IQ4_XS_LUT MUL_MAT emits 0 gather");
+            CHECK_TRUE(prog.mlir_text.find("stablehlo.dot_general") != std::string::npos,
+                       "IQ4_XS_LUT MUL_MAT emits dot_general");
+        }
+    }
+
+    // 2) End-to-end PJRT execution from canonical 136-byte / 256-weight IQ4_XS blocks:
+    //    verify 0.0 bit-exact diff vs independent canonical IQ4_XS reference matmul (U4 & U8 bitcast)
+    //    plus BF16 MXU pad8 parity and GET_ROWS bit-exact parity.
+    constexpr int64_t M = 4, K = 256, N = 16;
+    constexpr int64_t NB32 = K / 32;
+    struct RawIq4XsBlock {
+        uint16_t d;
+        uint16_t scales_h;
+        uint8_t scales_l[4];
+        uint8_t qs[128];
+    };
+    static_assert(sizeof(RawIq4XsBlock) == 136, "canonical IQ4_XS block is 136 bytes");
+
+    std::vector<RawIq4XsBlock> blocks(static_cast<size_t>(N));
+    std::vector<uint8_t> qs_u4(static_cast<size_t>(NB32 * 32 * N));
+    std::vector<uint8_t> qs_bitcast(static_cast<size_t>(NB32 * 32 * (N / 2)));
+    std::vector<float> d_eff_km(static_cast<size_t>(NB32 * N));
+    std::vector<float> w_ref(static_cast<size_t>(N * K));
+
+    const uint16_t d_f16 = cloudtpu::f32_to_f16(0.015625f);  // exact power of 2 in F16
+    for (int64_t n = 0; n < N; ++n) {
+        auto& blk = blocks[static_cast<size_t>(n)];
+        blk.d = d_f16;
+        blk.scales_h = static_cast<uint16_t>((0x5A3Cu + static_cast<uint32_t>(n) * 0x1111u) & 0xFFFFu);
+        for (int i = 0; i < 4; ++i) {
+            blk.scales_l[i] = static_cast<uint8_t>((n * 19 + i * 37 + 5) & 0xFFu);
+        }
+        for (int i = 0; i < 128; ++i) {
+            const uint8_t lo = static_cast<uint8_t>((n * 7 + i) & 0x0Fu);
+            const uint8_t hi = static_cast<uint8_t>((n * 11 + i * 3 + 5) & 0x0Fu);
+            blk.qs[i] = static_cast<uint8_t>(lo | (hi << 4));
+        }
+        const float d_f32 = cloudtpu::f16_to_f32(blk.d);
+        for (int64_t ib = 0; ib < 8; ++ib) {
+            const int ls = ((blk.scales_l[ib / 2] >> (4 * (ib & 1))) & 0x0F) |
+                           (((blk.scales_h >> (2 * ib)) & 3) << 4);
+            const float dl = d_f32 * static_cast<float>(ls - 32);
+            d_eff_km[static_cast<size_t>(ib * N + n)] = dl;
+            for (int64_t j = 0; j < 16; ++j) {
+                const uint8_t byte = blk.qs[ib * 16 + j];
+                const uint8_t lo = byte & 0x0Fu;
+                const uint8_t hi = byte >> 4;
+                qs_u4[static_cast<size_t>((ib * 32 + j) * N + n)] = lo;
+                qs_u4[static_cast<size_t>((ib * 32 + (j + 16)) * N + n)] = hi;
+                w_ref[static_cast<size_t>(n * K + ib * 32 + j)] = dl * iq4[lo];
+                w_ref[static_cast<size_t>(n * K + ib * 32 + j + 16)] = dl * iq4[hi];
+            }
+        }
+    }
+    for (int64_t ib = 0; ib < NB32; ++ib) {
+        for (int64_t j = 0; j < 32; ++j) {
+            for (int64_t nh = 0; nh < N / 2; ++nh) {
+                const uint8_t u0 = qs_u4[static_cast<size_t>((ib * 32 + j) * N + (2 * nh + 0))];
+                const uint8_t u1 = qs_u4[static_cast<size_t>((ib * 32 + j) * N + (2 * nh + 1))];
+                qs_bitcast[static_cast<size_t>((ib * 32 + j) * (N / 2) + nh)] =
+                    static_cast<uint8_t>((u0 & 0x0Fu) | ((u1 & 0x0Fu) << 4));
+            }
+        }
+    }
+
+    std::vector<float> x_host(static_cast<size_t>(M * K));
+    for (size_t i = 0; i < x_host.size(); ++i) {
+        // Exact dyadic floats to verify 0.0 bit-exact IEEE equality in F32 mode.
+        x_host[i] = static_cast<float>((static_cast<int>(i % 15) - 7)) * 0.125f;
+    }
+    std::vector<float> c_ref(static_cast<size_t>(M * N), 0.0f);
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t n = 0; n < N; ++n) {
+            float acc = 0.0f;
+            for (int64_t k = 0; k < K; ++k) {
+                acc += x_host[static_cast<size_t>(m * K + k)] * w_ref[static_cast<size_t>(n * K + k)];
+            }
+            c_ref[static_cast<size_t>(m * N + n)] = acc;
+        }
+    }
+
+    auto run_iq4xs_mm = [&](bool bitcast_u8, bool bf16_mxu, int64_t m_run,
+                            const std::vector<float>& x_in, std::vector<float>* out) {
+        cloudtpu::GraphProgramSpec spec;
+        spec.bf16_matmul = bf16_mxu;
+        spec.mm_pad_m = 8;
+        cloudtpu::TensorSpec w{1, bitcast_u8 ? cloudtpu::PjrtDType::U8 : cloudtpu::PjrtDType::U4,
+                               cloudtpu::TensorStorageKind::IQ4_XS_LUT, {1, 1, N, K}};
+        w.scale_dtype = cloudtpu::PjrtDType::F32;
+        w.bitcast_target = cloudtpu::PjrtDType::U4;
+        cloudtpu::TensorSpec x{2, cloudtpu::PjrtDType::F32, cloudtpu::TensorStorageKind::DENSE, {1, 1, m_run, K}};
+        spec.inputs = {w, x};
+        cloudtpu::OpNodeSpec op;
+        op.kind = cloudtpu::CloudOpKind::MUL_MAT;
+        op.src_ids = {1, 2};
+        op.dst = {3, cloudtpu::PjrtDType::F32, cloudtpu::TensorStorageKind::DENSE, {1, 1, m_run, N}};
+        spec.ops = {op};
+        spec.output_ids = {3};
+        const auto prog = cloudtpu::emit_stablehlo_program(spec);
+        CHECK_TRUE(count(prog.mlir_text, "\"stablehlo.select\"") == 15, "IQ4_XS_LUT runtime emits 15 selects");
+        CHECK_TRUE(count(prog.mlir_text, "stablehlo.gather") == 0, "IQ4_XS_LUT runtime emits 0 gather");
+        if (!bf16_mxu) {
+            CHECK_TRUE(prog.mlir_text.find("HIGHEST") != std::string::npos,
+                       "IQ4_XS_LUT F32 MUL_MAT requests HIGHEST dot precision");
+        }
+        if (bf16_mxu && m_run < 8) {
+            CHECK_TRUE(prog.mlir_text.find("stablehlo.slice") != std::string::npos,
+                       "IQ4_XS_LUT BF16 pad8 emits slice");
+        }
+        auto b_qs = bitcast_u8
+                        ? rt.buffer_from_host(0, qs_bitcast.data(), cloudtpu::PjrtDType::U8, {1, 1, NB32, 32, N / 2})
+                        : rt.buffer_from_host(0, qs_u4.data(), cloudtpu::PjrtDType::U4, {1, 1, NB32, 32, N});
+        auto b_d = rt.buffer_from_host(0, d_eff_km.data(), cloudtpu::PjrtDType::F32, {1, 1, NB32, N});
+        auto b_x = rt.buffer_from_host(0, x_in.data(), cloudtpu::PjrtDType::F32, {1, 1, m_run, K});
+        *out = run_emitted(rt, prog, {b_qs, b_d, b_x});
+    };
+
+    auto bits_equal = [](float a, float b) {
+        uint32_t ba = 0, bb = 0;
+        std::memcpy(&ba, &a, sizeof(ba));
+        std::memcpy(&bb, &b, sizeof(bb));
+        return ba == bb;
+    };
+
+    // Exact F32 parity: native U4 and packed U8 bitcast both match canonical reference bit-exactly (0.0 diff).
+    std::vector<float> got_u4, got_bc;
+    run_iq4xs_mm(false, false, M, x_host, &got_u4);
+    run_iq4xs_mm(true, false, M, x_host, &got_bc);
+    CHECK_TRUE(got_u4.size() == c_ref.size() && got_bc.size() == c_ref.size(), "IQ4_XS_LUT output size");
+    for (size_t i = 0; i < c_ref.size(); ++i) {
+        CHECK_TRUE(bits_equal(got_u4[i], c_ref[i]), "IQ4_XS_LUT U4 F32 MUL_MAT IEEE bit-exact");
+        CHECK_TRUE(bits_equal(got_bc[i], c_ref[i]), "IQ4_XS_LUT U8-bitcast F32 MUL_MAT IEEE bit-exact");
+    }
+
+    // BF16 MXU parity with M=1 pad8 decode.
+    std::vector<float> x_m1(x_host.begin(), x_host.begin() + K);
+    std::vector<float> ref_m1(c_ref.begin(), c_ref.begin() + N);
+    std::vector<float> got_bf16;
+    run_iq4xs_mm(false, true, 1, x_m1, &got_bf16);
+    CHECK_TRUE(got_bf16.size() == ref_m1.size(), "IQ4_XS_LUT BF16 pad8 output size");
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < ref_m1.size(); ++i) {
+        const double diff = static_cast<double>(got_bf16[i]) - static_cast<double>(ref_m1[i]);
+        num += diff * diff;
+        den += static_cast<double>(ref_m1[i]) * static_cast<double>(ref_m1[i]);
+    }
+    CHECK_TRUE((num / std::max(den, 1e-30)) < 5e-4, "IQ4_XS_LUT BF16 pad8 M=1 NMSE < 5e-4");
+
+    // 3) IQ4_XS_LUT GET_ROWS (both native U4 and U8 bitcast): bit-exact 0.0 diff vs w_ref.
+    const std::vector<int32_t> row_ids = {0, 3, 15, 7};
+    for (bool bitcast_u8 : {false, true}) {
+        cloudtpu::GraphProgramSpec gspec;
+        cloudtpu::TensorSpec tbl{1, bitcast_u8 ? cloudtpu::PjrtDType::U8 : cloudtpu::PjrtDType::U4,
+                                 cloudtpu::TensorStorageKind::IQ4_XS_LUT, {1, 1, N, K}};
+        tbl.scale_dtype = cloudtpu::PjrtDType::F32;
+        tbl.bitcast_target = cloudtpu::PjrtDType::U4;
+        cloudtpu::TensorSpec idx{2, cloudtpu::PjrtDType::S32, cloudtpu::TensorStorageKind::DENSE,
+                                 {1, 1, 1, static_cast<int64_t>(row_ids.size())}};
+        gspec.inputs = {tbl, idx};
+        cloudtpu::OpNodeSpec gop;
+        gop.kind = cloudtpu::CloudOpKind::GET_ROWS;
+        gop.src_ids = {1, 2};
+        gop.dst = {3, cloudtpu::PjrtDType::F32, cloudtpu::TensorStorageKind::DENSE,
+                   {1, 1, static_cast<int64_t>(row_ids.size()), K}};
+        gspec.ops = {gop};
+        gspec.output_ids = {3};
+        const auto gprog = cloudtpu::emit_stablehlo_program(gspec);
+        CHECK_TRUE(count(gprog.mlir_text, "\"stablehlo.select\"") == 15, "IQ4_XS_LUT GET_ROWS emits 15 selects");
+        auto b_qs = bitcast_u8
+                        ? rt.buffer_from_host(0, qs_bitcast.data(), cloudtpu::PjrtDType::U8, {1, 1, NB32, 32, N / 2})
+                        : rt.buffer_from_host(0, qs_u4.data(), cloudtpu::PjrtDType::U4, {1, 1, NB32, 32, N});
+        auto b_d = rt.buffer_from_host(0, d_eff_km.data(), cloudtpu::PjrtDType::F32, {1, 1, NB32, N});
+        auto b_i = rt.buffer_from_host(0, row_ids.data(), cloudtpu::PjrtDType::S32,
+                                       {1, 1, 1, static_cast<int64_t>(row_ids.size())});
+        const std::vector<float> got_rows = run_emitted(rt, gprog, {b_qs, b_d, b_i});
+        for (size_t ri = 0; ri < row_ids.size(); ++ri) {
+            const int64_t r = row_ids[ri];
+            for (int64_t k = 0; k < K; ++k) {
+                const float got_v = got_rows[ri * static_cast<size_t>(K) + static_cast<size_t>(k)];
+                const float exp_v = w_ref[static_cast<size_t>(r * K + k)];
+                CHECK_TRUE(bits_equal(got_v, exp_v), "IQ4_XS_LUT GET_ROWS IEEE bit-exact");
+            }
+        }
+    }
+
+    // 4) IQ4_NL_LUT (F16 scales) MUL_MAT + GET_ROWS exact parity.
+    {
+        std::vector<uint16_t> d_nl_f16(static_cast<size_t>(NB32 * N), d_f16);
+        std::vector<float> w_nl_ref(static_cast<size_t>(N * K));
+        std::vector<float> c_nl_ref(static_cast<size_t>(M * N), 0.0f);
+        const float d_val = cloudtpu::f16_to_f32(d_f16);
+        for (int64_t n = 0; n < N; ++n) {
+            for (int64_t ib = 0; ib < NB32; ++ib) {
+                for (int64_t j = 0; j < 32; ++j) {
+                    const uint8_t q = qs_u4[static_cast<size_t>((ib * 32 + j) * N + n)];
+                    w_nl_ref[static_cast<size_t>(n * K + ib * 32 + j)] = d_val * iq4[q];
+                }
+            }
+        }
+        for (int64_t m = 0; m < M; ++m) {
+            for (int64_t n = 0; n < N; ++n) {
+                float acc = 0.0f;
+                for (int64_t k = 0; k < K; ++k) {
+                    acc += x_host[static_cast<size_t>(m * K + k)] * w_nl_ref[static_cast<size_t>(n * K + k)];
+                }
+                c_nl_ref[static_cast<size_t>(m * N + n)] = acc;
+            }
+        }
+        cloudtpu::GraphProgramSpec nlspec;
+        nlspec.bf16_matmul = false;
+        cloudtpu::TensorSpec w{1, cloudtpu::PjrtDType::U4, cloudtpu::TensorStorageKind::IQ4_NL_LUT, {1, 1, N, K}};
+        cloudtpu::TensorSpec x{2, cloudtpu::PjrtDType::F32, cloudtpu::TensorStorageKind::DENSE, {1, 1, M, K}};
+        nlspec.inputs = {w, x};
+        cloudtpu::OpNodeSpec op;
+        op.kind = cloudtpu::CloudOpKind::MUL_MAT;
+        op.src_ids = {1, 2};
+        op.dst = {3, cloudtpu::PjrtDType::F32, cloudtpu::TensorStorageKind::DENSE, {1, 1, M, N}};
+        nlspec.ops = {op};
+        nlspec.output_ids = {3};
+        const auto nlprog = cloudtpu::emit_stablehlo_program(nlspec);
+        CHECK_TRUE(count(nlprog.mlir_text, "\"stablehlo.select\"") == 15, "IQ4_NL_LUT MUL_MAT emits 15 selects");
+        CHECK_TRUE(count(nlprog.mlir_text, "stablehlo.gather") == 0, "IQ4_NL_LUT MUL_MAT emits 0 gather");
+        CHECK_TRUE(nlprog.mlir_text.find("HIGHEST") != std::string::npos,
+                   "IQ4_NL_LUT F32 MUL_MAT requests HIGHEST dot precision");
+        auto b_qs = rt.buffer_from_host(0, qs_u4.data(), cloudtpu::PjrtDType::U4, {1, 1, NB32, 32, N});
+        auto b_d = rt.buffer_from_host(0, d_nl_f16.data(), cloudtpu::PjrtDType::F16, {1, 1, NB32, N});
+        auto b_x = rt.buffer_from_host(0, x_host.data(), cloudtpu::PjrtDType::F32, {1, 1, M, K});
+        const std::vector<float> got_nl = run_emitted(rt, nlprog, {b_qs, b_d, b_x});
+        for (size_t i = 0; i < c_nl_ref.size(); ++i) {
+            CHECK_TRUE(bits_equal(got_nl[i], c_nl_ref[i]), "IQ4_NL_LUT U4 F32 MUL_MAT IEEE bit-exact");
+        }
+
+        cloudtpu::GraphProgramSpec nl_gspec;
+        cloudtpu::TensorSpec nl_tbl{1, cloudtpu::PjrtDType::U4, cloudtpu::TensorStorageKind::IQ4_NL_LUT, {1, 1, N, K}};
+        cloudtpu::TensorSpec nl_idx{2, cloudtpu::PjrtDType::S32, cloudtpu::TensorStorageKind::DENSE,
+                                    {1, 1, 1, static_cast<int64_t>(row_ids.size())}};
+        nl_gspec.inputs = {nl_tbl, nl_idx};
+        cloudtpu::OpNodeSpec nl_gop;
+        nl_gop.kind = cloudtpu::CloudOpKind::GET_ROWS;
+        nl_gop.src_ids = {1, 2};
+        nl_gop.dst = {3, cloudtpu::PjrtDType::F32, cloudtpu::TensorStorageKind::DENSE,
+                      {1, 1, static_cast<int64_t>(row_ids.size()), K}};
+        nl_gspec.ops = {nl_gop};
+        nl_gspec.output_ids = {3};
+        const auto nl_gprog = cloudtpu::emit_stablehlo_program(nl_gspec);
+        CHECK_TRUE(count(nl_gprog.mlir_text, "\"stablehlo.select\"") == 15, "IQ4_NL_LUT GET_ROWS emits 15 selects");
+        auto b_i = rt.buffer_from_host(0, row_ids.data(), cloudtpu::PjrtDType::S32,
+                                       {1, 1, 1, static_cast<int64_t>(row_ids.size())});
+        const std::vector<float> got_nl_rows = run_emitted(rt, nl_gprog, {b_qs, b_d, b_i});
+        for (size_t ri = 0; ri < row_ids.size(); ++ri) {
+            const int64_t r = row_ids[ri];
+            for (int64_t k = 0; k < K; ++k) {
+                const float got_v = got_nl_rows[ri * static_cast<size_t>(K) + static_cast<size_t>(k)];
+                const float exp_v = w_nl_ref[static_cast<size_t>(r * K + k)];
+                CHECK_TRUE(bits_equal(got_v, exp_v), "IQ4_NL_LUT GET_ROWS IEEE bit-exact");
+            }
+        }
+    }
+
+    if (g_failures == fail_before) {
+        std::printf("  [PASS] IQ4_XS_LUT & IQ4_NL_LUT StableHLO MUL_MAT + GET_ROWS (IEEE bit-exact, HIGHEST F32, 15 selects, 0 gather, 2304..6144)\n");
+    }
+}
+
 void test_mul_mat_dense_and_quant(cloudtpu::PjrtRuntime& rt) {
     // 1) F32 x F32 with GQA batch ratio (src0 B2=1, src1 B2=2)
     constexpr int64_t M = 2, K = 32, N = 4;
@@ -7589,6 +7883,7 @@ int main(int argc, char** argv) {
     test_half_bf16_conversions();
 
     test_select_tree_lut4_program(rt);
+    test_iq4xs_select_tree_matmul_and_get_rows(rt);
     test_lru_cache_and_hbm_roundtrip(rt);
     test_multichip_device_assignment_and_eviction_lifetime();
     test_mul_mat_dense_and_quant(rt);
