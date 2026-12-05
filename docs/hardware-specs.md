@@ -55,13 +55,13 @@ See:
 
 `freetpu` is strictly clean-room and **does not ship** the `638,977 B` RV64 DIVE VM interpreter binary (`ext[1]`) from Pixel firmware/compiled containers.
 
-Users with an unlocked Pixel 10 device can extract their own `ext[1]` locally using `libopenbuenos`:
+Users with an unlocked Pixel 10 device can extract their own `ext[1]` locally using `libfreetpu`:
 
 ```c
 size_t sz = 0;
-ob_gemm_extract_dive_interp_from_dgc0("/path/to/local_model.dgc0", NULL, 0, &sz);
+freetpu_gemm_extract_dive_interp_from_dgc0("/path/to/local_model.dgc0", NULL, 0, &sz);
 uint8_t *buf = malloc(sz);
-ob_gemm_extract_dive_interp_from_dgc0("/path/to/local_model.dgc0", buf, sz, &sz);
+freetpu_gemm_extract_dive_interp_from_dgc0("/path/to/local_model.dgc0", buf, sz, &sz);
 ```
 
-Or pass any locally compiled `.dgc0` directly to `ob_gemm_register_builtin_emitter(ctx, "/path/to/local_model.dgc0")` or via `OPENBUENOS_DIVE_INTERP_PATH=/data/local/tmp/tpu_open_stack/dive_interp_rv64.bin` — `libopenbuenos` automatically extracts `ext[1]` in memory without embedding proprietary firmware in the library or repository.
+Or pass any locally compiled `.dgc0` directly to `freetpu_gemm_register_builtin_emitter(ctx, "/path/to/local_model.dgc0")` or via `FREETPU_DIVE_INTERP_PATH=/data/local/tmp/tpu_open_stack/dive_interp_rv64.bin` — `libfreetpu` automatically extracts `ext[1]` in memory without embedding proprietary firmware in the library or repository.

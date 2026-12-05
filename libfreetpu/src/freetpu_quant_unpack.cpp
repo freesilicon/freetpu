@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Clean-room C++17 + ARM64 NEON GGUF K-quant / I-quant unpackers and requantizers
-// for libopenbuenos (Q8_0, Q4_0, Q4_K, Q6_K, IQ4_NL, IQ4_XS).
+// for libfreetpu (Q8_0, Q4_0, Q4_K, Q6_K, IQ4_NL, IQ4_XS).
 
-#include "ob_quant_unpack.hpp"
-#include "ob_internal.h"
+#include "freetpu_quant_unpack.hpp"
+#include "freetpu_internal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -24,12 +24,12 @@ alignas(16) const int8_t kValuesIq4Nl[16] = {
        1,   13,  25,  38,  53,  69,  89, 113
 };
 
-static_assert(sizeof(ob_block_q8_0_t) == 34u, "ob_block_q8_0_t must be 34 bytes");
-static_assert(sizeof(ob_block_q4_0_t) == 18u, "ob_block_q4_0_t must be 18 bytes");
-static_assert(sizeof(ob_block_q4_k_t) == 144u, "ob_block_q4_k_t must be 144 bytes");
-static_assert(sizeof(ob_block_q6_k_t) == 210u, "ob_block_q6_k_t must be 210 bytes");
-static_assert(sizeof(ob_block_iq4_nl_t) == 18u, "ob_block_iq4_nl_t must be 18 bytes");
-static_assert(sizeof(ob_block_iq4_xs_t) == 136u, "ob_block_iq4_xs_t must be 136 bytes");
+static_assert(sizeof(freetpu_block_q8_0_t) == 34u, "freetpu_block_q8_0_t must be 34 bytes");
+static_assert(sizeof(freetpu_block_q4_0_t) == 18u, "freetpu_block_q4_0_t must be 18 bytes");
+static_assert(sizeof(freetpu_block_q4_k_t) == 144u, "freetpu_block_q4_k_t must be 144 bytes");
+static_assert(sizeof(freetpu_block_q6_k_t) == 210u, "freetpu_block_q6_k_t must be 210 bytes");
+static_assert(sizeof(freetpu_block_iq4_nl_t) == 18u, "freetpu_block_iq4_nl_t must be 18 bytes");
+static_assert(sizeof(freetpu_block_iq4_xs_t) == 136u, "freetpu_block_iq4_xs_t must be 136 bytes");
 
 namespace {
 
@@ -109,16 +109,16 @@ inline void quant_sym_i8_row_centered(const float* src,
 // Scalar single-block dequantizers (exact match to ggml-quants.c)
 // =========================================================================
 
-void dequant_block_q8_0_scalar(const ob_block_q8_0_t& blk, float* dst) {
+void dequant_block_q8_0_scalar(const freetpu_block_q8_0_t& blk, float* dst) {
   const float d = fp16_to_fp32_scalar(load_u16_unaligned(&blk.d));
-  for (uint32_t j = 0u; j < OB_QK8_0; ++j) {
+  for (uint32_t j = 0u; j < FREETPU_QK8_0; ++j) {
     dst[j] = d * static_cast<float>(blk.qs[j]);
   }
 }
 
-void dequant_block_q4_0_scalar(const ob_block_q4_0_t& blk, float* dst) {
+void dequant_block_q4_0_scalar(const freetpu_block_q4_0_t& blk, float* dst) {
   const float d = fp16_to_fp32_scalar(load_u16_unaligned(&blk.d));
-  constexpr uint32_t kHalf = OB_QK8_0 / 2u;
+  constexpr uint32_t kHalf = FREETPU_QK8_0 / 2u;
   for (uint32_t j = 0u; j < kHalf; ++j) {
     const uint8_t byte = blk.qs[j];
     dst[j] = d * static_cast<float>(static_cast<int32_t>(byte & 0x0Fu) - 8);
@@ -126,12 +126,12 @@ void dequant_block_q4_0_scalar(const ob_block_q4_0_t& blk, float* dst) {
   }
 }
 
-void dequant_block_q4_k_scalar(const ob_block_q4_k_t& blk, float* dst) {
+void dequant_block_q4_k_scalar(const freetpu_block_q4_k_t& blk, float* dst) {
   const float d = fp16_to_fp32_scalar(load_u16_unaligned(&blk.d));
   const float dmin = fp16_to_fp32_scalar(load_u16_unaligned(&blk.dmin));
   const uint8_t* q = blk.qs;
   uint32_t is = 0u;
-  for (uint32_t j = 0u; j < OB_QK_K; j += 64u) {
+  for (uint32_t j = 0u; j < FREETPU_QK_K; j += 64u) {
     uint8_t sc1 = 0u, m1_u = 0u, sc2 = 0u, m2_u = 0u;
     get_scale_min_k4(is + 0u, blk.scales, &sc1, &m1_u);
     get_scale_min_k4(is + 1u, blk.scales, &sc2, &m2_u);
@@ -150,13 +150,13 @@ void dequant_block_q4_k_scalar(const ob_block_q4_k_t& blk, float* dst) {
   }
 }
 
-void dequant_block_q6_k_scalar(const ob_block_q6_k_t& blk, float* dst) {
+void dequant_block_q6_k_scalar(const freetpu_block_q6_k_t& blk, float* dst) {
   const float d = fp16_to_fp32_scalar(load_u16_unaligned(&blk.d));
   const uint8_t* ql = blk.ql;
   const uint8_t* qh = blk.qh;
   const int8_t* sc = blk.scales;
   float* y = dst;
-  for (uint32_t n = 0u; n < OB_QK_K; n += 128u) {
+  for (uint32_t n = 0u; n < FREETPU_QK_K; n += 128u) {
     for (uint32_t l = 0u; l < 32u; ++l) {
       const uint32_t is = l / 16u;
       const int8_t q1 = static_cast<int8_t>(
@@ -179,9 +179,9 @@ void dequant_block_q6_k_scalar(const ob_block_q6_k_t& blk, float* dst) {
   }
 }
 
-void dequant_block_iq4_nl_scalar(const ob_block_iq4_nl_t& blk, float* dst) {
+void dequant_block_iq4_nl_scalar(const freetpu_block_iq4_nl_t& blk, float* dst) {
   const float d = fp16_to_fp32_scalar(load_u16_unaligned(&blk.d));
-  constexpr uint32_t kHalf = OB_QK4_NL / 2u;
+  constexpr uint32_t kHalf = FREETPU_QK4_NL / 2u;
   for (uint32_t j = 0u; j < kHalf; ++j) {
     const uint8_t byte = blk.qs[j];
     dst[j] = d * static_cast<float>(kValuesIq4Nl[byte & 0x0Fu]);
@@ -189,12 +189,12 @@ void dequant_block_iq4_nl_scalar(const ob_block_iq4_nl_t& blk, float* dst) {
   }
 }
 
-void dequant_block_iq4_xs_scalar(const ob_block_iq4_xs_t& blk, float* dst) {
+void dequant_block_iq4_xs_scalar(const freetpu_block_iq4_xs_t& blk, float* dst) {
   const float d = fp16_to_fp32_scalar(load_u16_unaligned(&blk.d));
   const uint16_t scales_h = load_u16_unaligned(&blk.scales_h);
   const uint8_t* qs = blk.qs;
   float* y = dst;
-  for (uint32_t ib = 0u; ib < OB_QK_K / 32u; ++ib) {
+  for (uint32_t ib = 0u; ib < FREETPU_QK_K / 32u; ++ib) {
     const int32_t ls = static_cast<int32_t>(
         ((blk.scales_l[ib / 2u] >> (4u * (ib & 1u))) & 0x0Fu) |
         (((scales_h >> (2u * ib)) & 3u) << 4));
@@ -234,13 +234,13 @@ inline void store_u8x16_affine(uint8x16_t q, float32x4_t vd, float32x4_t vm, flo
   vst1q_f32(dst + 12u, vsubq_f32(vmulq_f32(vd, vcvtq_f32_u32(vmovl_high_u16(q16_hi))), vm));
 }
 
-void dequant_block_q8_0_neon(const ob_block_q8_0_t& blk, float* dst) {
+void dequant_block_q8_0_neon(const freetpu_block_q8_0_t& blk, float* dst) {
   const float32x4_t vd = vdupq_n_f32(fp16_to_fp32_fast(load_u16_unaligned(&blk.d)));
   store_s8x16_scaled(vld1q_s8(blk.qs), vd, dst);
   store_s8x16_scaled(vld1q_s8(blk.qs + 16u), vd, dst + 16u);
 }
 
-void dequant_block_q4_0_neon(const ob_block_q4_0_t& blk, float* dst) {
+void dequant_block_q4_0_neon(const freetpu_block_q4_0_t& blk, float* dst) {
   const float32x4_t vd = vdupq_n_f32(fp16_to_fp32_fast(load_u16_unaligned(&blk.d)));
   const uint8x16_t raw = vld1q_u8(blk.qs);
   const int8x16_t v_eight = vdupq_n_s8(8);
@@ -250,13 +250,13 @@ void dequant_block_q4_0_neon(const ob_block_q4_0_t& blk, float* dst) {
   store_s8x16_scaled(q_hi, vd, dst + 16u);
 }
 
-void dequant_block_q4_k_neon(const ob_block_q4_k_t& blk, float* dst) {
+void dequant_block_q4_k_neon(const freetpu_block_q4_k_t& blk, float* dst) {
   const float d = fp16_to_fp32_fast(load_u16_unaligned(&blk.d));
   const float dmin = fp16_to_fp32_fast(load_u16_unaligned(&blk.dmin));
   const uint8x16_t v_mask = vdupq_n_u8(0x0Fu);
   const uint8_t* q = blk.qs;
   uint32_t is = 0u;
-  for (uint32_t j = 0u; j < OB_QK_K; j += 64u) {
+  for (uint32_t j = 0u; j < FREETPU_QK_K; j += 64u) {
     uint8_t sc1 = 0u, m1_u = 0u, sc2 = 0u, m2_u = 0u;
     get_scale_min_k4(is + 0u, blk.scales, &sc1, &m1_u);
     get_scale_min_k4(is + 1u, blk.scales, &sc2, &m2_u);
@@ -277,7 +277,7 @@ void dequant_block_q4_k_neon(const ob_block_q4_k_t& blk, float* dst) {
   }
 }
 
-void dequant_block_q6_k_neon(const ob_block_q6_k_t& blk, float* dst) {
+void dequant_block_q6_k_neon(const freetpu_block_q6_k_t& blk, float* dst) {
   const float d = fp16_to_fp32_fast(load_u16_unaligned(&blk.d));
   const uint8x16_t v_0f = vdupq_n_u8(0x0Fu);
   const uint8x16_t v_03 = vdupq_n_u8(0x03u);
@@ -288,7 +288,7 @@ void dequant_block_q6_k_neon(const ob_block_q6_k_t& blk, float* dst) {
   const int8_t* sc = blk.scales;
   float* y = dst;
 
-  for (uint32_t n = 0u; n < OB_QK_K; n += 128u) {
+  for (uint32_t n = 0u; n < FREETPU_QK_K; n += 128u) {
     for (uint32_t is = 0u; is < 2u; ++is) {
       const uint32_t loff = is * 16u;
       const uint8x16_t ql0 = vld1q_u8(ql + loff);
@@ -322,7 +322,7 @@ void dequant_block_q6_k_neon(const ob_block_q6_k_t& blk, float* dst) {
   }
 }
 
-void dequant_block_iq4_nl_neon(const ob_block_iq4_nl_t& blk, float* dst) {
+void dequant_block_iq4_nl_neon(const freetpu_block_iq4_nl_t& blk, float* dst) {
   const int8x16_t v_lut = vld1q_s8(kValuesIq4Nl);
   const float32x4_t vd = vdupq_n_f32(fp16_to_fp32_fast(load_u16_unaligned(&blk.d)));
   const uint8x16_t raw = vld1q_u8(blk.qs);
@@ -332,14 +332,14 @@ void dequant_block_iq4_nl_neon(const ob_block_iq4_nl_t& blk, float* dst) {
   store_s8x16_scaled(q_hi, vd, dst + 16u);
 }
 
-void dequant_block_iq4_xs_neon(const ob_block_iq4_xs_t& blk, float* dst) {
+void dequant_block_iq4_xs_neon(const freetpu_block_iq4_xs_t& blk, float* dst) {
   const int8x16_t v_lut = vld1q_s8(kValuesIq4Nl);
   const uint8x16_t v_mask = vdupq_n_u8(0x0Fu);
   const float d = fp16_to_fp32_fast(load_u16_unaligned(&blk.d));
   const uint16_t scales_h = load_u16_unaligned(&blk.scales_h);
   const uint8_t* qs = blk.qs;
   float* y = dst;
-  for (uint32_t ib = 0u; ib < OB_QK_K / 32u; ++ib) {
+  for (uint32_t ib = 0u; ib < FREETPU_QK_K / 32u; ++ib) {
     const int32_t ls = static_cast<int32_t>(
         ((blk.scales_l[ib / 2u] >> (4u * (ib & 1u))) & 0x0Fu) |
         (((scales_h >> (2u * ib)) & 3u) << 4));
@@ -356,68 +356,68 @@ void dequant_block_iq4_xs_neon(const ob_block_iq4_xs_t& blk, float* dst) {
 
 #endif  // __ARM_NEON && __aarch64__
 
-void dequant_block_fast(ob_quant_type_t type, const uint8_t* blk_ptr, float* dst) {
+void dequant_block_fast(freetpu_quant_type_t type, const uint8_t* blk_ptr, float* dst) {
 #if defined(__ARM_NEON) && defined(__aarch64__)
   switch (type) {
-    case OB_QUANT_Q8_0:
-      dequant_block_q8_0_neon(*reinterpret_cast<const ob_block_q8_0_t*>(blk_ptr), dst);
+    case FREETPU_QUANT_Q8_0:
+      dequant_block_q8_0_neon(*reinterpret_cast<const freetpu_block_q8_0_t*>(blk_ptr), dst);
       return;
-    case OB_QUANT_Q4_0:
-      dequant_block_q4_0_neon(*reinterpret_cast<const ob_block_q4_0_t*>(blk_ptr), dst);
+    case FREETPU_QUANT_Q4_0:
+      dequant_block_q4_0_neon(*reinterpret_cast<const freetpu_block_q4_0_t*>(blk_ptr), dst);
       return;
-    case OB_QUANT_Q4_K:
-      dequant_block_q4_k_neon(*reinterpret_cast<const ob_block_q4_k_t*>(blk_ptr), dst);
+    case FREETPU_QUANT_Q4_K:
+      dequant_block_q4_k_neon(*reinterpret_cast<const freetpu_block_q4_k_t*>(blk_ptr), dst);
       return;
-    case OB_QUANT_Q6_K:
-      dequant_block_q6_k_neon(*reinterpret_cast<const ob_block_q6_k_t*>(blk_ptr), dst);
+    case FREETPU_QUANT_Q6_K:
+      dequant_block_q6_k_neon(*reinterpret_cast<const freetpu_block_q6_k_t*>(blk_ptr), dst);
       return;
-    case OB_QUANT_IQ4_NL:
-      dequant_block_iq4_nl_neon(*reinterpret_cast<const ob_block_iq4_nl_t*>(blk_ptr), dst);
+    case FREETPU_QUANT_IQ4_NL:
+      dequant_block_iq4_nl_neon(*reinterpret_cast<const freetpu_block_iq4_nl_t*>(blk_ptr), dst);
       return;
-    case OB_QUANT_IQ4_XS:
-      dequant_block_iq4_xs_neon(*reinterpret_cast<const ob_block_iq4_xs_t*>(blk_ptr), dst);
+    case FREETPU_QUANT_IQ4_XS:
+      dequant_block_iq4_xs_neon(*reinterpret_cast<const freetpu_block_iq4_xs_t*>(blk_ptr), dst);
       return;
   }
 #else
   switch (type) {
-    case OB_QUANT_Q8_0:
-      dequant_block_q8_0_scalar(*reinterpret_cast<const ob_block_q8_0_t*>(blk_ptr), dst);
+    case FREETPU_QUANT_Q8_0:
+      dequant_block_q8_0_scalar(*reinterpret_cast<const freetpu_block_q8_0_t*>(blk_ptr), dst);
       return;
-    case OB_QUANT_Q4_0:
-      dequant_block_q4_0_scalar(*reinterpret_cast<const ob_block_q4_0_t*>(blk_ptr), dst);
+    case FREETPU_QUANT_Q4_0:
+      dequant_block_q4_0_scalar(*reinterpret_cast<const freetpu_block_q4_0_t*>(blk_ptr), dst);
       return;
-    case OB_QUANT_Q4_K:
-      dequant_block_q4_k_scalar(*reinterpret_cast<const ob_block_q4_k_t*>(blk_ptr), dst);
+    case FREETPU_QUANT_Q4_K:
+      dequant_block_q4_k_scalar(*reinterpret_cast<const freetpu_block_q4_k_t*>(blk_ptr), dst);
       return;
-    case OB_QUANT_Q6_K:
-      dequant_block_q6_k_scalar(*reinterpret_cast<const ob_block_q6_k_t*>(blk_ptr), dst);
+    case FREETPU_QUANT_Q6_K:
+      dequant_block_q6_k_scalar(*reinterpret_cast<const freetpu_block_q6_k_t*>(blk_ptr), dst);
       return;
-    case OB_QUANT_IQ4_NL:
-      dequant_block_iq4_nl_scalar(*reinterpret_cast<const ob_block_iq4_nl_t*>(blk_ptr), dst);
+    case FREETPU_QUANT_IQ4_NL:
+      dequant_block_iq4_nl_scalar(*reinterpret_cast<const freetpu_block_iq4_nl_t*>(blk_ptr), dst);
       return;
-    case OB_QUANT_IQ4_XS:
-      dequant_block_iq4_xs_scalar(*reinterpret_cast<const ob_block_iq4_xs_t*>(blk_ptr), dst);
+    case FREETPU_QUANT_IQ4_XS:
+      dequant_block_iq4_xs_scalar(*reinterpret_cast<const freetpu_block_iq4_xs_t*>(blk_ptr), dst);
       return;
   }
 #endif
 }
 
 // Extract a single element `rem` (0 <= rem < qk) from one quantized block.
-inline float extract_block_elem(ob_quant_type_t type, const uint8_t* blk_ptr, uint32_t rem) {
+inline float extract_block_elem(freetpu_quant_type_t type, const uint8_t* blk_ptr, uint32_t rem) {
   switch (type) {
-    case OB_QUANT_Q8_0: {
-      const auto& blk = *reinterpret_cast<const ob_block_q8_0_t*>(blk_ptr);
+    case FREETPU_QUANT_Q8_0: {
+      const auto& blk = *reinterpret_cast<const freetpu_block_q8_0_t*>(blk_ptr);
       return fp16_to_fp32_fast(load_u16_unaligned(&blk.d)) * static_cast<float>(blk.qs[rem]);
     }
-    case OB_QUANT_Q4_0: {
-      const auto& blk = *reinterpret_cast<const ob_block_q4_0_t*>(blk_ptr);
+    case FREETPU_QUANT_Q4_0: {
+      const auto& blk = *reinterpret_cast<const freetpu_block_q4_0_t*>(blk_ptr);
       const float d = fp16_to_fp32_fast(load_u16_unaligned(&blk.d));
       const uint8_t byte = blk.qs[rem & 15u];
       const int32_t q = static_cast<int32_t>((rem < 16u) ? (byte & 0x0Fu) : (byte >> 4)) - 8;
       return d * static_cast<float>(q);
     }
-    case OB_QUANT_Q4_K: {
-      const auto& blk = *reinterpret_cast<const ob_block_q4_k_t*>(blk_ptr);
+    case FREETPU_QUANT_Q4_K: {
+      const auto& blk = *reinterpret_cast<const freetpu_block_q4_k_t*>(blk_ptr);
       const float d = fp16_to_fp32_fast(load_u16_unaligned(&blk.d));
       const float dmin = fp16_to_fp32_fast(load_u16_unaligned(&blk.dmin));
       const uint32_t g = rem >> 6;
@@ -430,8 +430,8 @@ inline float extract_block_elem(ob_quant_type_t type, const uint8_t* blk_ptr, ui
       return (d * static_cast<float>(sc)) * static_cast<float>(qval) -
              (dmin * static_cast<float>(m));
     }
-    case OB_QUANT_Q6_K: {
-      const auto& blk = *reinterpret_cast<const ob_block_q6_k_t*>(blk_ptr);
+    case FREETPU_QUANT_Q6_K: {
+      const auto& blk = *reinterpret_cast<const freetpu_block_q6_k_t*>(blk_ptr);
       const float d = fp16_to_fp32_fast(load_u16_unaligned(&blk.d));
       const uint32_t half = rem >> 7;
       const uint32_t in128 = rem & 127u;
@@ -450,15 +450,15 @@ inline float extract_block_elem(ob_quant_type_t type, const uint8_t* blk_ptr, ui
       const int32_t q = static_cast<int32_t>(low4 | (hi2 << 4)) - 32;
       return (d * static_cast<float>(sc[is + quad * 2u])) * static_cast<float>(q);
     }
-    case OB_QUANT_IQ4_NL: {
-      const auto& blk = *reinterpret_cast<const ob_block_iq4_nl_t*>(blk_ptr);
+    case FREETPU_QUANT_IQ4_NL: {
+      const auto& blk = *reinterpret_cast<const freetpu_block_iq4_nl_t*>(blk_ptr);
       const float d = fp16_to_fp32_fast(load_u16_unaligned(&blk.d));
       const uint8_t byte = blk.qs[rem & 15u];
       const uint32_t idx = (rem < 16u) ? (byte & 0x0Fu) : (byte >> 4);
       return d * static_cast<float>(kValuesIq4Nl[idx]);
     }
-    case OB_QUANT_IQ4_XS: {
-      const auto& blk = *reinterpret_cast<const ob_block_iq4_xs_t*>(blk_ptr);
+    case FREETPU_QUANT_IQ4_XS: {
+      const auto& blk = *reinterpret_cast<const freetpu_block_iq4_xs_t*>(blk_ptr);
       const float d = fp16_to_fp32_fast(load_u16_unaligned(&blk.d));
       const uint16_t scales_h = load_u16_unaligned(&blk.scales_h);
       const uint32_t ib = rem >> 5;
@@ -509,7 +509,7 @@ inline float dot_f32_row(const float* a, const float* w, uint32_t len) {
 
 // Algebraic dmin-factored Q4_K dot product:
 //   sum(a_i * (d1 * q_i - m1)) = d1 * sum(a_i * q_i) - m1 * sum(a_i)
-float dot_q4_k_blocks(const float* a, const ob_block_q4_k_t* blocks, uint32_t nb) {
+float dot_q4_k_blocks(const float* a, const freetpu_block_q4_k_t* blocks, uint32_t nb) {
 #if defined(__ARM_NEON) && defined(__aarch64__)
   const uint8x16_t v_mask = vdupq_n_u8(0x0Fu);
   float32x4_t acc0 = vdupq_n_f32(0.0f);
@@ -518,9 +518,9 @@ float dot_q4_k_blocks(const float* a, const ob_block_q4_k_t* blocks, uint32_t nb
     const float d = fp16_to_fp32_fast(load_u16_unaligned(&blocks[bi].d));
     const float dmin = fp16_to_fp32_fast(load_u16_unaligned(&blocks[bi].dmin));
     const uint8_t* q = blocks[bi].qs;
-    const float* ap = a + static_cast<size_t>(bi) * OB_QK_K;
+    const float* ap = a + static_cast<size_t>(bi) * FREETPU_QK_K;
     uint32_t is = 0u;
-    for (uint32_t j = 0u; j < OB_QK_K; j += 64u) {
+    for (uint32_t j = 0u; j < FREETPU_QK_K; j += 64u) {
       uint8_t sc1 = 0u, m1_u = 0u, sc2 = 0u, m2_u = 0u;
       get_scale_min_k4(is + 0u, blocks[bi].scales, &sc1, &m1_u);
       get_scale_min_k4(is + 1u, blocks[bi].scales, &sc2, &m2_u);
@@ -607,9 +607,9 @@ float dot_q4_k_blocks(const float* a, const ob_block_q4_k_t* blocks, uint32_t nb
     const double d = static_cast<double>(fp16_to_fp32_scalar(load_u16_unaligned(&blocks[bi].d)));
     const double dmin = static_cast<double>(fp16_to_fp32_scalar(load_u16_unaligned(&blocks[bi].dmin)));
     const uint8_t* q = blocks[bi].qs;
-    const float* ap = a + static_cast<size_t>(bi) * OB_QK_K;
+    const float* ap = a + static_cast<size_t>(bi) * FREETPU_QK_K;
     uint32_t is = 0u;
-    for (uint32_t j = 0u; j < OB_QK_K; j += 64u) {
+    for (uint32_t j = 0u; j < FREETPU_QK_K; j += 64u) {
       uint8_t sc1 = 0u, m1_u = 0u, sc2 = 0u, m2_u = 0u;
       get_scale_min_k4(is + 0u, blocks[bi].scales, &sc1, &m1_u);
       get_scale_min_k4(is + 1u, blocks[bi].scales, &sc2, &m2_u);
@@ -633,7 +633,7 @@ float dot_q4_k_blocks(const float* a, const ob_block_q4_k_t* blocks, uint32_t nb
 #endif
 }
 
-float dot_iq4_nl_blocks(const float* a, const ob_block_iq4_nl_t* blocks, uint32_t nb) {
+float dot_iq4_nl_blocks(const float* a, const freetpu_block_iq4_nl_t* blocks, uint32_t nb) {
 #if defined(__ARM_NEON) && defined(__aarch64__)
   const int8x16_t v_lut = vld1q_s8(kValuesIq4Nl);
   const uint8x16_t v_mask = vdupq_n_u8(0x0Fu);
@@ -641,7 +641,7 @@ float dot_iq4_nl_blocks(const float* a, const ob_block_iq4_nl_t* blocks, uint32_
   float32x4_t acc1 = vdupq_n_f32(0.0f);
   for (uint32_t bi = 0u; bi < nb; ++bi) {
     const float32x4_t vd = vdupq_n_f32(fp16_to_fp32_fast(load_u16_unaligned(&blocks[bi].d)));
-    const float* ap = a + static_cast<size_t>(bi) * OB_QK4_NL;
+    const float* ap = a + static_cast<size_t>(bi) * FREETPU_QK4_NL;
     const uint8x16_t raw = vld1q_u8(blocks[bi].qs);
     const int8x16_t lo8 = vqtbl1q_s8(v_lut, vandq_u8(raw, v_mask));
     const int8x16_t hi8 = vqtbl1q_s8(v_lut, vshrq_n_u8(raw, 4));
@@ -666,7 +666,7 @@ float dot_iq4_nl_blocks(const float* a, const ob_block_iq4_nl_t* blocks, uint32_
   for (uint32_t bi = 0u; bi < nb; ++bi) {
     const double d = static_cast<double>(fp16_to_fp32_scalar(load_u16_unaligned(&blocks[bi].d)));
     const uint8_t* qs = blocks[bi].qs;
-    const float* ap = a + static_cast<size_t>(bi) * OB_QK4_NL;
+    const float* ap = a + static_cast<size_t>(bi) * FREETPU_QK4_NL;
     double bsum = 0.0;
     for (uint32_t j = 0u; j < 16u; ++j) {
       const uint8_t byte = qs[j];
@@ -683,7 +683,7 @@ float dot_iq4_nl_blocks(const float* a, const ob_block_iq4_nl_t* blocks, uint32_
 // Requantization helper range (supports all 6 formats + Q4_K dmin centering)
 // =========================================================================
 
-void requant_rows_range(ob_quant_type_t type,
+void requant_rows_range(freetpu_quant_type_t type,
                         const void* b_nk,
                         uint32_t k_dim,
                         uint32_t n0,
@@ -697,13 +697,13 @@ void requant_rows_range(ob_quant_type_t type,
                         float* out_row_offset,
                         RowNormStats* out_stats,
                         std::atomic<bool>* any_nonzero_offset) {
-  const uint32_t qk = ob_quant_block_elements(type);
-  const size_t blk_sz = ob_quant_block_bytes(type);
+  const uint32_t qk = freetpu_quant_block_elements(type);
+  const size_t blk_sz = freetpu_quant_block_bytes(type);
   const uint32_t nb_k = k_dim / qk;
 
   // Zero-conversion fast path for single 32-element block symmetric formats (Q8_0, Q4_0, IQ4_NL).
   if (tk == 32u && (k0 % 32u) == 0u &&
-      (type == OB_QUANT_Q8_0 || type == OB_QUANT_Q4_0 || type == OB_QUANT_IQ4_NL)) {
+      (type == FREETPU_QUANT_Q8_0 || type == FREETPU_QUANT_Q4_0 || type == FREETPU_QUANT_IQ4_NL)) {
     const uint32_t blk0 = k0 / 32u;
 #if defined(__ARM_NEON) && defined(__aarch64__)
     const uint8x16_t v_mask = vdupq_n_u8(0x0Fu);
@@ -714,12 +714,12 @@ void requant_rows_range(ob_quant_type_t type,
       const uint8_t* bp = static_cast<const uint8_t*>(b_nk) +
                           (static_cast<size_t>(n0 + ni) * nb_k + blk0) * blk_sz;
       int8_t* bq_row = out_bq_base + static_cast<size_t>(ni) * hw_k;
-      if (type == OB_QUANT_Q8_0) {
-        const auto& blk = *reinterpret_cast<const ob_block_q8_0_t*>(bp);
+      if (type == FREETPU_QUANT_Q8_0) {
+        const auto& blk = *reinterpret_cast<const freetpu_block_q8_0_t*>(bp);
         out_sb_base[ni] = fp16_to_fp32_fast(load_u16_unaligned(&blk.d));
         std::memcpy(bq_row, blk.qs, 32u);
-      } else if (type == OB_QUANT_Q4_0) {
-        const auto& blk = *reinterpret_cast<const ob_block_q4_0_t*>(bp);
+      } else if (type == FREETPU_QUANT_Q4_0) {
+        const auto& blk = *reinterpret_cast<const freetpu_block_q4_0_t*>(bp);
         out_sb_base[ni] = fp16_to_fp32_fast(load_u16_unaligned(&blk.d));
 #if defined(__ARM_NEON) && defined(__aarch64__)
         const uint8x16_t raw = vld1q_u8(blk.qs);
@@ -733,7 +733,7 @@ void requant_rows_range(ob_quant_type_t type,
         }
 #endif
       } else {
-        const auto& blk = *reinterpret_cast<const ob_block_iq4_nl_t*>(bp);
+        const auto& blk = *reinterpret_cast<const freetpu_block_iq4_nl_t*>(bp);
         out_sb_base[ni] = fp16_to_fp32_fast(load_u16_unaligned(&blk.d));
 #if defined(__ARM_NEON) && defined(__aarch64__)
         const uint8x16_t raw = vld1q_u8(blk.qs);
@@ -762,7 +762,7 @@ void requant_rows_range(ob_quant_type_t type,
     wrow = heap_wrow.data();
   }
 
-  const bool center_q4_k = (type == OB_QUANT_Q4_K && out_row_offset != nullptr);
+  const bool center_q4_k = (type == FREETPU_QUANT_Q4_K && out_row_offset != nullptr);
   bool local_nonzero_offset = false;
 
   for (uint32_t ni = ni_start; ni < ni_end; ++ni) {
@@ -911,7 +911,7 @@ float fp16_to_fp32_scalar(uint16_t h) {
   return out;
 }
 
-void get_scale_min_k4(uint32_t j, const uint8_t scales[OB_K_SCALE_SIZE],
+void get_scale_min_k4(uint32_t j, const uint8_t scales[FREETPU_K_SCALE_SIZE],
                       uint8_t* out_sc, uint8_t* out_m) {
   if (j < 4u) {
     *out_sc = static_cast<uint8_t>(scales[j] & 63u);
@@ -958,12 +958,12 @@ RowNormStats compute_row_norm_stats(const int8_t* row, uint32_t len) {
   return st;
 }
 
-void dequant_row_scalar_f32(ob_quant_type_t type,
+void dequant_row_scalar_f32(freetpu_quant_type_t type,
                             const void* row_blocks,
                             uint32_t k_dim,
                             float* dst_f32) {
-  const uint32_t qk = ob_quant_block_elements(type);
-  const size_t blk_sz = ob_quant_block_bytes(type);
+  const uint32_t qk = freetpu_quant_block_elements(type);
+  const size_t blk_sz = freetpu_quant_block_bytes(type);
   if (qk == 0u || blk_sz == 0u || !row_blocks || !dst_f32 || (k_dim % qk) != 0u) {
     return;
   }
@@ -973,34 +973,34 @@ void dequant_row_scalar_f32(ob_quant_type_t type,
     const uint8_t* bp = p + static_cast<size_t>(bi) * blk_sz;
     float* out = dst_f32 + static_cast<size_t>(bi) * qk;
     switch (type) {
-      case OB_QUANT_Q8_0:
-        dequant_block_q8_0_scalar(*reinterpret_cast<const ob_block_q8_0_t*>(bp), out);
+      case FREETPU_QUANT_Q8_0:
+        dequant_block_q8_0_scalar(*reinterpret_cast<const freetpu_block_q8_0_t*>(bp), out);
         break;
-      case OB_QUANT_Q4_0:
-        dequant_block_q4_0_scalar(*reinterpret_cast<const ob_block_q4_0_t*>(bp), out);
+      case FREETPU_QUANT_Q4_0:
+        dequant_block_q4_0_scalar(*reinterpret_cast<const freetpu_block_q4_0_t*>(bp), out);
         break;
-      case OB_QUANT_Q4_K:
-        dequant_block_q4_k_scalar(*reinterpret_cast<const ob_block_q4_k_t*>(bp), out);
+      case FREETPU_QUANT_Q4_K:
+        dequant_block_q4_k_scalar(*reinterpret_cast<const freetpu_block_q4_k_t*>(bp), out);
         break;
-      case OB_QUANT_Q6_K:
-        dequant_block_q6_k_scalar(*reinterpret_cast<const ob_block_q6_k_t*>(bp), out);
+      case FREETPU_QUANT_Q6_K:
+        dequant_block_q6_k_scalar(*reinterpret_cast<const freetpu_block_q6_k_t*>(bp), out);
         break;
-      case OB_QUANT_IQ4_NL:
-        dequant_block_iq4_nl_scalar(*reinterpret_cast<const ob_block_iq4_nl_t*>(bp), out);
+      case FREETPU_QUANT_IQ4_NL:
+        dequant_block_iq4_nl_scalar(*reinterpret_cast<const freetpu_block_iq4_nl_t*>(bp), out);
         break;
-      case OB_QUANT_IQ4_XS:
-        dequant_block_iq4_xs_scalar(*reinterpret_cast<const ob_block_iq4_xs_t*>(bp), out);
+      case FREETPU_QUANT_IQ4_XS:
+        dequant_block_iq4_xs_scalar(*reinterpret_cast<const freetpu_block_iq4_xs_t*>(bp), out);
         break;
     }
   }
 }
 
-void dequant_row_f32(ob_quant_type_t type,
+void dequant_row_f32(freetpu_quant_type_t type,
                      const void* row_blocks,
                      uint32_t k_dim,
                      float* dst_f32) {
-  const uint32_t qk = ob_quant_block_elements(type);
-  const size_t blk_sz = ob_quant_block_bytes(type);
+  const uint32_t qk = freetpu_quant_block_elements(type);
+  const size_t blk_sz = freetpu_quant_block_bytes(type);
   if (qk == 0u || blk_sz == 0u || !row_blocks || !dst_f32 || (k_dim % qk) != 0u) {
     return;
   }
@@ -1012,15 +1012,15 @@ void dequant_row_f32(ob_quant_type_t type,
   }
 }
 
-void dequant_row_slice_f32(ob_quant_type_t type,
+void dequant_row_slice_f32(freetpu_quant_type_t type,
                            const void* b_nk,
                            uint32_t k_dim,
                            uint32_t row_idx,
                            uint32_t k0,
                            uint32_t tk,
                            float* dst_f32) {
-  const uint32_t qk = ob_quant_block_elements(type);
-  const size_t blk_sz = ob_quant_block_bytes(type);
+  const uint32_t qk = freetpu_quant_block_elements(type);
+  const size_t blk_sz = freetpu_quant_block_bytes(type);
   if (qk == 0u || blk_sz == 0u || tk == 0u || !b_nk || !dst_f32 || (k_dim % qk) != 0u) {
     return;
   }
@@ -1039,7 +1039,7 @@ void dequant_row_slice_f32(ob_quant_type_t type,
   }
 
   // Sub-superblock slicing (e.g. tk=64 inside a 256-element Q4_K/Q6_K/IQ4_XS block).
-  float tmp[OB_QK_K];
+  float tmp[FREETPU_QK_K];
   const uint32_t blk_start = k0 / qk;
   const uint32_t blk_end = (k0 + tk + qk - 1u) / qk;
   uint32_t out_off = 0u;
@@ -1054,15 +1054,15 @@ void dequant_row_slice_f32(ob_quant_type_t type,
   }
 }
 
-void extract_column_f32(ob_quant_type_t type,
+void extract_column_f32(freetpu_quant_type_t type,
                         const void* b_nk,
                         uint32_t k_dim,
                         uint32_t n0,
                         uint32_t tn,
                         uint32_t abs_k,
                         float* dst_col) {
-  const uint32_t qk = ob_quant_block_elements(type);
-  const size_t blk_sz = ob_quant_block_bytes(type);
+  const uint32_t qk = freetpu_quant_block_elements(type);
+  const size_t blk_sz = freetpu_quant_block_bytes(type);
   if (qk == 0u || blk_sz == 0u || tn == 0u || !b_nk || !dst_col || (k_dim % qk) != 0u ||
       abs_k >= k_dim) {
     return;
@@ -1076,13 +1076,13 @@ void extract_column_f32(ob_quant_type_t type,
                             static_cast<size_t>(b_idx) * blk_sz;
 
 #if defined(__ARM_NEON) && defined(__aarch64__)
-  if (type == OB_QUANT_Q8_0) {
+  if (type == FREETPU_QUANT_Q8_0) {
     uint32_t ni = 0u;
     for (; ni + 4u <= tn; ni += 4u) {
-      const auto& b0 = *reinterpret_cast<const ob_block_q8_0_t*>(col_base + static_cast<size_t>(ni + 0u) * row_stride);
-      const auto& b1 = *reinterpret_cast<const ob_block_q8_0_t*>(col_base + static_cast<size_t>(ni + 1u) * row_stride);
-      const auto& b2 = *reinterpret_cast<const ob_block_q8_0_t*>(col_base + static_cast<size_t>(ni + 2u) * row_stride);
-      const auto& b3 = *reinterpret_cast<const ob_block_q8_0_t*>(col_base + static_cast<size_t>(ni + 3u) * row_stride);
+      const auto& b0 = *reinterpret_cast<const freetpu_block_q8_0_t*>(col_base + static_cast<size_t>(ni + 0u) * row_stride);
+      const auto& b1 = *reinterpret_cast<const freetpu_block_q8_0_t*>(col_base + static_cast<size_t>(ni + 1u) * row_stride);
+      const auto& b2 = *reinterpret_cast<const freetpu_block_q8_0_t*>(col_base + static_cast<size_t>(ni + 2u) * row_stride);
+      const auto& b3 = *reinterpret_cast<const freetpu_block_q8_0_t*>(col_base + static_cast<size_t>(ni + 3u) * row_stride);
       const uint16_t dh[4] = {
           load_u16_unaligned(&b0.d), load_u16_unaligned(&b1.d),
           load_u16_unaligned(&b2.d), load_u16_unaligned(&b3.d)
@@ -1097,7 +1097,7 @@ void extract_column_f32(ob_quant_type_t type,
     }
     return;
   }
-  if (type == OB_QUANT_Q4_0 || type == OB_QUANT_IQ4_NL) {
+  if (type == FREETPU_QUANT_Q4_0 || type == FREETPU_QUANT_IQ4_NL) {
     const bool hi_nib = (rem >= 16u);
     const uint32_t byte_idx = rem & 15u;
     uint32_t ni = 0u;
@@ -1115,7 +1115,7 @@ void extract_column_f32(ob_quant_type_t type,
       const uint32_t n2_v = hi_nib ? (p2[2u + byte_idx] >> 4) : (p2[2u + byte_idx] & 0x0Fu);
       const uint32_t n3_v = hi_nib ? (p3[2u + byte_idx] >> 4) : (p3[2u + byte_idx] & 0x0Fu);
       int32_t qv[4];
-      if (type == OB_QUANT_Q4_0) {
+      if (type == FREETPU_QUANT_Q4_0) {
         qv[0] = static_cast<int32_t>(n0_v) - 8;
         qv[1] = static_cast<int32_t>(n1_v) - 8;
         qv[2] = static_cast<int32_t>(n2_v) - 8;
@@ -1142,14 +1142,14 @@ void extract_column_f32(ob_quant_type_t type,
   }
 }
 
-float row_max_abs_f32(ob_quant_type_t type,
+float row_max_abs_f32(freetpu_quant_type_t type,
                       const void* b_nk,
                       uint32_t k_dim,
                       uint32_t row_idx,
                       uint32_t k0,
                       uint32_t tk) {
-  const uint32_t qk = ob_quant_block_elements(type);
-  const size_t blk_sz = ob_quant_block_bytes(type);
+  const uint32_t qk = freetpu_quant_block_elements(type);
+  const size_t blk_sz = freetpu_quant_block_bytes(type);
   if (qk == 0u || blk_sz == 0u || tk == 0u || !b_nk || (k_dim % qk) != 0u) {
     return 0.0f;
   }
@@ -1161,7 +1161,7 @@ float row_max_abs_f32(ob_quant_type_t type,
   if ((k0 % qk) == 0u && (tk % qk) == 0u) {
     const uint32_t blk0 = k0 / qk;
     const uint32_t blk_cnt = tk / qk;
-    float tmp[OB_QK_K];
+    float tmp[FREETPU_QK_K];
     for (uint32_t bi = 0u; bi < blk_cnt; ++bi) {
       dequant_block_fast(type, row_base + static_cast<size_t>(blk0 + bi) * blk_sz, tmp);
       uint32_t j = 0u;
@@ -1199,25 +1199,25 @@ float row_max_abs_f32(ob_quant_type_t type,
   return rm;
 }
 
-float dot_row_f32(ob_quant_type_t type,
+float dot_row_f32(freetpu_quant_type_t type,
                   const float* a_row,
                   const void* b_row,
                   uint32_t k_dim) {
-  const uint32_t qk = ob_quant_block_elements(type);
-  const size_t blk_sz = ob_quant_block_bytes(type);
+  const uint32_t qk = freetpu_quant_block_elements(type);
+  const size_t blk_sz = freetpu_quant_block_bytes(type);
   if (qk == 0u || blk_sz == 0u || !a_row || !b_row || (k_dim % qk) != 0u) {
     return 0.0f;
   }
   const uint32_t nb = k_dim / qk;
-  if (type == OB_QUANT_Q4_K) {
-    return dot_q4_k_blocks(a_row, static_cast<const ob_block_q4_k_t*>(b_row), nb);
+  if (type == FREETPU_QUANT_Q4_K) {
+    return dot_q4_k_blocks(a_row, static_cast<const freetpu_block_q4_k_t*>(b_row), nb);
   }
-  if (type == OB_QUANT_IQ4_NL) {
-    return dot_iq4_nl_blocks(a_row, static_cast<const ob_block_iq4_nl_t*>(b_row), nb);
+  if (type == FREETPU_QUANT_IQ4_NL) {
+    return dot_iq4_nl_blocks(a_row, static_cast<const freetpu_block_iq4_nl_t*>(b_row), nb);
   }
 
   // Block-buffered NEON/scalar dot for Q8_0, Q4_0, Q6_K, IQ4_XS (stays in L1).
-  float tmp[OB_QK_K];
+  float tmp[FREETPU_QK_K];
   const uint8_t* bp = static_cast<const uint8_t*>(b_row);
   double acc = 0.0;
   for (uint32_t bi = 0u; bi < nb; ++bi) {
@@ -1227,7 +1227,7 @@ float dot_row_f32(ob_quant_type_t type,
   return static_cast<float>(acc);
 }
 
-void cpu_matmul_f32_tile(ob_quant_type_t type,
+void cpu_matmul_f32_tile(freetpu_quant_type_t type,
                          const float* a_mk,
                          const void* b_nk,
                          float* c_mn,
@@ -1239,8 +1239,8 @@ void cpu_matmul_f32_tile(ob_quant_type_t type,
                          uint32_t tk,
                          uint32_t n0,
                          uint32_t tn) {
-  const uint32_t qk = ob_quant_block_elements(type);
-  const size_t blk_sz = ob_quant_block_bytes(type);
+  const uint32_t qk = freetpu_quant_block_elements(type);
+  const size_t blk_sz = freetpu_quant_block_bytes(type);
   if (qk == 0u || blk_sz == 0u || !a_mk || !b_nk || !c_mn || (k_dim % qk) != 0u) {
     return;
   }
@@ -1277,7 +1277,7 @@ void cpu_matmul_f32_tile(ob_quant_type_t type,
   }
 }
 
-bool requant_rows(ob_quant_type_t type,
+bool requant_rows(freetpu_quant_type_t type,
                   const void* b_nk,
                   uint32_t k_dim,
                   uint32_t n0,
@@ -1310,52 +1310,52 @@ bool requant_rows(ob_quant_type_t type,
 
 extern "C" {
 
-uint32_t ob_quant_block_elements(ob_quant_type_t type) {
+uint32_t freetpu_quant_block_elements(freetpu_quant_type_t type) {
   switch (type) {
-    case OB_QUANT_Q8_0:   return OB_QK8_0;
-    case OB_QUANT_Q4_0:   return OB_QK8_0;
-    case OB_QUANT_Q4_K:   return OB_QK_K;
-    case OB_QUANT_Q6_K:   return OB_QK_K;
-    case OB_QUANT_IQ4_NL: return OB_QK4_NL;
-    case OB_QUANT_IQ4_XS: return OB_QK_K;
+    case FREETPU_QUANT_Q8_0:   return FREETPU_QK8_0;
+    case FREETPU_QUANT_Q4_0:   return FREETPU_QK8_0;
+    case FREETPU_QUANT_Q4_K:   return FREETPU_QK_K;
+    case FREETPU_QUANT_Q6_K:   return FREETPU_QK_K;
+    case FREETPU_QUANT_IQ4_NL: return FREETPU_QK4_NL;
+    case FREETPU_QUANT_IQ4_XS: return FREETPU_QK_K;
     default:              return 0u;
   }
 }
 
-size_t ob_quant_block_bytes(ob_quant_type_t type) {
+size_t freetpu_quant_block_bytes(freetpu_quant_type_t type) {
   switch (type) {
-    case OB_QUANT_Q8_0:   return sizeof(ob_block_q8_0_t);
-    case OB_QUANT_Q4_0:   return sizeof(ob_block_q4_0_t);
-    case OB_QUANT_Q4_K:   return sizeof(ob_block_q4_k_t);
-    case OB_QUANT_Q6_K:   return sizeof(ob_block_q6_k_t);
-    case OB_QUANT_IQ4_NL: return sizeof(ob_block_iq4_nl_t);
-    case OB_QUANT_IQ4_XS: return sizeof(ob_block_iq4_xs_t);
+    case FREETPU_QUANT_Q8_0:   return sizeof(freetpu_block_q8_0_t);
+    case FREETPU_QUANT_Q4_0:   return sizeof(freetpu_block_q4_0_t);
+    case FREETPU_QUANT_Q4_K:   return sizeof(freetpu_block_q4_k_t);
+    case FREETPU_QUANT_Q6_K:   return sizeof(freetpu_block_q6_k_t);
+    case FREETPU_QUANT_IQ4_NL: return sizeof(freetpu_block_iq4_nl_t);
+    case FREETPU_QUANT_IQ4_XS: return sizeof(freetpu_block_iq4_xs_t);
     default:              return 0u;
   }
 }
 
-const char* ob_quant_type_name(ob_quant_type_t type) {
+const char* freetpu_quant_type_name(freetpu_quant_type_t type) {
   switch (type) {
-    case OB_QUANT_Q8_0:   return "Q8_0";
-    case OB_QUANT_Q4_0:   return "Q4_0";
-    case OB_QUANT_Q4_K:   return "Q4_K";
-    case OB_QUANT_Q6_K:   return "Q6_K";
-    case OB_QUANT_IQ4_NL: return "IQ4_NL";
-    case OB_QUANT_IQ4_XS: return "IQ4_XS";
+    case FREETPU_QUANT_Q8_0:   return "Q8_0";
+    case FREETPU_QUANT_Q4_0:   return "Q4_0";
+    case FREETPU_QUANT_Q4_K:   return "Q4_K";
+    case FREETPU_QUANT_Q6_K:   return "Q6_K";
+    case FREETPU_QUANT_IQ4_NL: return "IQ4_NL";
+    case FREETPU_QUANT_IQ4_XS: return "IQ4_XS";
     default:              return "UNKNOWN";
   }
 }
 
-ob_status_t ob_quant_dequantize_row_f32(ob_quant_type_t type,
+freetpu_status_t freetpu_quant_dequantize_row_f32(freetpu_quant_type_t type,
                                         const void* src_blocks,
                                         uint32_t k_dim,
                                         float* dst_f32) {
-  const uint32_t qk = ob_quant_block_elements(type);
+  const uint32_t qk = freetpu_quant_block_elements(type);
   if (qk == 0u || !src_blocks || !dst_f32 || k_dim == 0u || (k_dim % qk) != 0u) {
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
   ob::quant::dequant_row_f32(type, src_blocks, k_dim, dst_f32);
-  return OB_OK;
+  return FREETPU_OK;
 }
 
 }  // extern "C"

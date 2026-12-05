@@ -97,7 +97,7 @@ constexpr uint32_t select_tree_select_count(uint32_t bits) {
                          : static_cast<uint32_t>((1ULL << bits) - 1ULL);
 }
 
-// --- GGUF block layouts (byte-identical to libopenbuenos) -----------------
+// --- GGUF block layouts (byte-identical to libfreetpu) -----------------
 #pragma pack(push, 1)
 struct BlockIq4Nl { uint16_t d; uint8_t qs[16]; };                    // 18 B / 32
 struct BlockIq4Xs { uint16_t d; uint16_t scales_h; uint8_t scales_l[4]; uint8_t qs[128]; }; // 136 B / 256

@@ -8,7 +8,7 @@
 
 ## 1. In-SRAM Chained SwiGLU (`0x640` SiLU * `0x100` MUL) & Silicon Probes
 
-Building on Phase 6's `0xa40` multi-op concatenation decode ([`phase7_swiglu_cpp_spec.md`](isa-gemm/phase7_swiglu_cpp_spec.md)), Milestone 7B integrated an **11-chunk in-SRAM chained SwiGLU engine** (`gate -> 0x640 SiLU * up [0x100 MUL] -> down`) directly into [`libopenbuenos`](../libopenbuenos/include/openbuenos.h) (`ob_gemm_swiglu_f32_quant` / `ob_gemm_swiglu_int8`) and [`ggml-edgetpu.cpp`](../llama-cpp-edgetpu/ggml-edgetpu.cpp) (`try_compute_fused_swiglu`):
+Building on Phase 6's `0xa40` multi-op concatenation decode ([`phase7_swiglu_cpp_spec.md`](isa-gemm/phase7_swiglu_cpp_spec.md)), Milestone 7B integrated an **11-chunk in-SRAM chained SwiGLU engine** (`gate -> 0x640 SiLU * up [0x100 MUL] -> down`) directly into [`libfreetpu`](../libfreetpu/include/freetpu.h) (`freetpu_gemm_swiglu_f32_quant` / `freetpu_gemm_swiglu_int8`) and [`ggml-edgetpu.cpp`](../llama-cpp-edgetpu/ggml-edgetpu.cpp) (`try_compute_fused_swiglu`):
 
 - **Silicon Reference & Probe Grounding**:
   - `16/16` compiler reference SwiGLU `.dgc0` models on `rango` (`sgs=1`, `num_chunks=11`, up to `9.2 MiB` weights): **`16/16` `bm_vs_direct = 0`**.
@@ -19,20 +19,20 @@ Building on Phase 6's `0xa40` multi-op concatenation decode ([`phase7_swiglu_cpp
     - `probe_swiglu_64x576x512x576_smollm2_pp`: `36,864/36,864` exact, **`144.0 us` HW** (`0.364 ms` wall), `786.4 GOPS`
     - `probe_swiglu_64x1536x512x1536_qwen_pp`: `98,304/98,304` exact, **`317.0 us` HW** (`0.607 ms` wall), **`952.6 GOPS`**
     - `probe_swiglu_1x64x64x64_nonpot`: `64/64` exact, `27.0 us` HW (`0.282 ms` wall)
-- **End-to-End `libopenbuenos` + `ggml-edgetpu` Fusion**:
+- **End-to-End `libfreetpu` + `ggml-edgetpu` Fusion**:
   - `SmolLM2-135M` decode (`H=1536`) runs the entire MLP block (`gate`, `up`, `SiLU`, `MUL`, `down`) in **1 VII submission** (`swiglu_chained = 5,788` across warm `llama-bench`); `Qwen2.5-1.5B` decode (`H=8960`) drops from `20` separate GEMM calls to **`9` `H=1024` chained VII submissions** (`swiglu_chained = 47,715` on `Q8_0`, `47,759` on `Q4_0`).
-  - **BOS / Attention-Sink Coherence Guard**: Small prompts (`2 <= M <= 8` when `!prefill_chain_on`) and extreme `M=1` outlier rows (`crest > 16.0`) route to exact ARM64 NEON FP32 (`0 B` weight-cache pollution), while normal `M > 8` prefill routes to faster `lt_64x*` GEMM (`100%` QKV `3->1` batching preserved). By default, `ob_gemm_swiglu_f32_quant` chains in-SRAM only when `O(K)` Holder bounds prove clip-free intermediates and otherwise routes directly to the hardware-checked M7A TPU fallback with zero host projection recomputation; set `OPENBUENOS_SWIGLU_FAST_CHAIN=1` for statistical LLM decode chaining (`llama-bench` / `--test-swiglu` regime).
-  - **Selftest Status (`openbuenos_selftest --test-swiglu`)**: Host `make verify` **`19/19` PASS**. On live `rango` (`--test-swiglu`), `7/8` cases passed (`4/4` `ob_gemm_swiglu_int8` `max_abs_err=0` at `99–329 us` HW; `smollm2_q8_1x576x1536` `108 us` HW / `248 us` wall / `nmse=2.39e-03`; `smollm2_q8_64x576x1536` `nmse=2.83e-03`; `qwen25_q4_1x1536x8960` `1624 us` HW / `1994 us` wall / **`nmse=1.70e-03`**, `sat_retries=0`); chained `qwen25_q4_64x1536x8960` previously measured `nmse=4.00e-03` (`> 3.5e-3`), so `M > 8` Q4 prefill now routes through the established `lt_64x*` prefill path (`run_swiglu_m7a_fallback`) matching production `M > 8` prefill and the `< 3.5e-3` selftest gate.
+  - **BOS / Attention-Sink Coherence Guard**: Small prompts (`2 <= M <= 8` when `!prefill_chain_on`) and extreme `M=1` outlier rows (`crest > 16.0`) route to exact ARM64 NEON FP32 (`0 B` weight-cache pollution), while normal `M > 8` prefill routes to faster `lt_64x*` GEMM (`100%` QKV `3->1` batching preserved). By default, `freetpu_gemm_swiglu_f32_quant` chains in-SRAM only when `O(K)` Holder bounds prove clip-free intermediates and otherwise routes directly to the hardware-checked M7A TPU fallback with zero host projection recomputation; set `FREETPU_SWIGLU_FAST_CHAIN=1` for statistical LLM decode chaining (`llama-bench` / `--test-swiglu` regime).
+  - **Selftest Status (`freetpu_selftest --test-swiglu`)**: Host `make verify` **`19/19` PASS**. On live `rango` (`--test-swiglu`), `7/8` cases passed (`4/4` `freetpu_gemm_swiglu_int8` `max_abs_err=0` at `99–329 us` HW; `smollm2_q8_1x576x1536` `108 us` HW / `248 us` wall / `nmse=2.39e-03`; `smollm2_q8_64x576x1536` `nmse=2.83e-03`; `qwen25_q4_1x1536x8960` `1624 us` HW / `1994 us` wall / **`nmse=1.70e-03`**, `sat_retries=0`); chained `qwen25_q4_64x1536x8960` previously measured `nmse=4.00e-03` (`> 3.5e-3`), so `M > 8` Q4 prefill now routes through the established `lt_64x*` prefill path (`run_swiglu_m7a_fallback`) matching production `M > 8` prefill and the `< 3.5e-3` selftest gate.
 
 ---
 
 ## 2. Host-Tax Elimination & Stage Profile (`M7A -> M7B`)
 
-Phase 7 added `OPENBUENOS_PROFILE=1` stage telemetry and attacked every non-TPU bottleneck identified in Phase 6:
+Phase 7 added `FREETPU_PROFILE=1` stage telemetry and attacked every non-TPU bottleneck identified in Phase 6:
 
 1. **Pool Churn Fixed (`pool_hits=0` -> Active + 2-Tier `4 KiB / 128 KiB` Slabs + Shared `8 MiB` Zero-Params)**:
    - Returned `reg_cmd_buf` slabs directly to the buffer pool, added persistent `128 KiB` / `4 KiB` pipeline DMA-BUFs (cutting `DMA_BUF_IOCTL_SYNC` page walks), shared one `8 MiB` dummy `params_buf` across Probe-A handles (`350+ MiB` DMA-BUF savings), and enabled zero-copy mapped DMA outputs.
-2. **Adaptive User-Space Spin (`OPENBUENOS_SPIN_US=450`)**:
+2. **Adaptive User-Space Spin (`FREETPU_SPIN_US=450`)**:
    - Replacing blocking `poll()` (`SPIN_US=0`) with adaptive spinning for short `< 600 us` dispatches cut `poll_waits` from `23,755` -> **`420`** (`Qwen2.5 Q8 tg64`, `spin_hits=72,262`) and `5,192` -> **`11`** (`SmolLM2 Q8 tg64`, `spin_hits=21,613`), improving `tg64` speed and lowering total SoC energy.
 3. **Graph-Level Horizontal Fusion & `ROPE`/`GLU` Offload**:
    - Supporting `GGML_OP_ROPE` (NEON + single-token trig cache) and `GGML_OP_GLU` inside `ggml-edgetpu` prevented `ROPE(Q)` from splitting QKV subgraphs, unlocking **`100%` `batched_3` QKV (`3->1`) fusion** (`horiz_fusions=5,790` SmolLM2 / `4,825` Qwen2.5 during `tg64`!) alongside 1D bias `ADD` (`bias_adds`) in the same backend eval.

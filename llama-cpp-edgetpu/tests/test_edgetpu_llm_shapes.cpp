@@ -2,7 +2,7 @@
 //   1. LLM-shape MUL_MAT accuracy sweep vs CPU (M=1,4,16; K=64..2048; N=64..2048; Q8_0 & F32)
 //   2. EDGETPU buffer upload/readback & weight repacking verification
 //   3. Hybrid ggml_backend_sched execution verifying MUL_MAT -> EDGETPU and glue ops -> CPU
-//   4. OPENBUENOS_MIN_ELEMENTS threshold verification
+//   4. FREETPU_MIN_ELEMENTS threshold verification
 
 #include "ggml.h"
 #include "ggml-alloc.h"

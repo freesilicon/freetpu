@@ -90,9 +90,9 @@ All hardware metrics below were measured on Google Pixel 10 Pro Fold (`rango`, T
 | Proof Suite | Scope | Verified Result |
 | --- | --- | --- |
 | **DVFS + FW WakeLock Silicon Unlock** | `1x2048x2048` & `64x1536x1536` (`PM=5` @ `1,286.4 MHz` + Litebuf `AcquireWakeLock`) | **`27.59 GB/s`** (`152 us` HW), **`983.6 INT8 GOPS` @ `177.2 mW` = `5.55 TOPS/W`** (`307 us` HW, `max_abs_err = 0`) |
-| **Closed-Form Multi-Tile & Chained SwiGLU ISA** | `92` GEMM refs + `16` SwiGLU refs + `6` standalone non-PoT SwiGLU probes (`11` chunks, `sgs=1`) | **`92/92`** GEMM + **`16/16`** SwiGLU refs + **`6/6`** standalone SwiGLU probes bit-exact (`max_abs_err = 0`, up to **`952.6 GOPS`** / **`26.23 GB/s`**); **`20/20`** `libopenbuenos` host suites PASS; **`openbuenos_selftest --test-swiglu` `8/8` PASS live** (`nmse=2.14e-03` on M=64 Q4) |
+| **Closed-Form Multi-Tile & Chained SwiGLU ISA** | `92` GEMM refs + `16` SwiGLU refs + `6` standalone non-PoT SwiGLU probes (`11` chunks, `sgs=1`) | **`92/92`** GEMM + **`16/16`** SwiGLU refs + **`6/6`** standalone SwiGLU probes bit-exact (`max_abs_err = 0`, up to **`952.6 GOPS`** / **`26.23 GB/s`**); **`20/20`** `libfreetpu` host suites PASS; **`freetpu_selftest --test-swiglu` `8/8` PASS live** (`nmse=2.14e-03` on M=64 Q4) |
 | **`0x640` Minimax Splines & Chained Fusion** | `SiLU`/`GELU`/`exp` + `4` Mode-A (`+0 B`) + `3` multi-op `0xa40` probes (`MLP`, `SwiGLU`, `QKV`) | **`12,288/12,288`** spline bytes + **`3/3`** chained probes (`60.8–72.8 us`, `8/8` `ext[2]` slices bit-exact, `max_abs_err = 0`) |
-| **Native PT `W8A16(FP16)` (`FP32` Acc) & Causal Huffman/`W4` Verdict** | `1x512..1x2048` (`--test-w8a16`, `openbuenos_selftest`) + `64x1536` 9-chunk PC compiler probe (FP16 intermediate) + `9` Huffman/`W4` silicon probes | **`8/8` single-row `--test-w8a16` PASS live** (`18.32 GB/s` at `1x2048` `229 us`, `relL2 = 2.13e-4`); separate `64x1536` 9-chunk PC compiler probe reached **`512.7 GOPS`**; causally proved hardware Huffman (`0x0a40 bit499` / `0x0cc0`) and 1:4 `W4` DMA unpack are **inactive on `buenos_a0`** |
+| **Native PT `W8A16(FP16)` (`FP32` Acc) & Causal Huffman/`W4` Verdict** | `1x512..1x2048` (`--test-w8a16`, `freetpu_selftest`) + `64x1536` 9-chunk PC compiler probe (FP16 intermediate) + `9` Huffman/`W4` silicon probes | **`8/8` single-row `--test-w8a16` PASS live** (`18.32 GB/s` at `1x2048` `229 us`, `relL2 = 2.13e-4`); separate `64x1536` 9-chunk PC compiler probe reached **`512.7 GOPS`**; causally proved hardware Huffman (`0x0a40 bit499` / `0x0cc0`) and 1:4 `W4` DMA unpack are **inactive on `buenos_a0`** |
 | **`ggml-edgetpu` Backend Ops (Dense + MoE)** | Live `rango` `test-backend-ops -b EDGETPU` (`MUL_MAT` + `MUL_MAT_ID` MoE, `Q8_0` & `Q4_0`) | **`435/435` PASS** (`104/104` `MUL_MAT q8_0`, `104/104` `MUL_MAT q4_0`, **`227/227` `MUL_MAT_ID` MoE** = `115/115 q8_0` + `112/112 q4_0`), `cpu_fallback_slices = 0`, `DT_NEEDED = [libdl.so, libm.so, libc.so]` |
 | **Live LLM Throughput, Residency & Energy (`llama-bench`)** | `SmolLM2-135M-Q8_0` & `Qwen2.5-1.5B-{Q8_0,Q4_0}` (`PM=5` @ `1,286.4 MHz`, `SPSC async dequant`, `MAPS_GOOGLE=0`) | **`SmolLM2 Q8 pp512 = 1,249.96 t/s`** (`-7.9%` SoC `mJ/tok` vs CPU, `tg64 = 34.23 t/s`); **`Qwen2.5 Q8 pp512 = 179.36 t/s`** (**`-62.7%` SS / `-55.3%` INT `mJ/tok` vs CPU** at `1.38 W`); **`Qwen2.5 Q4 pp512 = 180.37 t/s`** (**beats 4T CPU `160.2–176.3 t/s`**, `-39.8%` `mJ/tok`, warm `tg64 = 10.45 t/s`), `w_evict = 0` |
 | **Dual-Pixel Wired TPU Cluster (`2× buenos_a0`)** | `Qwen2.5-32B-Instruct-Q4_0` (`17.43 GiB` > 16 GB) over direct 5 Gbps USB-C NCM (`rango` + `mustang`) | **`18.94 GiB` combined peak RSS** (`9.83 GiB` + `9.11 GiB`, `0 kB` swap on Node 2), `34/65` layers offloaded, `hw_us = 8.17 s` (`99.62%` hit, `cpu_fallback_slices = 0`), **`MAPS_GOOGLE = 0`** on both phones |
@@ -114,7 +114,7 @@ See [docs/PHASE8_PERF_REPORT.md](docs/PHASE8_PERF_REPORT.md) (and [Phase 7](docs
 
 - **Zero vendor binaries**: No proprietary `.so`, `.ko`, `.img`, `.apk`, `.gguf`, `.tflite`, `.dgc0`, or firmware blobs are included in this repository.
 - **Zero vendor userspace dependencies**: `libfreetpu`, `tpu_baremetal_runner`, and `ggml-edgetpu` talk directly to the Linux kernel (`/dev/edgetpu-soc` and `/dev/dma_heap/system`).
-- **Host mock mode**: Setting `ob_config_t::mock_mode = 1` (or `OPENBUENOS_MOCK=1`) runs the full buffer pool, graph LRU cache, 16-credit async ring, VLIW emitter, and quantized math suites offline on macOS/Linux without TPU hardware.
+- **Host mock mode**: Setting `freetpu_config_t::mock_mode = 1` (or `FREETPU_MOCK=1`) runs the full buffer pool, graph LRU cache, 16-credit async ring, VLIW emitter, and quantized math suites offline on macOS/Linux without TPU hardware.
 
 ### Extracting `dive_interp_rv64.bin` On-Device
 
@@ -125,15 +125,15 @@ Running synthesized `.dgc0` microkernels on physical Tensor G5 hardware requires
 #include <stdlib.h>
 
 size_t interp_size = 0;
-ob_gemm_extract_dive_interp_from_dgc0("/path/to/local_compiled.dgc0", NULL, 0, &interp_size);
+freetpu_gemm_extract_dive_interp_from_dgc0("/path/to/local_compiled.dgc0", NULL, 0, &interp_size);
 uint8_t *buf = (uint8_t *)malloc(interp_size);
-ob_gemm_extract_dive_interp_from_dgc0("/path/to/local_compiled.dgc0", buf, interp_size, &interp_size);
+freetpu_gemm_extract_dive_interp_from_dgc0("/path/to/local_compiled.dgc0", buf, interp_size, &interp_size);
 ```
 
 Or point `libfreetpu` / `ggml-edgetpu` directly at your local extracted image (or a local `.dgc0` file) at runtime:
 
 ```bash
-export OPENBUENOS_DIVE_INTERP_PATH=/data/local/tmp/tpu_open_stack/dive_interp_rv64.bin
+export FREETPU_DIVE_INTERP_PATH=/data/local/tmp/tpu_open_stack/dive_interp_rv64.bin
 ```
 
 ---

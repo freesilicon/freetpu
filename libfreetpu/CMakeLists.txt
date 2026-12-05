@@ -5,10 +5,10 @@ include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 option(FREETPU_BUILD_TESTS "Build libfreetpu self-test / host unit test binaries" ON)
-option(FREETPU_INSTALL_SELFTEST "Install openbuenos_selftest and tpu_soc_probe utilities" ON)
+option(FREETPU_INSTALL_SELFTEST "Install freetpu_selftest and tpu_soc_probe utilities" ON)
 option(FREETPU_WERROR "Treat compiler warnings as errors" ON)
 option(FREETPU_ENABLE_FREETILE "Wire clean-room FreeTile BUENOS_A0 VLIW/DGC0 emitter into libfreetpu" ON)
-option(FREETPU_FREETILE_DEFAULT_ON "Default OPENBUENOS_FREETILE to enabled unless overridden by env" OFF)
+option(FREETPU_FREETILE_DEFAULT_ON "Default FREETPU_FREETILE to enabled unless overridden by env" OFF)
 
 set(FREETPU_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
 set(FREETPU_COMPILE_FLAGS -Wall -Wextra -Wpedantic -fno-exceptions -fno-rtti)
@@ -17,16 +17,16 @@ if (FREETPU_WERROR)
 endif()
 
 set(FREETPU_SOURCES
-  src/ob_sha256.cpp
-  src/ob_dgc0.cpp
-  src/ob_buffer_pool.cpp
-  src/ob_worker_pool.cpp
-  src/ob_device.cpp
-  src/ob_graph.cpp
-  src/ob_freetile_bridge.cpp
-  src/ob_quant_unpack.cpp
-  src/ob_gemm_emitter.cpp
-  src/ob_gemm.cpp
+  src/freetpu_sha256.cpp
+  src/freetpu_dgc0.cpp
+  src/freetpu_buffer_pool.cpp
+  src/freetpu_worker_pool.cpp
+  src/freetpu_device.cpp
+  src/freetpu_graph.cpp
+  src/freetpu_freetile_bridge.cpp
+  src/freetpu_quant_unpack.cpp
+  src/freetpu_gemm_emitter.cpp
+  src/freetpu_gemm.cpp
 )
 
 set(_freetpu_use_freetile OFF)
@@ -47,17 +47,17 @@ target_compile_features(freetpu PUBLIC cxx_std_17)
 target_compile_options(freetpu PRIVATE ${FREETPU_COMPILE_FLAGS})
 
 if (_freetpu_use_freetile)
-  target_compile_definitions(freetpu PRIVATE OPENBUENOS_WITH_FREETILE=1)
+  target_compile_definitions(freetpu PRIVATE FREETPU_WITH_FREETILE=1)
   if (FREETPU_FREETILE_DEFAULT_ON)
-    target_compile_definitions(freetpu PRIVATE OPENBUENOS_FREETILE_DEFAULT_ON_VAL=1)
+    target_compile_definitions(freetpu PRIVATE FREETPU_FREETILE_DEFAULT_ON_VAL=1)
   else()
-    target_compile_definitions(freetpu PRIVATE OPENBUENOS_FREETILE_DEFAULT_ON_VAL=0)
+    target_compile_definitions(freetpu PRIVATE FREETPU_FREETILE_DEFAULT_ON_VAL=0)
   endif()
   if (TARGET freetile)
     target_link_libraries(freetpu PRIVATE $<BUILD_INTERFACE:freetile>)
   endif()
 else()
-  target_compile_definitions(freetpu PRIVATE OPENBUENOS_WITH_FREETILE=0 OPENBUENOS_FREETILE_DEFAULT_ON_VAL=0)
+  target_compile_definitions(freetpu PRIVATE FREETPU_WITH_FREETILE=0 FREETPU_FREETILE_DEFAULT_ON_VAL=0)
 endif()
 
 target_include_directories(freetpu
@@ -82,20 +82,20 @@ elseif (APPLE)
 endif()
 
 if (FREETPU_BUILD_TESTS)
-  add_executable(openbuenos_selftest tests/openbuenos_selftest.cpp)
-  target_link_libraries(openbuenos_selftest PRIVATE freetpu)
-  target_include_directories(openbuenos_selftest PRIVATE
+  add_executable(freetpu_selftest tests/freetpu_selftest.cpp)
+  target_link_libraries(freetpu_selftest PRIVATE freetpu)
+  target_include_directories(freetpu_selftest PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${FREETPU_ROOT}/docs/baremetal-vii
     ${FREETPU_ROOT}/docs/kernel-abi
   )
-  target_compile_features(openbuenos_selftest PRIVATE cxx_std_17)
-  target_compile_options(openbuenos_selftest PRIVATE ${FREETPU_COMPILE_FLAGS})
+  target_compile_features(freetpu_selftest PRIVATE cxx_std_17)
+  target_compile_options(freetpu_selftest PRIVATE ${FREETPU_COMPILE_FLAGS})
   if (ANDROID)
-    target_compile_options(openbuenos_selftest PRIVATE -fPIE)
-    target_link_options(openbuenos_selftest PRIVATE -pie -static-libstdc++ -Wl,--as-needed)
+    target_compile_options(freetpu_selftest PRIVATE -fPIE)
+    target_link_options(freetpu_selftest PRIVATE -pie -static-libstdc++ -Wl,--as-needed)
   elseif (UNIX AND NOT APPLE AND FREETPU_INSTALL_SELFTEST)
-    install(TARGETS openbuenos_selftest RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(TARGETS freetpu_selftest RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   endif()
 
   add_executable(tpu_soc_probe tests/tpu_soc_probe.cpp)
@@ -113,51 +113,51 @@ if (FREETPU_BUILD_TESTS)
   endif()
 
   if (NOT ANDROID)
-    add_executable(openbuenos_host_test tests/openbuenos_host_test.cpp)
-    target_link_libraries(openbuenos_host_test PRIVATE freetpu)
-    target_include_directories(openbuenos_host_test PRIVATE
+    add_executable(freetpu_host_test tests/freetpu_host_test.cpp)
+    target_link_libraries(freetpu_host_test PRIVATE freetpu)
+    target_include_directories(freetpu_host_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/src
       ${FREETPU_ROOT}/docs/baremetal-vii
       ${FREETPU_ROOT}/docs/kernel-abi
     )
-    target_compile_features(openbuenos_host_test PRIVATE cxx_std_17)
-    target_compile_options(openbuenos_host_test PRIVATE ${FREETPU_COMPILE_FLAGS})
+    target_compile_features(freetpu_host_test PRIVATE cxx_std_17)
+    target_compile_options(freetpu_host_test PRIVATE ${FREETPU_COMPILE_FLAGS})
     enable_testing()
-    add_test(NAME openbuenos_host_test COMMAND openbuenos_host_test)
+    add_test(NAME freetpu_host_test COMMAND freetpu_host_test)
     add_test(NAME tpu_soc_probe_mock COMMAND tpu_soc_probe --mock)
 
-    add_executable(openbuenos_adversarial_test tests/openbuenos_adversarial_test.cpp)
-    target_link_libraries(openbuenos_adversarial_test PRIVATE freetpu)
-    target_include_directories(openbuenos_adversarial_test PRIVATE
+    add_executable(freetpu_adversarial_test tests/freetpu_adversarial_test.cpp)
+    target_link_libraries(freetpu_adversarial_test PRIVATE freetpu)
+    target_include_directories(freetpu_adversarial_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/src
       ${FREETPU_ROOT}/docs/baremetal-vii
       ${FREETPU_ROOT}/docs/kernel-abi
     )
-    target_compile_features(openbuenos_adversarial_test PRIVATE cxx_std_17)
-    target_compile_options(openbuenos_adversarial_test PRIVATE ${FREETPU_COMPILE_FLAGS})
-    add_test(NAME openbuenos_adversarial_test COMMAND openbuenos_adversarial_test)
+    target_compile_features(freetpu_adversarial_test PRIVATE cxx_std_17)
+    target_compile_options(freetpu_adversarial_test PRIVATE ${FREETPU_COMPILE_FLAGS})
+    add_test(NAME freetpu_adversarial_test COMMAND freetpu_adversarial_test)
 
-    add_executable(ob_quant_unpack_test tests/ob_quant_unpack_test.cpp)
-    target_link_libraries(ob_quant_unpack_test PRIVATE freetpu)
-    target_include_directories(ob_quant_unpack_test PRIVATE
+    add_executable(freetpu_quant_unpack_test tests/freetpu_quant_unpack_test.cpp)
+    target_link_libraries(freetpu_quant_unpack_test PRIVATE freetpu)
+    target_include_directories(freetpu_quant_unpack_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/src
       ${FREETPU_ROOT}/docs/baremetal-vii
       ${FREETPU_ROOT}/docs/kernel-abi
     )
-    target_compile_features(ob_quant_unpack_test PRIVATE cxx_std_17)
-    target_compile_options(ob_quant_unpack_test PRIVATE ${FREETPU_COMPILE_FLAGS})
-    add_test(NAME ob_quant_unpack_test COMMAND ob_quant_unpack_test)
+    target_compile_features(freetpu_quant_unpack_test PRIVATE cxx_std_17)
+    target_compile_options(freetpu_quant_unpack_test PRIVATE ${FREETPU_COMPILE_FLAGS})
+    add_test(NAME freetpu_quant_unpack_test COMMAND freetpu_quant_unpack_test)
 
-    add_executable(openbuenos_pool_guards_test tests/openbuenos_pool_guards_test.cpp)
-    target_link_libraries(openbuenos_pool_guards_test PRIVATE freetpu)
-    target_include_directories(openbuenos_pool_guards_test PRIVATE
+    add_executable(freetpu_pool_guards_test tests/freetpu_pool_guards_test.cpp)
+    target_link_libraries(freetpu_pool_guards_test PRIVATE freetpu)
+    target_include_directories(freetpu_pool_guards_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/src
       ${FREETPU_ROOT}/docs/baremetal-vii
       ${FREETPU_ROOT}/docs/kernel-abi
     )
-    target_compile_features(openbuenos_pool_guards_test PRIVATE cxx_std_17)
-    target_compile_options(openbuenos_pool_guards_test PRIVATE ${FREETPU_COMPILE_FLAGS})
-    add_test(NAME openbuenos_pool_guards_test COMMAND openbuenos_pool_guards_test)
+    target_compile_features(freetpu_pool_guards_test PRIVATE cxx_std_17)
+    target_compile_options(freetpu_pool_guards_test PRIVATE ${FREETPU_COMPILE_FLAGS})
+    add_test(NAME freetpu_pool_guards_test COMMAND freetpu_pool_guards_test)
   endif()
 endif()
 

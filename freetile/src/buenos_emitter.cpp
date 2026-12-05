@@ -3426,7 +3426,7 @@ void synthesize_lt_64x_chunks(uint32_t K, uint32_t N,
 // ---------------------------------------------------------------------------
 // 7-Chunk Per-Tensor W8A16 (FP16 -> FP32 accum, HibDma 1:2 u8->FP16)
 //   - M=1 16-core ({512, 1024, 1536, 2048}): live rango silicon-verified &
-//     bit-exact vs libopenbuenos ob_gemm_emitter.cpp (0 byte diffs).
+//     bit-exact vs libfreetpu freetpu_gemm_emitter.cpp (0 byte diffs).
 //   - M=1 9-core (K=576 or N=576, SmolLM2-135M) & M=64 batched prefill
 //     (W8A16_PT_64X): offline-synthesized using verified ext[2] [N/32,K/2,32,2]
 //     w^0x80 layout, DIVE dt=7 FP32 I/O, 0x980 u32[16]=0x2020_0000, and
@@ -5767,7 +5767,7 @@ struct FbView {
 // ---------------------------------------------------------------------------
 // 11-Chunk Zero-DRAM In-SRAM Chained SwiGLU Synthesizer
 //   (gate -> 0x640 SiLU * up [0x100 MUL] -> down, single VII launch)
-//   Bit-exact parity with libopenbuenos ob_gemm_emitter.cpp across all 6
+//   Bit-exact parity with libfreetpu freetpu_gemm_emitter.cpp across all 6
 //   silicon-proven shapes:
 //     M=1 : (576, 512, 576), (576, 1536, 576), (1536, 512, 1536), (1536, 1024, 1536)
 //     M=64: (576, 512, 576), (1536, 512, 1536)
@@ -7508,7 +7508,7 @@ std::vector<uint8_t> build_swiglu_dgc0_container(const std::vector<uint8_t>& dws
         std::memcpy(hdr.data() + pos, &abs_offs[i], 8u);
     }
 
-    // Match libopenbuenos build_swiglu_dgc0 zero-padded 64B alignment layout byte-for-byte.
+    // Match libfreetpu build_swiglu_dgc0 zero-padded 64B alignment layout byte-for-byte.
     std::vector<uint8_t> out(static_cast<size_t>(total_sz), 0u);
     std::memcpy(out.data(), hdr.data(), hdr.size());
     std::memcpy(out.data() + off0, ext0_dive.data(), ext0_dive.size());
@@ -8029,7 +8029,7 @@ bool plan_buenos_matmul_kernel(int64_t m,
           << "_m" << m << "_k" << k << "_n" << n;
     kern.name = kname.str();
     kern.target = ChipTarget::BUENOS_A0;
-    kern.preferred_lowering = LoweringTarget::OPENBUENOS_DGC0_HOOK;
+    kern.preferred_lowering = LoweringTarget::FREETPU_DGC0_HOOK;
 
     kern.grid.bm = m;
     kern.grid.bn = n;
@@ -8422,7 +8422,7 @@ bool try_emit_buenos_kernel(const TileKernel& kernel,
     }
 
     if (is_dyn) {
-        // Compute scratch size from standard 1-input DIVE first (matching libopenbuenos).
+        // Compute scratch size from standard 1-input DIVE first (matching libfreetpu).
         const std::vector<uint8_t> std_ext0 = build_dive_ext0_clean(res.chunks, M, K, N);
         if (use_lt_64x) {
             res.dive_scratch_size = 192512u + 64u * (K + N);

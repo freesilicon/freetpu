@@ -1,7 +1,7 @@
-// Standalone Android ARM64 PIE self-test binary for libopenbuenos.
-// Links ONLY against libopenbuenos.a + libc/libm (zero Google/vendor .so).
+// Standalone Android ARM64 PIE self-test binary for libfreetpu.
+// Links ONLY against libfreetpu.a + libc/libm (zero Google/vendor .so).
 #include "freetpu.h"
-#include "ob_internal.h"
+#include "freetpu_internal.h"
 
 #include <algorithm>
 #include <cmath>
@@ -28,11 +28,11 @@ void print_usage(const char* argv0) {
       argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
-void print_profile_line(const char* tag, const ob_context_t* ctx) {
-  ob_profile_stats_t ps {};
-  if (ob_context_get_profile(ctx, &ps) != OB_OK) return;
-  ob_weight_cache_stats_t wcs {};
-  (void)ob_context_get_weight_cache_stats(ctx, &wcs);
+void print_profile_line(const char* tag, const freetpu_context_t* ctx) {
+  freetpu_profile_stats_t ps {};
+  if (freetpu_context_get_profile(ctx, &ps) != FREETPU_OK) return;
+  freetpu_weight_cache_stats_t wcs {};
+  (void)freetpu_context_get_weight_cache_stats(ctx, &wcs);
   std::printf(
       "profile[%s]: calls=%llu tiles=%llu horiz_fusions=%llu horiz_saved=%llu "
       "swiglu_calls=%llu swiglu_chained=%llu swiglu_fb=%llu "
@@ -137,48 +137,48 @@ uint32_t selftest_scale_D_for_tile(uint32_t tk) {
 }
 
 int run_mock_smoke() {
-  ob_config_t cfg = ob_config_default();
+  freetpu_config_t cfg = freetpu_config_default();
   cfg.mock_mode = 1;
-  ob_context_t* ctx = nullptr;
-  ob_status_t st = ob_context_create(&cfg, &ctx);
-  if (st != OB_OK || !ctx) {
-    std::fprintf(stderr, "mock ob_context_create failed: %s\n", ob_status_string(st));
+  freetpu_context_t* ctx = nullptr;
+  freetpu_status_t st = freetpu_context_create(&cfg, &ctx);
+  if (st != FREETPU_OK || !ctx) {
+    std::fprintf(stderr, "mock freetpu_context_create failed: %s\n", freetpu_status_string(st));
     return 1;
   }
 
-  ob_buffer_t* buf = nullptr;
-  st = ob_buffer_alloc(ctx, 4096u, OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, &buf);
-  if (st != OB_OK || !buf || ob_buffer_iova(buf) == 0u) {
-    std::fprintf(stderr, "mock ob_buffer_alloc failed: %s\n", ob_status_string(st));
-    ob_context_destroy(ctx);
+  freetpu_buffer_t* buf = nullptr;
+  st = freetpu_buffer_alloc(ctx, 4096u, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_ZERO_INIT, &buf);
+  if (st != FREETPU_OK || !buf || freetpu_buffer_iova(buf) == 0u) {
+    std::fprintf(stderr, "mock freetpu_buffer_alloc failed: %s\n", freetpu_status_string(st));
+    freetpu_context_destroy(ctx);
     return 1;
   }
-  ob_buffer_free(buf);
+  freetpu_buffer_free(buf);
 
   // Verify weight packing + tiled int8 matmul in mock mode
   std::vector<int8_t> a(16, 2);
   std::vector<int8_t> b(16 * 16, 3);
   std::vector<int32_t> bias(16, 5);
   std::vector<int32_t> c(16, 0);
-  ob_invoke_stats_t stats {};
-  st = ob_gemm_matmul_int8(ctx, a.data(), b.data(), bias.data(), c.data(),
+  freetpu_invoke_stats_t stats {};
+  st = freetpu_gemm_matmul_int8(ctx, a.data(), b.data(), bias.data(), c.data(),
                            1u, 16u, 16u, 0, 0, &stats);
-  if (st != OB_OK) {
-    std::fprintf(stderr, "mock ob_gemm_matmul_int8 failed: %s\n", ob_status_string(st));
-    ob_context_destroy(ctx);
+  if (st != FREETPU_OK) {
+    std::fprintf(stderr, "mock freetpu_gemm_matmul_int8 failed: %s\n", freetpu_status_string(st));
+    freetpu_context_destroy(ctx);
     return 1;
   }
   for (int32_t v : c) {
     if (v != 16 * 2 * 3 + 5) {
       std::fprintf(stderr, "mock matmul mismatch: got %d expected %d\n", v, 16 * 2 * 3 + 5);
-      ob_context_destroy(ctx);
+      freetpu_context_destroy(ctx);
       return 1;
     }
   }
 
-  std::printf("openbuenos_selftest: mock OK (credits=%u tiles=%u)\n",
-              ob_context_credit_size(ctx), stats.tiles_dispatched);
-  ob_context_destroy(ctx);
+  std::printf("freetpu_selftest: mock OK (credits=%u tiles=%u)\n",
+              freetpu_context_credit_size(ctx), stats.tiles_dispatched);
+  freetpu_context_destroy(ctx);
   return 0;
 }
 
@@ -190,31 +190,31 @@ int run_emit_gemm(uint32_t M, uint32_t K, uint32_t N,
     return 2;
   }
 
-  ob_config_t cfg = ob_config_default();
+  freetpu_config_t cfg = freetpu_config_default();
   cfg.mock_mode = mock ? 1 : 0;
   cfg.max_inflight = 16u;
   cfg.graph_cache_capacity = 512u;
   if (perf_mode >= 0) cfg.perf_mode = static_cast<uint32_t>(perf_mode);
 
-  ob_context_t* ctx = nullptr;
-  ob_status_t st = ob_context_create(&cfg, &ctx);
-  if (st != OB_OK || !ctx) {
-    std::fprintf(stderr, "ob_context_create failed: %s\n", ob_status_string(st));
+  freetpu_context_t* ctx = nullptr;
+  freetpu_status_t st = freetpu_context_create(&cfg, &ctx);
+  if (st != FREETPU_OK || !ctx) {
+    std::fprintf(stderr, "freetpu_context_create failed: %s\n", freetpu_status_string(st));
     return 1;
   }
-  if (profile) ob_context_set_profile(ctx, 1);
+  if (profile) freetpu_context_set_profile(ctx, 1);
 
-  st = ob_gemm_register_builtin_emitter(ctx, dive_interp_path);
-  if (st != OB_OK) {
-    std::fprintf(stderr, "ob_gemm_register_builtin_emitter failed: %s (%s)\n",
-                 ob_status_string(st), ob_context_last_error(ctx));
-    ob_context_destroy(ctx);
+  st = freetpu_gemm_register_builtin_emitter(ctx, dive_interp_path);
+  if (st != FREETPU_OK) {
+    std::fprintf(stderr, "freetpu_gemm_register_builtin_emitter failed: %s (%s)\n",
+                 freetpu_status_string(st), freetpu_context_last_error(ctx));
+    freetpu_context_destroy(ctx);
     return 1;
   }
 
-  // Mirror ob_gemm.cpp tile limits (M=1 lt_1x* up to 2048, M>=2 lt_64x up to 1536)
-  const char* lt_dis = std::getenv("OPENBUENOS_DISABLE_LARGE_TILES");
-  const char* blt_dis = std::getenv("OPENBUENOS_DISABLE_BATCHED_LARGE_TILES");
+  // Mirror freetpu_gemm.cpp tile limits (M=1 lt_1x* up to 2048, M>=2 lt_64x up to 1536)
+  const char* lt_dis = std::getenv("FREETPU_DISABLE_LARGE_TILES");
+  const char* blt_dis = std::getenv("FREETPU_DISABLE_BATCHED_LARGE_TILES");
   const bool lt_enabled = !(lt_dis && lt_dis[0] == '1');
   const bool blt_enabled = lt_enabled && !(blt_dis && blt_dis[0] == '1');
   const bool use_lt1 = lt_enabled && K >= 192u && N >= 192u && (K >= 512u || N >= 512u);
@@ -338,17 +338,17 @@ int run_emit_gemm(uint32_t M, uint32_t K, uint32_t N,
   }
 
   std::vector<int32_t> c_out(static_cast<size_t>(M) * N, 0);
-  ob_invoke_stats_t last_stats {};
+  freetpu_invoke_stats_t last_stats {};
   int64_t worst_err = 0;
   bool ok = true;
 
   for (int it = 0; it < iters; ++it) {
     std::fill(c_out.begin(), c_out.end(), 0);
-    st = ob_gemm_matmul_int8(ctx, a_mk.data(), b_nk.data(), bias_n.data(), c_out.data(),
+    st = freetpu_gemm_matmul_int8(ctx, a_mk.data(), b_nk.data(), bias_n.data(), c_out.data(),
                              M, K, N, 0, 0, &last_stats);
-    if (st != OB_OK) {
-      std::fprintf(stderr, "ob_gemm_matmul_int8 iter=%d failed: %s (%s)\n",
-                   it, ob_status_string(st), ob_context_last_error(ctx));
+    if (st != FREETPU_OK) {
+      std::fprintf(stderr, "freetpu_gemm_matmul_int8 iter=%d failed: %s (%s)\n",
+                   it, freetpu_status_string(st), freetpu_context_last_error(ctx));
       ok = false;
       break;
     }
@@ -360,8 +360,8 @@ int run_emit_gemm(uint32_t M, uint32_t K, uint32_t N,
   }
 
   if (ok) {
-    if ((last_stats.flags & OB_STAT_FLAG_EMITTER_USED) == 0u) {
-      std::fprintf(stderr, "Expected OB_STAT_FLAG_EMITTER_USED to be set\n");
+    if ((last_stats.flags & FREETPU_STAT_FLAG_EMITTER_USED) == 0u) {
+      std::fprintf(stderr, "Expected FREETPU_STAT_FLAG_EMITTER_USED to be set\n");
       ok = false;
     }
     if (!mock && last_stats.hw_execution_us == 0u) {
@@ -384,11 +384,11 @@ int run_emit_gemm(uint32_t M, uint32_t K, uint32_t N,
   double f32_nmse = -1.0;
   uint32_t f32_tok2_hits = 0u;
   uint32_t f32_tok2_tiles = 0u;
-  if (ok && (K % OB_QK8_0) == 0u) {
-    const uint32_t nb_k = K / OB_QK8_0;
+  if (ok && (K % FREETPU_QK8_0) == 0u) {
+    const uint32_t nb_k = K / FREETPU_QK8_0;
     std::vector<float> af1(static_cast<size_t>(M) * K);
     std::vector<float> af2(static_cast<size_t>(M) * K);
-    std::vector<ob_block_q8_0_t> bq8(static_cast<size_t>(N) * nb_k);
+    std::vector<freetpu_block_q8_0_t> bq8(static_cast<size_t>(N) * nb_k);
     std::vector<float> b_deq(static_cast<size_t>(N) * K);
 
     uint32_t prng = 0x12345678u;
@@ -403,37 +403,37 @@ int run_emit_gemm(uint32_t M, uint32_t K, uint32_t N,
     }
     for (uint32_t n = 0; n < N; ++n) {
       for (uint32_t bi = 0; bi < nb_k; ++bi) {
-        float tmp[OB_QK8_0];
+        float tmp[FREETPU_QK8_0];
         float am = 0.0f;
-        for (uint32_t j = 0; j < OB_QK8_0; ++j) {
+        for (uint32_t j = 0; j < FREETPU_QK8_0; ++j) {
           tmp[j] = next_u();
           float av = std::fabs(tmp[j]);
           if (av > am) am = av;
         }
         uint16_t dh = fp32_to_fp16(am > 0.0f ? (am / 127.0f) : 1.0f);
         float d = fp16_to_fp32(dh);
-        ob_block_q8_0_t& blk = bq8[static_cast<size_t>(n) * nb_k + bi];
+        freetpu_block_q8_0_t& blk = bq8[static_cast<size_t>(n) * nb_k + bi];
         blk.d = dh;
-        for (uint32_t j = 0; j < OB_QK8_0; ++j) {
+        for (uint32_t j = 0; j < FREETPU_QK8_0; ++j) {
           long q = (d > 0.0f) ? std::lround(tmp[j] / d) : 0L;
           if (q < -127) q = -127;
           if (q > 127) q = 127;
           blk.qs[j] = static_cast<int8_t>(q);
-          b_deq[static_cast<size_t>(n) * K + bi * OB_QK8_0 + j] = d * static_cast<float>(blk.qs[j]);
+          b_deq[static_cast<size_t>(n) * K + bi * FREETPU_QK8_0 + j] = d * static_cast<float>(blk.qs[j]);
         }
       }
     }
 
     std::vector<float> cf1(static_cast<size_t>(M) * N, 0.0f);
     std::vector<float> cf2(static_cast<size_t>(M) * N, 0.0f);
-    ob_invoke_stats_t fs1 {}, fs2 {};
-    ob_status_t st1 = ob_gemm_matmul_f32_q8_0(ctx, af1.data(), bq8.data(), cf1.data(), M, K, N, &fs1);
-    ob_status_t st2 = (st1 == OB_OK)
-        ? ob_gemm_matmul_f32_q8_0(ctx, af2.data(), bq8.data(), cf2.data(), M, K, N, &fs2)
+    freetpu_invoke_stats_t fs1 {}, fs2 {};
+    freetpu_status_t st1 = freetpu_gemm_matmul_f32_q8_0(ctx, af1.data(), bq8.data(), cf1.data(), M, K, N, &fs1);
+    freetpu_status_t st2 = (st1 == FREETPU_OK)
+        ? freetpu_gemm_matmul_f32_q8_0(ctx, af2.data(), bq8.data(), cf2.data(), M, K, N, &fs2)
         : st1;
-    if (st1 != OB_OK || st2 != OB_OK) {
-      std::fprintf(stderr, "ob_gemm_matmul_f32_q8_0 failed: %s (%s)\n",
-                   ob_status_string(st1 != OB_OK ? st1 : st2), ob_context_last_error(ctx));
+    if (st1 != FREETPU_OK || st2 != FREETPU_OK) {
+      std::fprintf(stderr, "freetpu_gemm_matmul_f32_q8_0 failed: %s (%s)\n",
+                   freetpu_status_string(st1 != FREETPU_OK ? st1 : st2), freetpu_context_last_error(ctx));
       ok = false;
     } else {
       f32_tok2_hits = fs2.cache_hits;
@@ -467,9 +467,9 @@ int run_emit_gemm(uint32_t M, uint32_t K, uint32_t N,
 
   size_t cache_entries = 0;
   uint64_t cache_hits_tot = 0, cache_misses_tot = 0, cache_evict_tot = 0;
-  ob_context_graph_cache_stats(ctx, &cache_entries, &cache_hits_tot, &cache_misses_tot, &cache_evict_tot);
+  freetpu_context_graph_cache_stats(ctx, &cache_entries, &cache_hits_tot, &cache_misses_tot, &cache_evict_tot);
 
-  std::printf("openbuenos_selftest: ok=%d emit_gemm=%ux%ux%u iters=%d pm=%u core=0x%02x mem=0x%02x wl=%d "
+  std::printf("freetpu_selftest: ok=%d emit_gemm=%ux%ux%u iters=%d pm=%u core=0x%02x mem=0x%02x wl=%d "
               "tiles=%u cache_hits=%u models=%zu hw_us=%llu wall_us=%llu max_abs_err=%lld "
               "f32_nmse=%.2e f32_tok2_hits=%u/%u\n",
               ok ? 1 : 0, M, K, N, iters,
@@ -488,26 +488,26 @@ int run_emit_gemm(uint32_t M, uint32_t K, uint32_t N,
     print_profile_line(tag, ctx);
   }
 
-  ob_context_destroy(ctx);
+  freetpu_context_destroy(ctx);
   return ok ? 0 : 1;
 }
 
 int run_probe_dyn_weights(const char* dive_interp_path, bool mock) {
-  ob_config_t cfg = ob_config_default();
+  freetpu_config_t cfg = freetpu_config_default();
   cfg.mock_mode = mock ? 1 : 0;
   cfg.max_inflight = 16u;
   cfg.graph_cache_capacity = 64u;
-  ob_context_t* ctx = nullptr;
-  ob_status_t st = ob_context_create(&cfg, &ctx);
-  if (st != OB_OK || !ctx) {
-    std::fprintf(stderr, "probe ob_context_create failed: %s\n", ob_status_string(st));
+  freetpu_context_t* ctx = nullptr;
+  freetpu_status_t st = freetpu_context_create(&cfg, &ctx);
+  if (st != FREETPU_OK || !ctx) {
+    std::fprintf(stderr, "probe freetpu_context_create failed: %s\n", freetpu_status_string(st));
     return 1;
   }
-  st = ob_gemm_register_builtin_emitter(ctx, dive_interp_path);
-  if (st != OB_OK) {
-    std::fprintf(stderr, "probe ob_gemm_register_builtin_emitter failed: %s (%s)\n",
-                 ob_status_string(st), ob_context_last_error(ctx));
-    ob_context_destroy(ctx);
+  st = freetpu_gemm_register_builtin_emitter(ctx, dive_interp_path);
+  if (st != FREETPU_OK) {
+    std::fprintf(stderr, "probe freetpu_gemm_register_builtin_emitter failed: %s (%s)\n",
+                 freetpu_status_string(st), freetpu_context_last_error(ctx));
+    freetpu_context_destroy(ctx);
     return 1;
   }
 
@@ -569,7 +569,7 @@ int run_probe_dyn_weights(const char* dive_interp_path, bool mock) {
     std::vector<int8_t> ref1 = cpu_ref_q(a, w1, N, K, D);
     std::vector<int8_t> ref2 = cpu_ref_q(a, w2, N, K, D);
 
-    ob_gemm_desc_t desc {};
+    freetpu_gemm_desc_t desc {};
     desc.m_dim = M; desc.k_dim = K; desc.n_dim = N;
     desc.s_in = 1.0f; desc.s_w = 1.0f; desc.s_out = static_cast<float>(D);
     desc.weights_nk = w1.data();
@@ -577,129 +577,129 @@ int run_probe_dyn_weights(const char* dive_interp_path, bool mock) {
     ob::GemmSynthResult parts{};
     std::string err;
     std::vector<uint8_t> dgc0;
-    ob_status_t pst = ob::synthesize_gemm_parts(desc, &parts, &err);
-    if (pst == OB_OK) {
+    freetpu_status_t pst = ob::synthesize_gemm_parts(desc, &parts, &err);
+    if (pst == FREETPU_OK) {
       pst = ob::build_dgc0_from_parts(desc, parts,
                                       ctx->builtin_dive_interp.data(),
                                       ctx->builtin_dive_interp.size(),
                                       &dgc0, &err);
     }
-    ob_graph_t* g = nullptr;
-    if (pst == OB_OK) pst = ob_graph_register_dgc0(ctx, dgc0.data(), dgc0.size(), 0xA001u, &g);
+    freetpu_graph_t* g = nullptr;
+    if (pst == FREETPU_OK) pst = freetpu_graph_register_dgc0(ctx, dgc0.data(), dgc0.size(), 0xA001u, &g);
 
     std::vector<uint8_t> ext2_w2 = ob::pack_ext2_for_tile(N, K, w2.data(), nullptr);
-    ob_buffer_t *in_b = nullptr, *out_b = nullptr, *w2_b = nullptr;
-    if (pst == OB_OK) pst = ob_buffer_alloc(ctx, K, OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, &in_b);
-    if (pst == OB_OK) pst = ob_buffer_alloc(ctx, N, OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, &out_b);
-    if (pst == OB_OK) pst = ob_buffer_alloc(ctx, ext2_w2.size(), OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, &w2_b);
-    if (pst == OB_OK) pst = ob_buffer_write(in_b, a.data(), a.size(), 0u);
-    if (pst == OB_OK) pst = ob_buffer_write(w2_b, ext2_w2.data(), ext2_w2.size(), 0u);
+    freetpu_buffer_t *in_b = nullptr, *out_b = nullptr, *w2_b = nullptr;
+    if (pst == FREETPU_OK) pst = freetpu_buffer_alloc(ctx, K, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_ZERO_INIT, &in_b);
+    if (pst == FREETPU_OK) pst = freetpu_buffer_alloc(ctx, N, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_ZERO_INIT, &out_b);
+    if (pst == FREETPU_OK) pst = freetpu_buffer_alloc(ctx, ext2_w2.size(), FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_ZERO_INIT, &w2_b);
+    if (pst == FREETPU_OK) pst = freetpu_buffer_write(in_b, a.data(), a.size(), 0u);
+    if (pst == FREETPU_OK) pst = freetpu_buffer_write(w2_b, ext2_w2.data(), ext2_w2.size(), 0u);
 
-    if (pst == OB_OK) {
+    if (pst == FREETPU_OK) {
       std::vector<int8_t> out(N, 0);
-      ob_invoke_stats_t is {};
+      freetpu_invoke_stats_t is {};
       // Baseline W1
-      pst = ob_graph_invoke(g, &in_b, 1u, &out_b, 1u, &is);
-      ob_buffer_read(out_b, out.data(), N, 0u);
+      pst = freetpu_graph_invoke(g, &in_b, 1u, &out_b, 1u, &is);
+      freetpu_buffer_read(out_b, out.data(), N, 0u);
       int base_err1 = max_err_i8(out, ref1);
 
       // Probe A: Execute param_slice override -> W2 on SAME model_handle
-      ob_exec_handle_t eh = 0u;
+      freetpu_exec_handle_t eh = 0u;
       {
         std::lock_guard<std::mutex> lk(ctx->cache_mu);
         g->entry->ref_count += 1u;
       }
-      ob_status_t ast = ob::device_submit_execute_async(ctx, g->entry, &in_b, 1u, &out_b, 1u, &eh, w2_b);
-      if (ast != OB_OK) {
+      freetpu_status_t ast = ob::device_submit_execute_async(ctx, g->entry, &in_b, 1u, &out_b, 1u, &eh, w2_b);
+      if (ast != FREETPU_OK) {
         std::lock_guard<std::mutex> lk(ctx->cache_mu);
         ob::graph_entry_unref_locked(ctx, g->entry);
       } else {
-        ast = ob_graph_wait(ctx, eh, ctx->cfg.timeout_ms, &is);
+        ast = freetpu_graph_wait(ctx, eh, ctx->cfg.timeout_ms, &is);
       }
-      ob_buffer_read(out_b, out.data(), N, 0u);
+      freetpu_buffer_read(out_b, out.data(), N, 0u);
       int a_err2 = max_err_i8(out, ref2);
       int a_err1 = max_err_i8(out, ref1);
       std::printf("probe_A_exec_param_swap: st=%s base_err1=%d vs_W2_err=%d vs_W1_err=%d verdict=%s\n",
-                  ob_status_string(ast), base_err1, a_err2, a_err1,
-                  (ast == OB_OK && a_err2 == 0) ? "SWAP_WORKS" : "IGNORED_OR_FAIL");
+                  freetpu_status_string(ast), base_err1, a_err2, a_err1,
+                  (ast == FREETPU_OK && a_err2 == 0) ? "SWAP_WORKS" : "IGNORED_OR_FAIL");
 
       // Probe A2: 16 concurrent in-flight async param_slice swaps on ONE model_handle!
       {
         constexpr uint32_t kBurst = 16u;
-        std::vector<ob_buffer_t*> wbufs(kBurst, nullptr), obufs(kBurst, nullptr);
+        std::vector<freetpu_buffer_t*> wbufs(kBurst, nullptr), obufs(kBurst, nullptr);
         std::vector<std::vector<int8_t>> refs(kBurst);
-        std::vector<ob_exec_handle_t> hs(kBurst, 0u);
+        std::vector<freetpu_exec_handle_t> hs(kBurst, 0u);
         for (uint32_t i = 0; i < kBurst; ++i) {
           std::vector<int8_t> wi = make_w(N, K, 10u + i);
           std::vector<uint8_t> pi = ob::pack_ext2_for_tile(N, K, wi.data(), nullptr);
           refs[i] = cpu_ref_q(a, wi, N, K, D);
-          ob_buffer_alloc(ctx, pi.size(), OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, &wbufs[i]);
-          ob_buffer_alloc(ctx, N, OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, &obufs[i]);
-          ob_buffer_write(wbufs[i], pi.data(), pi.size(), 0u);
+          freetpu_buffer_alloc(ctx, pi.size(), FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_ZERO_INIT, &wbufs[i]);
+          freetpu_buffer_alloc(ctx, N, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_ZERO_INIT, &obufs[i]);
+          freetpu_buffer_write(wbufs[i], pi.data(), pi.size(), 0u);
         }
-        ob_status_t a16_st = OB_OK;
-        for (uint32_t i = 0; i < kBurst && a16_st == OB_OK; ++i) {
+        freetpu_status_t a16_st = FREETPU_OK;
+        for (uint32_t i = 0; i < kBurst && a16_st == FREETPU_OK; ++i) {
           a16_st = ob::graph_submit_async_with_params(g, &in_b, 1u, &obufs[i], 1u, wbufs[i], &hs[i]);
         }
         int a16_err = 0;
-        std::vector<int8_t> ob_tmp(N, 0);
+        std::vector<int8_t> freetpu_tmp(N, 0);
         for (uint32_t i = 0; i < kBurst; ++i) {
           if (hs[i] != 0u) {
-            ob_status_t wst = ob_graph_wait(ctx, hs[i], ctx->cfg.timeout_ms, nullptr);
-            if (wst != OB_OK && a16_st == OB_OK) a16_st = wst;
-            if (wst == OB_OK) {
-              ob_buffer_read(obufs[i], ob_tmp.data(), N, 0u);
-              a16_err = std::max(a16_err, max_err_i8(ob_tmp, refs[i]));
+            freetpu_status_t wst = freetpu_graph_wait(ctx, hs[i], ctx->cfg.timeout_ms, nullptr);
+            if (wst != FREETPU_OK && a16_st == FREETPU_OK) a16_st = wst;
+            if (wst == FREETPU_OK) {
+              freetpu_buffer_read(obufs[i], freetpu_tmp.data(), N, 0u);
+              a16_err = std::max(a16_err, max_err_i8(freetpu_tmp, refs[i]));
             }
           }
-          ob_buffer_free(wbufs[i]);
-          ob_buffer_free(obufs[i]);
+          freetpu_buffer_free(wbufs[i]);
+          freetpu_buffer_free(obufs[i]);
         }
         std::printf("probe_A2_async16_param_swap: st=%s max_err=%d verdict=%s\n",
-                    ob_status_string(a16_st), a16_err,
-                    (a16_st == OB_OK && a16_err == 0) ? "ASYNC16_SWAP_WORKS" : "FAIL");
+                    freetpu_status_string(a16_st), a16_err,
+                    (a16_st == FREETPU_OK && a16_err == 0) ? "ASYNC16_SWAP_WORKS" : "FAIL");
       }
 
       // Probe B: Overwrite g->entry->params_buf in-place with W2
-      ob_status_t bst = ob_buffer_write(g->entry->params_buf, ext2_w2.data(), ext2_w2.size(), 0u);
-      if (bst == OB_OK) bst = ob_graph_invoke(g, &in_b, 1u, &out_b, 1u, &is);
-      ob_buffer_read(out_b, out.data(), N, 0u);
+      freetpu_status_t bst = freetpu_buffer_write(g->entry->params_buf, ext2_w2.data(), ext2_w2.size(), 0u);
+      if (bst == FREETPU_OK) bst = freetpu_graph_invoke(g, &in_b, 1u, &out_b, 1u, &is);
+      freetpu_buffer_read(out_b, out.data(), N, 0u);
       int b_err2 = max_err_i8(out, ref2);
       int b_err1 = max_err_i8(out, ref1);
       std::printf("probe_B_inplace_param_write: st=%s vs_W2_err=%d vs_W1_err=%d verdict=%s\n",
-                  ob_status_string(bst), b_err2, b_err1,
-                  (bst == OB_OK && b_err2 == 0) ? "INPLACE_WORKS" : "STALE_OR_FAIL");
+                  freetpu_status_string(bst), b_err2, b_err1,
+                  (bst == FREETPU_OK && b_err2 == 0) ? "INPLACE_WORKS" : "STALE_OR_FAIL");
     } else {
-      std::printf("probe_A_B_setup_failed: %s (%s)\n", ob_status_string(pst), ob_context_last_error(ctx));
+      std::printf("probe_A_B_setup_failed: %s (%s)\n", freetpu_status_string(pst), freetpu_context_last_error(ctx));
     }
-    ob_buffer_free(w2_b);
-    ob_buffer_free(out_b);
-    ob_buffer_free(in_b);
-    ob_graph_release(g);
+    freetpu_buffer_free(w2_b);
+    freetpu_buffer_free(out_b);
+    freetpu_buffer_free(in_b);
+    freetpu_graph_release(g);
   }
 
   // --- Probe C / C2 / D_dyn: 2-input 0-param DIVE input_1 dynamic weights ---
   auto run_dyn_shape = [&](const char* label, uint32_t K, uint32_t N, bool test_async16) {
     constexpr uint32_t M = 1u;
     const uint32_t D = selftest_scale_D_for_tile(K);
-    ob_gemm_desc_t desc {};
+    freetpu_gemm_desc_t desc {};
     desc.m_dim = M; desc.k_dim = K; desc.n_dim = N;
     desc.s_in = 1.0f; desc.s_w = 1.0f; desc.s_out = static_cast<float>(D);
 
     std::vector<uint8_t> dgc0;
     uint32_t ext2_bytes = 0u;
     std::string err;
-    ob_status_t pst = ob::build_dgc0_dyn_weights(
+    freetpu_status_t pst = ob::build_dgc0_dyn_weights(
         desc, ctx->builtin_dive_interp.data(), ctx->builtin_dive_interp.size(),
         &dgc0, &ext2_bytes, &err);
-    ob_graph_t* g = nullptr;
-    if (pst == OB_OK) {
-      pst = ob_graph_register_dgc0(ctx, dgc0.data(), dgc0.size(),
+    freetpu_graph_t* g = nullptr;
+    if (pst == FREETPU_OK) {
+      pst = freetpu_graph_register_dgc0(ctx, dgc0.data(), dgc0.size(),
                                    0xC000u ^ (K << 8) ^ N, &g);
     }
-    if (pst != OB_OK) {
-      std::printf("%s: register failed st=%s (%s %s)\n", label, ob_status_string(pst),
-                  err.c_str(), ob_context_last_error(ctx));
+    if (pst != FREETPU_OK) {
+      std::printf("%s: register failed st=%s (%s %s)\n", label, freetpu_status_string(pst),
+                  err.c_str(), freetpu_context_last_error(ctx));
       return;
     }
 
@@ -711,73 +711,73 @@ int run_probe_dyn_weights(const char* dive_interp_path, bool mock) {
     std::vector<int8_t> r1 = cpu_ref_q(a, w1, N, K, D);
     std::vector<int8_t> r2 = cpu_ref_q(a, w2, N, K, D);
 
-    ob_buffer_t *in0 = nullptr, *in_w1 = nullptr, *in_w2 = nullptr, *out0 = nullptr;
-    ob_buffer_alloc(ctx, K, OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, &in0);
-    ob_buffer_alloc(ctx, ext2_bytes, OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, &in_w1);
-    ob_buffer_alloc(ctx, ext2_bytes, OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, &in_w2);
-    ob_buffer_alloc(ctx, N, OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, &out0);
-    ob_buffer_write(in0, a.data(), a.size(), 0u);
-    ob_buffer_write(in_w1, p1.data(), p1.size(), 0u);
-    ob_buffer_write(in_w2, p2.data(), p2.size(), 0u);
+    freetpu_buffer_t *in0 = nullptr, *in_w1 = nullptr, *in_w2 = nullptr, *out0 = nullptr;
+    freetpu_buffer_alloc(ctx, K, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_ZERO_INIT, &in0);
+    freetpu_buffer_alloc(ctx, ext2_bytes, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_ZERO_INIT, &in_w1);
+    freetpu_buffer_alloc(ctx, ext2_bytes, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_ZERO_INIT, &in_w2);
+    freetpu_buffer_alloc(ctx, N, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_ZERO_INIT, &out0);
+    freetpu_buffer_write(in0, a.data(), a.size(), 0u);
+    freetpu_buffer_write(in_w1, p1.data(), p1.size(), 0u);
+    freetpu_buffer_write(in_w2, p2.data(), p2.size(), 0u);
 
-    ob_buffer_t* ins1[2] = {in0, in_w1};
-    ob_buffer_t* ins2[2] = {in0, in_w2};
-    ob_invoke_stats_t is1 {}, is2 {};
+    freetpu_buffer_t* ins1[2] = {in0, in_w1};
+    freetpu_buffer_t* ins2[2] = {in0, in_w2};
+    freetpu_invoke_stats_t is1 {}, is2 {};
     std::vector<int8_t> o1(N, 0), o2(N, 0);
-    ob_status_t st1 = ob_graph_invoke(g, ins1, 2u, &out0, 1u, &is1);
-    if (st1 == OB_OK) ob_buffer_read(out0, o1.data(), N, 0u);
-    ob_status_t st2 = (st1 == OB_OK) ? ob_graph_invoke(g, ins2, 2u, &out0, 1u, &is2) : st1;
-    if (st2 == OB_OK) ob_buffer_read(out0, o2.data(), N, 0u);
+    freetpu_status_t st1 = freetpu_graph_invoke(g, ins1, 2u, &out0, 1u, &is1);
+    if (st1 == FREETPU_OK) freetpu_buffer_read(out0, o1.data(), N, 0u);
+    freetpu_status_t st2 = (st1 == FREETPU_OK) ? freetpu_graph_invoke(g, ins2, 2u, &out0, 1u, &is2) : st1;
+    if (st2 == FREETPU_OK) freetpu_buffer_read(out0, o2.data(), N, 0u);
 
     int e1 = max_err_i8(o1, r1);
     int e2 = max_err_i8(o2, r2);
     int async16_err = -1;
-    ob_status_t ast = OB_OK;
-    if (test_async16 && st1 == OB_OK && st2 == OB_OK) {
+    freetpu_status_t ast = FREETPU_OK;
+    if (test_async16 && st1 == FREETPU_OK && st2 == FREETPU_OK) {
       constexpr uint32_t kBurst = 16u;
-      std::vector<ob_buffer_t*> wbufs(kBurst, nullptr), obufs(kBurst, nullptr);
+      std::vector<freetpu_buffer_t*> wbufs(kBurst, nullptr), obufs(kBurst, nullptr);
       std::vector<std::vector<int8_t>> refs(kBurst);
-      std::vector<ob_exec_handle_t> hs(kBurst, 0u);
+      std::vector<freetpu_exec_handle_t> hs(kBurst, 0u);
       for (uint32_t i = 0; i < kBurst; ++i) {
         std::vector<int8_t> wi = make_w(N, K, 10u + i);
         std::vector<uint8_t> pi = ob::pack_ext2_for_tile(N, K, wi.data(), nullptr);
         refs[i] = cpu_ref_q(a, wi, N, K, D);
-        ob_buffer_alloc(ctx, ext2_bytes, OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, &wbufs[i]);
-        ob_buffer_alloc(ctx, N, OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, &obufs[i]);
-        ob_buffer_write(wbufs[i], pi.data(), pi.size(), 0u);
+        freetpu_buffer_alloc(ctx, ext2_bytes, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_ZERO_INIT, &wbufs[i]);
+        freetpu_buffer_alloc(ctx, N, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_ZERO_INIT, &obufs[i]);
+        freetpu_buffer_write(wbufs[i], pi.data(), pi.size(), 0u);
       }
-      for (uint32_t i = 0; i < kBurst && ast == OB_OK; ++i) {
-        ob_buffer_t* ins[2] = {in0, wbufs[i]};
-        ast = ob_graph_submit_async(g, ins, 2u, &obufs[i], 1u, &hs[i]);
+      for (uint32_t i = 0; i < kBurst && ast == FREETPU_OK; ++i) {
+        freetpu_buffer_t* ins[2] = {in0, wbufs[i]};
+        ast = freetpu_graph_submit_async(g, ins, 2u, &obufs[i], 1u, &hs[i]);
       }
       async16_err = 0;
-      std::vector<int8_t> ob_tmp(N, 0);
+      std::vector<int8_t> freetpu_tmp(N, 0);
       for (uint32_t i = 0; i < kBurst; ++i) {
         if (hs[i] != 0u) {
-          ob_status_t wst = ob_graph_wait(ctx, hs[i], ctx->cfg.timeout_ms, nullptr);
-          if (wst != OB_OK && ast == OB_OK) ast = wst;
-          if (wst == OB_OK) {
-            ob_buffer_read(obufs[i], ob_tmp.data(), N, 0u);
-            async16_err = std::max(async16_err, max_err_i8(ob_tmp, refs[i]));
+          freetpu_status_t wst = freetpu_graph_wait(ctx, hs[i], ctx->cfg.timeout_ms, nullptr);
+          if (wst != FREETPU_OK && ast == FREETPU_OK) ast = wst;
+          if (wst == FREETPU_OK) {
+            freetpu_buffer_read(obufs[i], freetpu_tmp.data(), N, 0u);
+            async16_err = std::max(async16_err, max_err_i8(freetpu_tmp, refs[i]));
           }
         }
-        ob_buffer_free(wbufs[i]);
-        ob_buffer_free(obufs[i]);
+        freetpu_buffer_free(wbufs[i]);
+        freetpu_buffer_free(obufs[i]);
       }
     }
 
     std::printf("%s (%ux%ux%u): st=%s/%s err_W1=%d err_W2=%d hw_us=%llu/%llu async16_st=%s async16_err=%d\n",
-                label, M, K, N, ob_status_string(st1), ob_status_string(st2),
+                label, M, K, N, freetpu_status_string(st1), freetpu_status_string(st2),
                 e1, e2,
                 static_cast<unsigned long long>(is1.hw_execution_us),
                 static_cast<unsigned long long>(is2.hw_execution_us),
-                ob_status_string(ast), async16_err);
+                freetpu_status_string(ast), async16_err);
 
-    ob_buffer_free(out0);
-    ob_buffer_free(in_w2);
-    ob_buffer_free(in_w1);
-    ob_buffer_free(in0);
-    ob_graph_release(g);
+    freetpu_buffer_free(out0);
+    freetpu_buffer_free(in_w2);
+    freetpu_buffer_free(in_w1);
+    freetpu_buffer_free(in0);
+    freetpu_graph_release(g);
   };
 
   run_dyn_shape("probe_C_input1_dyn", 16u, 16u, true);
@@ -791,58 +791,58 @@ int run_probe_dyn_weights(const char* dive_interp_path, bool mock) {
     std::vector<int8_t> a = make_a(K, D, 13u);
     std::vector<int8_t> w = make_w(N, K, 3u);
     std::vector<int8_t> ref = cpu_ref_q(a, w, N, K, D);
-    ob_gemm_desc_t desc {};
+    freetpu_gemm_desc_t desc {};
     desc.m_dim = M; desc.k_dim = K; desc.n_dim = N;
     desc.s_in = 1.0f; desc.s_w = 1.0f; desc.s_out = static_cast<float>(D);
     desc.weights_nk = w.data();
     ob::GemmSynthResult parts{};
     std::string err;
     std::vector<uint8_t> dgc0;
-    ob_status_t pst = ob::synthesize_gemm_parts(desc, &parts, &err);
-    if (pst == OB_OK) {
+    freetpu_status_t pst = ob::synthesize_gemm_parts(desc, &parts, &err);
+    if (pst == FREETPU_OK) {
       pst = ob::build_dgc0_from_parts(desc, parts,
                                       ctx->builtin_dive_interp.data(),
                                       ctx->builtin_dive_interp.size(),
                                       &dgc0, &err);
     }
-    ob_graph_t* g = nullptr;
-    if (pst == OB_OK) pst = ob_graph_register_dgc0(ctx, dgc0.data(), dgc0.size(), 0xD128u, &g);
-    ob_buffer_t *in_b = nullptr, *out_b = nullptr;
-    if (pst == OB_OK) pst = ob_buffer_alloc(ctx, K, OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, &in_b);
-    if (pst == OB_OK) pst = ob_buffer_alloc(ctx, N, OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, &out_b);
-    if (pst == OB_OK) pst = ob_buffer_write(in_b, a.data(), a.size(), 0u);
-    ob_invoke_stats_t is {};
-    if (pst == OB_OK) pst = ob_graph_invoke(g, &in_b, 1u, &out_b, 1u, &is);
+    freetpu_graph_t* g = nullptr;
+    if (pst == FREETPU_OK) pst = freetpu_graph_register_dgc0(ctx, dgc0.data(), dgc0.size(), 0xD128u, &g);
+    freetpu_buffer_t *in_b = nullptr, *out_b = nullptr;
+    if (pst == FREETPU_OK) pst = freetpu_buffer_alloc(ctx, K, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_ZERO_INIT, &in_b);
+    if (pst == FREETPU_OK) pst = freetpu_buffer_alloc(ctx, N, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_ZERO_INIT, &out_b);
+    if (pst == FREETPU_OK) pst = freetpu_buffer_write(in_b, a.data(), a.size(), 0u);
+    freetpu_invoke_stats_t is {};
+    if (pst == FREETPU_OK) pst = freetpu_graph_invoke(g, &in_b, 1u, &out_b, 1u, &is);
     std::vector<int8_t> out(N, 0);
-    if (pst == OB_OK) ob_buffer_read(out_b, out.data(), N, 0u);
-    int e = (pst == OB_OK) ? max_err_i8(out, ref) : -1;
+    if (pst == FREETPU_OK) freetpu_buffer_read(out_b, out.data(), N, 0u);
+    int e = (pst == FREETPU_OK) ? max_err_i8(out, ref) : -1;
     std::printf("probe_D_std_1x512x128: st=%s err=%d hw_us=%llu\n",
-                ob_status_string(pst), e, static_cast<unsigned long long>(is.hw_execution_us));
-    ob_buffer_free(out_b);
-    ob_buffer_free(in_b);
-    ob_graph_release(g);
+                freetpu_status_string(pst), e, static_cast<unsigned long long>(is.hw_execution_us));
+    freetpu_buffer_free(out_b);
+    freetpu_buffer_free(in_b);
+    freetpu_graph_release(g);
   }
 
-  ob_context_destroy(ctx);
+  freetpu_context_destroy(ctx);
   return 0;
 }
 
 int run_test_fused_act(const char* dive_interp_path, bool mock) {
-  ob_config_t cfg = ob_config_default();
+  freetpu_config_t cfg = freetpu_config_default();
   cfg.mock_mode = mock ? 1 : 0;
   cfg.max_inflight = 16u;
   cfg.graph_cache_capacity = 64u;
-  ob_context_t* ctx = nullptr;
-  ob_status_t st = ob_context_create(&cfg, &ctx);
-  if (st != OB_OK || !ctx) {
-    std::fprintf(stderr, "fused-act ob_context_create failed: %s\n", ob_status_string(st));
+  freetpu_context_t* ctx = nullptr;
+  freetpu_status_t st = freetpu_context_create(&cfg, &ctx);
+  if (st != FREETPU_OK || !ctx) {
+    std::fprintf(stderr, "fused-act freetpu_context_create failed: %s\n", freetpu_status_string(st));
     return 1;
   }
-  st = ob_gemm_register_builtin_emitter(ctx, dive_interp_path);
-  if (st != OB_OK) {
-    std::fprintf(stderr, "fused-act ob_gemm_register_builtin_emitter failed: %s (%s)\n",
-                 ob_status_string(st), ob_context_last_error(ctx));
-    ob_context_destroy(ctx);
+  st = freetpu_gemm_register_builtin_emitter(ctx, dive_interp_path);
+  if (st != FREETPU_OK) {
+    std::fprintf(stderr, "fused-act freetpu_gemm_register_builtin_emitter failed: %s (%s)\n",
+                 freetpu_status_string(st), freetpu_context_last_error(ctx));
+    freetpu_context_destroy(ctx);
     return 1;
   }
 
@@ -854,10 +854,10 @@ int run_test_fused_act(const char* dive_interp_path, bool mock) {
     int32_t zp_out;
   };
   const CaseSpec cases[4] = {
-      {"silu_1x16x16",    OB_ACT_SILU, 1u,  16u,   16u, 0.0625f, 0.0625f, 0.0625f, 0},
-      {"gelu_1x16x16",    OB_ACT_GELU, 1u,  16u,   16u, 0.0625f, 0.0625f, 0.0625f, 0},
-      {"silu_1x576x1536", OB_ACT_SILU, 1u, 576u, 1536u, 0.0625f, 0.0625f, 0.0625f, 0},
-      {"gelu_1x576x1536", OB_ACT_GELU, 1u, 576u, 1536u, 0.0625f, 0.0625f, 0.0625f, 0},
+      {"silu_1x16x16",    FREETPU_ACT_SILU, 1u,  16u,   16u, 0.0625f, 0.0625f, 0.0625f, 0},
+      {"gelu_1x16x16",    FREETPU_ACT_GELU, 1u,  16u,   16u, 0.0625f, 0.0625f, 0.0625f, 0},
+      {"silu_1x576x1536", FREETPU_ACT_SILU, 1u, 576u, 1536u, 0.0625f, 0.0625f, 0.0625f, 0},
+      {"gelu_1x576x1536", FREETPU_ACT_GELU, 1u, 576u, 1536u, 0.0625f, 0.0625f, 0.0625f, 0},
   };
 
   bool all_ok = true;
@@ -878,7 +878,7 @@ int run_test_fused_act(const char* dive_interp_path, bool mock) {
       bias[n] = (static_cast<int32_t>(n % 240u) - 120) * 16;
     }
 
-    ob_gemm_desc_t desc {};
+    freetpu_gemm_desc_t desc {};
     desc.m_dim = cs.M;
     desc.k_dim = cs.K;
     desc.n_dim = cs.N;
@@ -896,13 +896,13 @@ int run_test_fused_act(const char* dive_interp_path, bool mock) {
     std::string err;
     st = ob::synthesize_gemm_parts(desc, &syn, &err);
     std::vector<uint8_t> dgc0;
-    if (st == OB_OK) {
+    if (st == FREETPU_OK) {
       st = ob::build_dgc0_from_parts(desc, syn, ctx->builtin_dive_interp.data(),
                                      ctx->builtin_dive_interp.size(), &dgc0, &err);
     }
-    if (st != OB_OK) {
+    if (st != FREETPU_OK) {
       std::fprintf(stderr, "fused-act %s synth failed: %s (%s)\n",
-                   cs.name, ob_status_string(st), err.c_str());
+                   cs.name, freetpu_status_string(st), err.c_str());
       all_ok = false;
       continue;
     }
@@ -922,34 +922,34 @@ int run_test_fused_act(const char* dive_interp_path, bool mock) {
     }
     std::vector<int8_t> ref_out(cs.N, 0);
     st = ob::simulate_c5_mode_a_fused(syn.chunks[5], u_mid.data(), cs.N, ref_out.data(), &err);
-    if (st != OB_OK) {
+    if (st != FREETPU_OK) {
       std::fprintf(stderr, "fused-act %s sim failed: %s\n", cs.name, err.c_str());
       all_ok = false;
       continue;
     }
 
-    ob_graph_t* g = nullptr;
-    ob_buffer_t* in_b = nullptr;
-    ob_buffer_t* out_b = nullptr;
-    st = ob_graph_register_dgc0(ctx, dgc0.data(), dgc0.size(), 0u, &g);
-    if (st == OB_OK) st = ob_buffer_alloc(ctx, std::max<size_t>(a.size(), 4096u), OB_BUF_TO_DEVICE | OB_BUF_ZERO_INIT, &in_b);
-    if (st == OB_OK) st = ob_buffer_alloc(ctx, std::max<size_t>(cs.N, 4096u), OB_BUF_FROM_DEVICE | OB_BUF_ZERO_INIT, &out_b);
-    if (st == OB_OK) st = ob_buffer_write(in_b, a.data(), a.size(), 0u);
-    ob_invoke_stats_t ist {};
-    if (st == OB_OK) st = ob_graph_invoke(g, &in_b, 1u, &out_b, 1u, &ist);
+    freetpu_graph_t* g = nullptr;
+    freetpu_buffer_t* in_b = nullptr;
+    freetpu_buffer_t* out_b = nullptr;
+    st = freetpu_graph_register_dgc0(ctx, dgc0.data(), dgc0.size(), 0u, &g);
+    if (st == FREETPU_OK) st = freetpu_buffer_alloc(ctx, std::max<size_t>(a.size(), 4096u), FREETPU_BUF_TO_DEVICE | FREETPU_BUF_ZERO_INIT, &in_b);
+    if (st == FREETPU_OK) st = freetpu_buffer_alloc(ctx, std::max<size_t>(cs.N, 4096u), FREETPU_BUF_FROM_DEVICE | FREETPU_BUF_ZERO_INIT, &out_b);
+    if (st == FREETPU_OK) st = freetpu_buffer_write(in_b, a.data(), a.size(), 0u);
+    freetpu_invoke_stats_t ist {};
+    if (st == FREETPU_OK) st = freetpu_graph_invoke(g, &in_b, 1u, &out_b, 1u, &ist);
 
     int max_err = 0;
-    if (st == OB_OK && !mock) {
+    if (st == FREETPU_OK && !mock) {
       std::vector<int8_t> got(cs.N, 0);
-      st = ob_buffer_read(out_b, got.data(), cs.N, 0u);
-      if (st == OB_OK) {
+      st = freetpu_buffer_read(out_b, got.data(), cs.N, 0u);
+      if (st == FREETPU_OK) {
         for (uint32_t n = 0; n < cs.N; ++n) {
           int d = std::abs(static_cast<int>(got[n]) - static_cast<int>(ref_out[n]));
           if (d > max_err) max_err = d;
         }
       }
     }
-    const bool ok = (st == OB_OK) && (mock || max_err == 0);
+    const bool ok = (st == FREETPU_OK) && (mock || max_err == 0);
     if (!ok) all_ok = false;
     std::printf("fused_act[%s]: ok=%d c5_bytes=%zu hw_us=%llu wall_us=%llu max_abs_err=%d\n",
                 cs.name, ok ? 1 : 0, syn.chunks[5].size(),
@@ -957,31 +957,31 @@ int run_test_fused_act(const char* dive_interp_path, bool mock) {
                 static_cast<unsigned long long>(ist.wall_time_us),
                 mock ? -1 : max_err);
 
-    if (out_b) ob_buffer_free(out_b);
-    if (in_b) ob_buffer_free(in_b);
-    if (g) ob_graph_release(g);
+    if (out_b) freetpu_buffer_free(out_b);
+    if (in_b) freetpu_buffer_free(in_b);
+    if (g) freetpu_graph_release(g);
   }
 
-  ob_context_destroy(ctx);
+  freetpu_context_destroy(ctx);
   return all_ok ? 0 : 1;
 }
 
 int run_test_outlier_spike(const char* dive_interp_path, bool mock) {
-  ob_config_t cfg = ob_config_default();
+  freetpu_config_t cfg = freetpu_config_default();
   cfg.mock_mode = mock ? 1 : 0;
   cfg.max_inflight = 16u;
   cfg.graph_cache_capacity = 256u;
-  ob_context_t* ctx = nullptr;
-  ob_status_t st = ob_context_create(&cfg, &ctx);
-  if (st != OB_OK || !ctx) return 1;
-  st = ob_gemm_register_builtin_emitter(ctx, dive_interp_path);
-  if (st != OB_OK) {
-    std::fprintf(stderr, "outlier-spike emitter failed: %s\n", ob_context_last_error(ctx));
-    ob_context_destroy(ctx);
+  freetpu_context_t* ctx = nullptr;
+  freetpu_status_t st = freetpu_context_create(&cfg, &ctx);
+  if (st != FREETPU_OK || !ctx) return 1;
+  st = freetpu_gemm_register_builtin_emitter(ctx, dive_interp_path);
+  if (st != FREETPU_OK) {
+    std::fprintf(stderr, "outlier-spike emitter failed: %s\n", freetpu_context_last_error(ctx));
+    freetpu_context_destroy(ctx);
     return 1;
   }
 
-  constexpr uint32_t M = 1u, K = 1536u, N = 256u, nb_k = K / OB_QK8_0;
+  constexpr uint32_t M = 1u, K = 1536u, N = 256u, nb_k = K / FREETPU_QK8_0;
   uint32_t prng = 0x51A7BEEFu;
   auto next_g = [&]() -> float {
     float s = 0.0f;
@@ -1012,32 +1012,32 @@ int run_test_outlier_spike(const char* dive_interp_path, bool mock) {
       }
     }
 
-    std::vector<ob_block_q8_0_t> bq8(static_cast<size_t>(N) * nb_k);
+    std::vector<freetpu_block_q8_0_t> bq8(static_cast<size_t>(N) * nb_k);
     std::vector<float> b_deq(static_cast<size_t>(N) * K);
     for (uint32_t n = 0; n < N; ++n) {
       for (uint32_t bi = 0; bi < nb_k; ++bi) {
         float am = 0.0f;
-        for (uint32_t j = 0; j < OB_QK8_0; ++j) {
-          float av = std::fabs(b_f[static_cast<size_t>(n) * K + bi * OB_QK8_0 + j]);
+        for (uint32_t j = 0; j < FREETPU_QK8_0; ++j) {
+          float av = std::fabs(b_f[static_cast<size_t>(n) * K + bi * FREETPU_QK8_0 + j]);
           if (av > am) am = av;
         }
         uint16_t dh = fp32_to_fp16(am > 0.0f ? (am / 127.0f) : 1.0f);
         float d = fp16_to_fp32(dh);
-        ob_block_q8_0_t& blk = bq8[static_cast<size_t>(n) * nb_k + bi];
+        freetpu_block_q8_0_t& blk = bq8[static_cast<size_t>(n) * nb_k + bi];
         blk.d = dh;
-        for (uint32_t j = 0; j < OB_QK8_0; ++j) {
-          long q = (d > 0.0f) ? std::lround(b_f[static_cast<size_t>(n) * K + bi * OB_QK8_0 + j] / d) : 0L;
+        for (uint32_t j = 0; j < FREETPU_QK8_0; ++j) {
+          long q = (d > 0.0f) ? std::lround(b_f[static_cast<size_t>(n) * K + bi * FREETPU_QK8_0 + j] / d) : 0L;
           if (q < -127) q = -127;
           if (q > 127) q = 127;
           blk.qs[j] = static_cast<int8_t>(q);
-          b_deq[static_cast<size_t>(n) * K + bi * OB_QK8_0 + j] = d * static_cast<float>(blk.qs[j]);
+          b_deq[static_cast<size_t>(n) * K + bi * FREETPU_QK8_0 + j] = d * static_cast<float>(blk.qs[j]);
         }
       }
     }
 
     std::vector<float> c(N, 0.0f);
-    ob_invoke_stats_t stats {};
-    st = ob_gemm_matmul_f32_q8_0(ctx, a.data(), bq8.data(), c.data(), M, K, N, &stats);
+    freetpu_invoke_stats_t stats {};
+    st = freetpu_gemm_matmul_f32_q8_0(ctx, a.data(), bq8.data(), c.data(), M, K, N, &stats);
     double mse = 0.0, ref_e = 0.0;
     for (uint32_t n = 0; n < N; ++n) {
       double ref = 0.0;
@@ -1047,45 +1047,45 @@ int run_test_outlier_spike(const char* dive_interp_path, bool mock) {
       ref_e += ref * ref;
     }
     double nmse = mse / std::max(ref_e, 1e-30);
-    bool ok = (st == OB_OK) &&
-              ((stats.flags & OB_STAT_FLAG_EMITTER_USED) != 0u) &&
-              (mock || (stats.flags & OB_STAT_FLAG_CPU_FALLBACK) == 0u) &&
+    bool ok = (st == FREETPU_OK) &&
+              ((stats.flags & FREETPU_STAT_FLAG_EMITTER_USED) != 0u) &&
+              (mock || (stats.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) == 0u) &&
               (nmse < (force_retry ? 2.0e-3 : 1.5e-3)) &&
               (mock || !force_retry || stats.tiles_dispatched >= 2u);
     std::printf("outlier_spike[%s]: ok=%d tiles=%u hw_us=%llu wall_us=%llu nmse=%.2e cpu_fb=%d\n",
                 label, ok ? 1 : 0, stats.tiles_dispatched,
                 static_cast<unsigned long long>(stats.hw_execution_us),
                 static_cast<unsigned long long>(stats.wall_time_us),
-                nmse, (stats.flags & OB_STAT_FLAG_CPU_FALLBACK) ? 1 : 0);
+                nmse, (stats.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) ? 1 : 0);
     return ok;
   };
 
   bool ok1 = run_case("40sigma_peel_1x1536x256", false);
   bool ok2 = run_case("12spike_tpu_retry_1x1536x256", true);
-  ob_context_destroy(ctx);
+  freetpu_context_destroy(ctx);
   return (ok1 && ok2) ? 0 : 1;
 }
 
 int run_test_quant_batch(int iters, int perf_mode, const char* dive_interp_path,
                          bool mock, bool profile) {
-  ob_config_t cfg = ob_config_default();
+  freetpu_config_t cfg = freetpu_config_default();
   cfg.mock_mode = mock ? 1 : 0;
   cfg.max_inflight = 16u;
   cfg.graph_cache_capacity = 256u;
   if (perf_mode >= 0) cfg.perf_mode = static_cast<uint32_t>(perf_mode);
 
-  ob_context_t* ctx = nullptr;
-  ob_status_t st = ob_context_create(&cfg, &ctx);
-  if (st != OB_OK || !ctx) {
-    std::fprintf(stderr, "quant-batch ob_context_create failed: %s\n", ob_status_string(st));
+  freetpu_context_t* ctx = nullptr;
+  freetpu_status_t st = freetpu_context_create(&cfg, &ctx);
+  if (st != FREETPU_OK || !ctx) {
+    std::fprintf(stderr, "quant-batch freetpu_context_create failed: %s\n", freetpu_status_string(st));
     return 1;
   }
-  if (profile) ob_context_set_profile(ctx, 1);
-  st = ob_gemm_register_builtin_emitter(ctx, dive_interp_path);
-  if (st != OB_OK) {
+  if (profile) freetpu_context_set_profile(ctx, 1);
+  st = freetpu_gemm_register_builtin_emitter(ctx, dive_interp_path);
+  if (st != FREETPU_OK) {
     std::fprintf(stderr, "quant-batch emitter failed: %s (%s)\n",
-                 ob_status_string(st), ob_context_last_error(ctx));
-    ob_context_destroy(ctx);
+                 freetpu_status_string(st), freetpu_context_last_error(ctx));
+    freetpu_context_destroy(ctx);
     return 1;
   }
 
@@ -1100,23 +1100,23 @@ int run_test_quant_batch(int iters, int perf_mode, const char* dive_interp_path,
   };
 
   auto make_q4 = [&](uint32_t K, uint32_t N,
-                     std::vector<ob_block_q4_0_t>* q4,
+                     std::vector<freetpu_block_q4_0_t>* q4,
                      std::vector<float>* deq) {
-    const uint32_t nb_k = K / OB_QK8_0;
+    const uint32_t nb_k = K / FREETPU_QK8_0;
     q4->resize(static_cast<size_t>(N) * nb_k);
     deq->resize(static_cast<size_t>(N) * K);
     for (uint32_t n = 0; n < N; ++n) {
       for (uint32_t bi = 0; bi < nb_k; ++bi) {
-        float tmp[OB_QK8_0];
+        float tmp[FREETPU_QK8_0];
         float am = 0.0f;
-        for (uint32_t j = 0; j < OB_QK8_0; ++j) {
+        for (uint32_t j = 0; j < FREETPU_QK8_0; ++j) {
           tmp[j] = next_g();
           float av = std::fabs(tmp[j]);
           if (av > am) am = av;
         }
         uint16_t dh = fp32_to_fp16(am > 0.0f ? (am / 7.0f) : 1.0f);
         float d = fp16_to_fp32(dh);
-        ob_block_q4_0_t& blk = (*q4)[static_cast<size_t>(n) * nb_k + bi];
+        freetpu_block_q4_0_t& blk = (*q4)[static_cast<size_t>(n) * nb_k + bi];
         blk.d = dh;
         for (uint32_t j = 0; j < 16u; ++j) {
           long q0 = (d > 0.0f) ? std::lround(tmp[j] / d) : 0L;
@@ -1126,38 +1126,38 @@ int run_test_quant_batch(int iters, int perf_mode, const char* dive_interp_path,
           if (q1 < -8) q1 = -8;
           if (q1 > 7) q1 = 7;
           blk.qs[j] = static_cast<uint8_t>((q0 + 8) | ((q1 + 8) << 4));
-          (*deq)[static_cast<size_t>(n) * K + bi * OB_QK8_0 + j] = d * static_cast<float>(q0);
-          (*deq)[static_cast<size_t>(n) * K + bi * OB_QK8_0 + j + 16u] = d * static_cast<float>(q1);
+          (*deq)[static_cast<size_t>(n) * K + bi * FREETPU_QK8_0 + j] = d * static_cast<float>(q0);
+          (*deq)[static_cast<size_t>(n) * K + bi * FREETPU_QK8_0 + j + 16u] = d * static_cast<float>(q1);
         }
       }
     }
   };
 
   auto make_q8 = [&](uint32_t K, uint32_t N,
-                     std::vector<ob_block_q8_0_t>* q8,
+                     std::vector<freetpu_block_q8_0_t>* q8,
                      std::vector<float>* deq) {
-    const uint32_t nb_k = K / OB_QK8_0;
+    const uint32_t nb_k = K / FREETPU_QK8_0;
     q8->resize(static_cast<size_t>(N) * nb_k);
     deq->resize(static_cast<size_t>(N) * K);
     for (uint32_t n = 0; n < N; ++n) {
       for (uint32_t bi = 0; bi < nb_k; ++bi) {
-        float tmp[OB_QK8_0];
+        float tmp[FREETPU_QK8_0];
         float am = 0.0f;
-        for (uint32_t j = 0; j < OB_QK8_0; ++j) {
+        for (uint32_t j = 0; j < FREETPU_QK8_0; ++j) {
           tmp[j] = next_g();
           float av = std::fabs(tmp[j]);
           if (av > am) am = av;
         }
         uint16_t dh = fp32_to_fp16(am > 0.0f ? (am / 127.0f) : 1.0f);
         float d = fp16_to_fp32(dh);
-        ob_block_q8_0_t& blk = (*q8)[static_cast<size_t>(n) * nb_k + bi];
+        freetpu_block_q8_0_t& blk = (*q8)[static_cast<size_t>(n) * nb_k + bi];
         blk.d = dh;
-        for (uint32_t j = 0; j < OB_QK8_0; ++j) {
+        for (uint32_t j = 0; j < FREETPU_QK8_0; ++j) {
           long q = (d > 0.0f) ? std::lround(tmp[j] / d) : 0L;
           if (q < -127) q = -127;
           if (q > 127) q = 127;
           blk.qs[j] = static_cast<int8_t>(q);
-          (*deq)[static_cast<size_t>(n) * K + bi * OB_QK8_0 + j] = d * static_cast<float>(q);
+          (*deq)[static_cast<size_t>(n) * K + bi * FREETPU_QK8_0 + j] = d * static_cast<float>(q);
         }
       }
     }
@@ -1173,9 +1173,9 @@ int run_test_quant_batch(int iters, int perf_mode, const char* dive_interp_path,
         const float* arow = a.data() + static_cast<size_t>(m) * K;
         const float* brow = b_deq.data() + static_cast<size_t>(n) * K;
         for (uint32_t k = 0; k < K; ++k) acc += static_cast<double>(arow[k]) * static_cast<double>(brow[k]);
-        if (act == OB_ACT_SILU) {
+        if (act == FREETPU_ACT_SILU) {
           acc = acc / (1.0 + std::exp(-acc));
-        } else if (act == OB_ACT_GELU) {
+        } else if (act == FREETPU_ACT_GELU) {
           acc = 0.5 * acc * (1.0 + std::tanh(0.7978845608028654 * (acc + 0.044715 * acc * acc * acc)));
         }
         double diff = static_cast<double>(got[static_cast<size_t>(m) * N + n]) - acc;
@@ -1194,28 +1194,28 @@ int run_test_quant_batch(int iters, int perf_mode, const char* dive_interp_path,
     constexpr uint32_t M = 1u, K = 576u, Nq = 576u, Nkv = 192u;
     std::vector<float> a(K);
     for (float& v : a) v = next_g();
-    std::vector<ob_block_q4_0_t> bq, bk, bv;
+    std::vector<freetpu_block_q4_0_t> bq, bk, bv;
     std::vector<float> dq, dk, dv;
     make_q4(K, Nq, &bq, &dq);
     make_q4(K, Nkv, &bk, &dk);
     make_q4(K, Nkv, &bv, &dv);
     std::vector<float> cq(Nq, 0.0f), ck(Nkv, 0.0f), cv(Nkv, 0.0f);
-    ob_gemm_f32_quant_job_t jobs[3] {};
-    jobs[0] = {bq.data(), cq.data(), Nq,  OB_ACT_NONE, 1u, {0, 0, 0}};
-    jobs[1] = {bk.data(), ck.data(), Nkv, OB_ACT_NONE, 1u, {0, 0, 0}};
-    jobs[2] = {bv.data(), cv.data(), Nkv, OB_ACT_NONE, 1u, {0, 0, 0}};
+    freetpu_gemm_f32_quant_job_t jobs[3] {};
+    jobs[0] = {bq.data(), cq.data(), Nq,  FREETPU_ACT_NONE, 1u, {0, 0, 0}};
+    jobs[1] = {bk.data(), ck.data(), Nkv, FREETPU_ACT_NONE, 1u, {0, 0, 0}};
+    jobs[2] = {bv.data(), cv.data(), Nkv, FREETPU_ACT_NONE, 1u, {0, 0, 0}};
 
-    ob_invoke_stats_t s_cold {}, s_warm {};
-    st = ob_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, jobs, 3u, &s_cold);
-    if (profile) ob_context_reset_profile(ctx);
-    for (int it = 0; st == OB_OK && it < std::max(1, iters); ++it) {
-      st = ob_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, jobs, 3u, &s_warm);
+    freetpu_invoke_stats_t s_cold {}, s_warm {};
+    st = freetpu_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, jobs, 3u, &s_cold);
+    if (profile) freetpu_context_reset_profile(ctx);
+    for (int it = 0; st == FREETPU_OK && it < std::max(1, iters); ++it) {
+      st = freetpu_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, jobs, 3u, &s_warm);
     }
-    double e_q = nmse_vs_ref(a, dq, cq, M, K, Nq, OB_ACT_NONE);
-    double e_k = nmse_vs_ref(a, dk, ck, M, K, Nkv, OB_ACT_NONE);
-    double e_v = nmse_vs_ref(a, dv, cv, M, K, Nkv, OB_ACT_NONE);
+    double e_q = nmse_vs_ref(a, dq, cq, M, K, Nq, FREETPU_ACT_NONE);
+    double e_k = nmse_vs_ref(a, dk, ck, M, K, Nkv, FREETPU_ACT_NONE);
+    double e_v = nmse_vs_ref(a, dv, cv, M, K, Nkv, FREETPU_ACT_NONE);
     double max_e = std::max(e_q, std::max(e_k, e_v));
-    bool ok = (st == OB_OK) && (s_warm.tiles_dispatched == exp_qkv_tiles) &&
+    bool ok = (st == FREETPU_OK) && (s_warm.tiles_dispatched == exp_qkv_tiles) &&
               (s_warm.cache_hits == exp_qkv_tiles) &&
               std::isfinite(e_q) && (e_q < 1.5e-3) &&
               std::isfinite(e_k) && (e_k < 1.5e-3) &&
@@ -1236,28 +1236,28 @@ int run_test_quant_batch(int iters, int perf_mode, const char* dive_interp_path,
     constexpr uint32_t M = 1u, K = 1536u, Nq = 1536u, Nkv = 256u;
     std::vector<float> a(K);
     for (float& v : a) v = next_g();
-    std::vector<ob_block_q8_0_t> bq, bk, bv;
+    std::vector<freetpu_block_q8_0_t> bq, bk, bv;
     std::vector<float> dq, dk, dv;
     make_q8(K, Nq, &bq, &dq);
     make_q8(K, Nkv, &bk, &dk);
     make_q8(K, Nkv, &bv, &dv);
     std::vector<float> cq(Nq, 0.0f), ck(Nkv, 0.0f), cv(Nkv, 0.0f);
-    ob_gemm_f32_quant_job_t jobs[3] {};
-    jobs[0] = {bq.data(), cq.data(), Nq,  OB_ACT_NONE, 0u, {0, 0, 0}};
-    jobs[1] = {bk.data(), ck.data(), Nkv, OB_ACT_NONE, 0u, {0, 0, 0}};
-    jobs[2] = {bv.data(), cv.data(), Nkv, OB_ACT_NONE, 0u, {0, 0, 0}};
+    freetpu_gemm_f32_quant_job_t jobs[3] {};
+    jobs[0] = {bq.data(), cq.data(), Nq,  FREETPU_ACT_NONE, 0u, {0, 0, 0}};
+    jobs[1] = {bk.data(), ck.data(), Nkv, FREETPU_ACT_NONE, 0u, {0, 0, 0}};
+    jobs[2] = {bv.data(), cv.data(), Nkv, FREETPU_ACT_NONE, 0u, {0, 0, 0}};
 
-    ob_invoke_stats_t s_cold {}, s_warm {};
-    st = ob_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, jobs, 3u, &s_cold);
-    if (profile) ob_context_reset_profile(ctx);
-    for (int it = 0; st == OB_OK && it < std::max(1, iters); ++it) {
-      st = ob_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, jobs, 3u, &s_warm);
+    freetpu_invoke_stats_t s_cold {}, s_warm {};
+    st = freetpu_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, jobs, 3u, &s_cold);
+    if (profile) freetpu_context_reset_profile(ctx);
+    for (int it = 0; st == FREETPU_OK && it < std::max(1, iters); ++it) {
+      st = freetpu_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, jobs, 3u, &s_warm);
     }
-    double e_q = nmse_vs_ref(a, dq, cq, M, K, Nq, OB_ACT_NONE);
-    double e_k = nmse_vs_ref(a, dk, ck, M, K, Nkv, OB_ACT_NONE);
-    double e_v = nmse_vs_ref(a, dv, cv, M, K, Nkv, OB_ACT_NONE);
+    double e_q = nmse_vs_ref(a, dq, cq, M, K, Nq, FREETPU_ACT_NONE);
+    double e_k = nmse_vs_ref(a, dk, ck, M, K, Nkv, FREETPU_ACT_NONE);
+    double e_v = nmse_vs_ref(a, dv, cv, M, K, Nkv, FREETPU_ACT_NONE);
     double max_e = std::max(e_q, std::max(e_k, e_v));
-    bool ok = (st == OB_OK) && (s_warm.tiles_dispatched == exp_qkv_tiles) &&
+    bool ok = (st == FREETPU_OK) && (s_warm.tiles_dispatched == exp_qkv_tiles) &&
               (s_warm.cache_hits == exp_qkv_tiles) &&
               std::isfinite(e_q) && (e_q < 1.5e-3) &&
               std::isfinite(e_k) && (e_k < 1.5e-3) &&
@@ -1278,7 +1278,7 @@ int run_test_quant_batch(int iters, int perf_mode, const char* dive_interp_path,
     constexpr uint32_t M = 64u, K = 576u, Nq = 576u, Nkv = 192u;
     std::vector<float> a(static_cast<size_t>(M) * K);
     for (float& v : a) v = next_g() * 0.25f;
-    std::vector<ob_block_q4_0_t> bq, bk, bv;
+    std::vector<freetpu_block_q4_0_t> bq, bk, bv;
     std::vector<float> dq, dk, dv;
     make_q4(K, Nq, &bq, &dq);
     make_q4(K, Nkv, &bk, &dk);
@@ -1286,22 +1286,22 @@ int run_test_quant_batch(int iters, int perf_mode, const char* dive_interp_path,
     std::vector<float> cq(static_cast<size_t>(M) * Nq, 0.0f);
     std::vector<float> ck(static_cast<size_t>(M) * Nkv, 0.0f);
     std::vector<float> cv(static_cast<size_t>(M) * Nkv, 0.0f);
-    ob_gemm_f32_quant_job_t jobs[3] {};
-    jobs[0] = {bq.data(), cq.data(), Nq,  OB_ACT_NONE, 1u, {0, 0, 0}};
-    jobs[1] = {bk.data(), ck.data(), Nkv, OB_ACT_NONE, 1u, {0, 0, 0}};
-    jobs[2] = {bv.data(), cv.data(), Nkv, OB_ACT_NONE, 1u, {0, 0, 0}};
+    freetpu_gemm_f32_quant_job_t jobs[3] {};
+    jobs[0] = {bq.data(), cq.data(), Nq,  FREETPU_ACT_NONE, 1u, {0, 0, 0}};
+    jobs[1] = {bk.data(), ck.data(), Nkv, FREETPU_ACT_NONE, 1u, {0, 0, 0}};
+    jobs[2] = {bv.data(), cv.data(), Nkv, FREETPU_ACT_NONE, 1u, {0, 0, 0}};
 
-    ob_invoke_stats_t s_cold {}, s_warm {};
-    st = ob_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, jobs, 3u, &s_cold);
-    if (profile) ob_context_reset_profile(ctx);
-    for (int it = 0; st == OB_OK && it < std::max(1, iters); ++it) {
-      st = ob_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, jobs, 3u, &s_warm);
+    freetpu_invoke_stats_t s_cold {}, s_warm {};
+    st = freetpu_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, jobs, 3u, &s_cold);
+    if (profile) freetpu_context_reset_profile(ctx);
+    for (int it = 0; st == FREETPU_OK && it < std::max(1, iters); ++it) {
+      st = freetpu_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, jobs, 3u, &s_warm);
     }
-    double e_q = nmse_vs_ref(a, dq, cq, M, K, Nq, OB_ACT_NONE);
-    double e_k = nmse_vs_ref(a, dk, ck, M, K, Nkv, OB_ACT_NONE);
-    double e_v = nmse_vs_ref(a, dv, cv, M, K, Nkv, OB_ACT_NONE);
+    double e_q = nmse_vs_ref(a, dq, cq, M, K, Nq, FREETPU_ACT_NONE);
+    double e_k = nmse_vs_ref(a, dk, ck, M, K, Nkv, FREETPU_ACT_NONE);
+    double e_v = nmse_vs_ref(a, dv, cv, M, K, Nkv, FREETPU_ACT_NONE);
     double max_e = std::max(e_q, std::max(e_k, e_v));
-    bool ok = (st == OB_OK) && (s_warm.tiles_dispatched == exp_qkv_tiles) &&
+    bool ok = (st == FREETPU_OK) && (s_warm.tiles_dispatched == exp_qkv_tiles) &&
               (s_warm.cache_hits == exp_qkv_tiles) &&
               std::isfinite(e_q) && (e_q < 2.0e-3) &&
               std::isfinite(e_k) && (e_k < 2.0e-3) &&
@@ -1322,26 +1322,26 @@ int run_test_quant_batch(int iters, int perf_mode, const char* dive_interp_path,
     constexpr uint32_t M = 64u, K = 576u, N = 1536u;
     std::vector<float> a(static_cast<size_t>(M) * K);
     for (float& v : a) v = next_g() * 0.25f;
-    std::vector<ob_block_q4_0_t> bg, bu;
+    std::vector<freetpu_block_q4_0_t> bg, bu;
     std::vector<float> dg, du;
     make_q4(K, N, &bg, &dg);
     make_q4(K, N, &bu, &du);
     std::vector<float> cg(static_cast<size_t>(M) * N, 0.0f);
     std::vector<float> cu(static_cast<size_t>(M) * N, 0.0f);
-    ob_gemm_f32_quant_job_t jobs[2] {};
-    jobs[0] = {bg.data(), cg.data(), N, OB_ACT_SILU, 1u, {0, 0, 0}};
-    jobs[1] = {bu.data(), cu.data(), N, OB_ACT_NONE, 1u, {0, 0, 0}};
+    freetpu_gemm_f32_quant_job_t jobs[2] {};
+    jobs[0] = {bg.data(), cg.data(), N, FREETPU_ACT_SILU, 1u, {0, 0, 0}};
+    jobs[1] = {bu.data(), cu.data(), N, FREETPU_ACT_NONE, 1u, {0, 0, 0}};
 
-    ob_invoke_stats_t s_cold {}, s_warm {};
-    st = ob_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, jobs, 2u, &s_cold);
-    if (profile) ob_context_reset_profile(ctx);
-    for (int it = 0; st == OB_OK && it < std::max(1, iters); ++it) {
-      st = ob_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, jobs, 2u, &s_warm);
+    freetpu_invoke_stats_t s_cold {}, s_warm {};
+    st = freetpu_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, jobs, 2u, &s_cold);
+    if (profile) freetpu_context_reset_profile(ctx);
+    for (int it = 0; st == FREETPU_OK && it < std::max(1, iters); ++it) {
+      st = freetpu_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, jobs, 2u, &s_warm);
     }
-    double e_g = nmse_vs_ref(a, dg, cg, M, K, N, OB_ACT_SILU);
-    double e_u = nmse_vs_ref(a, du, cu, M, K, N, OB_ACT_NONE);
+    double e_g = nmse_vs_ref(a, dg, cg, M, K, N, FREETPU_ACT_SILU);
+    double e_u = nmse_vs_ref(a, du, cu, M, K, N, FREETPU_ACT_NONE);
     double max_e = std::max(e_g, e_u);
-    bool ok = (st == OB_OK) && (s_warm.tiles_dispatched == 2u) &&
+    bool ok = (st == FREETPU_OK) && (s_warm.tiles_dispatched == 2u) &&
               (s_warm.cache_hits == 2u) &&
               std::isfinite(e_g) && (e_g < 2.0e-3) &&
               std::isfinite(e_u) && (e_u < 2.0e-3);
@@ -1361,20 +1361,20 @@ int run_test_quant_batch(int iters, int perf_mode, const char* dive_interp_path,
     constexpr uint32_t M = 64u, K = 1536u, N = 1536u;
     std::vector<float> a(static_cast<size_t>(M) * K);
     for (float& v : a) v = next_g() * 0.25f;
-    std::vector<ob_block_q4_0_t> bw;
+    std::vector<freetpu_block_q4_0_t> bw;
     std::vector<float> dw;
     make_q4(K, N, &bw, &dw);
     std::vector<float> cw(static_cast<size_t>(M) * N, 0.0f);
-    ob_gemm_f32_quant_job_t job {bw.data(), cw.data(), N, OB_ACT_NONE, 1u, {0, 0, 0}};
+    freetpu_gemm_f32_quant_job_t job {bw.data(), cw.data(), N, FREETPU_ACT_NONE, 1u, {0, 0, 0}};
 
-    ob_invoke_stats_t s_cold {}, s_warm {};
-    st = ob_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, &job, 1u, &s_cold);
-    if (profile) ob_context_reset_profile(ctx);
-    for (int it = 0; st == OB_OK && it < std::max(1, iters); ++it) {
-      st = ob_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, &job, 1u, &s_warm);
+    freetpu_invoke_stats_t s_cold {}, s_warm {};
+    st = freetpu_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, &job, 1u, &s_cold);
+    if (profile) freetpu_context_reset_profile(ctx);
+    for (int it = 0; st == FREETPU_OK && it < std::max(1, iters); ++it) {
+      st = freetpu_gemm_matmul_f32_quant_batch(ctx, a.data(), M, K, &job, 1u, &s_warm);
     }
-    double e_w = nmse_vs_ref(a, dw, cw, M, K, N, OB_ACT_NONE);
-    bool ok = (st == OB_OK) && (s_warm.tiles_dispatched == 1u) &&
+    double e_w = nmse_vs_ref(a, dw, cw, M, K, N, FREETPU_ACT_NONE);
+    bool ok = (st == FREETPU_OK) && (s_warm.tiles_dispatched == 1u) &&
               (s_warm.cache_hits == 1u) && (e_w < 2.0e-3);
     if (!ok) all_ok = false;
     std::printf("quant_batch[q4_prefill_64x1536x1536]: ok=%d pm=%u wl=%d tiles=%u hits=%u cold_us=%llu warm_hw_us=%llu warm_wall_us=%llu nmse=%.2e\n",
@@ -1387,33 +1387,33 @@ int run_test_quant_batch(int iters, int perf_mode, const char* dive_interp_path,
     if (profile) print_profile_line("q4_prefill_64x1536x1536", ctx);
   }
 
-  ob_context_destroy(ctx);
+  freetpu_context_destroy(ctx);
   return all_ok ? 0 : 1;
 }
 
 int run_test_swiglu(int iters, int perf_mode, const char* dive_interp_path,
                     bool mock, bool profile) {
-  ob_config_t cfg = ob_config_default();
+  freetpu_config_t cfg = freetpu_config_default();
   cfg.mock_mode = mock ? 1 : 0;
   cfg.max_inflight = 16u;
   cfg.graph_cache_capacity = 256u;
   if (perf_mode >= 0) cfg.perf_mode = static_cast<uint32_t>(perf_mode);
 
-  ob_context_t* ctx = nullptr;
-  ob_status_t st = ob_context_create(&cfg, &ctx);
-  if (st != OB_OK || !ctx) {
-    std::fprintf(stderr, "swiglu ob_context_create failed: %s\n", ob_status_string(st));
+  freetpu_context_t* ctx = nullptr;
+  freetpu_status_t st = freetpu_context_create(&cfg, &ctx);
+  if (st != FREETPU_OK || !ctx) {
+    std::fprintf(stderr, "swiglu freetpu_context_create failed: %s\n", freetpu_status_string(st));
     return 1;
   }
-  if (profile) ob_context_set_profile(ctx, 1);
+  if (profile) freetpu_context_set_profile(ctx, 1);
   // Enable opt-in fast SwiGLU chaining + M=64 prefill inside --test-swiglu so M=1 and M=64 shapes are verified
   ctx->swiglu_fast_chain_enabled = true;
   ctx->swiglu_prefill_enabled = true;
-  st = ob_gemm_register_builtin_emitter(ctx, dive_interp_path);
-  if (st != OB_OK) {
+  st = freetpu_gemm_register_builtin_emitter(ctx, dive_interp_path);
+  if (st != FREETPU_OK) {
     std::fprintf(stderr, "swiglu emitter failed: %s (%s)\n",
-                 ob_status_string(st), ob_context_last_error(ctx));
-    ob_context_destroy(ctx);
+                 freetpu_status_string(st), freetpu_context_last_error(ctx));
+    freetpu_context_destroy(ctx);
     return 1;
   }
 
@@ -1458,18 +1458,18 @@ int run_test_swiglu(int iters, int perf_mode, const char* dive_interp_path,
     std::vector<int8_t> y(static_cast<size_t>(c.M) * c.N, 0);
     std::vector<int8_t> y_ref(static_cast<size_t>(c.M) * c.N, 0);
 
-    ob_swiglu_int8_desc_t d{};
+    freetpu_swiglu_int8_desc_t d{};
     d.m_dim = c.M; d.k_dim = c.K; d.h_dim = c.H; d.n_dim = c.N;
     d.s_in = c.s_in; d.s_wg = c.s_wg; d.s_gate = c.s_gate;
     d.s_wu = c.s_wu; d.s_up = c.s_up; d.s_silu = c.s_silu;
     d.s_prod = c.s_prod; d.s_wd = c.s_wd; d.s_out = c.s_out;
     d.wg_hk = wg.data(); d.wu_hk = wu.data(); d.wd_nh = wd.data();
 
-    ob_invoke_stats_t sc{}, sw{};
-    st = ob_gemm_swiglu_int8(ctx, x.data(), &d, y.data(), &sc);
-    if (profile) ob_context_reset_profile(ctx);
-    for (int it = 0; st == OB_OK && it < std::max(1, iters); ++it) {
-      st = ob_gemm_swiglu_int8(ctx, x.data(), &d, y.data(), &sw);
+    freetpu_invoke_stats_t sc{}, sw{};
+    st = freetpu_gemm_swiglu_int8(ctx, x.data(), &d, y.data(), &sc);
+    if (profile) freetpu_context_reset_profile(ctx);
+    for (int it = 0; st == FREETPU_OK && it < std::max(1, iters); ++it) {
+      st = freetpu_gemm_swiglu_int8(ctx, x.data(), &d, y.data(), &sw);
     }
     ob::simulate_swiglu_hw_exact(x.data(), d, y_ref.data());
     int max_err = 0;
@@ -1478,15 +1478,15 @@ int run_test_swiglu(int iters, int perf_mode, const char* dive_interp_path,
       if (e > max_err) max_err = e;
     }
     const bool stats_ok = (sc.tiles_dispatched == 1u) && (sw.tiles_dispatched == 1u) &&
-                          ((sc.flags & OB_STAT_FLAG_EMITTER_USED) != 0u) &&
-                          ((sw.flags & OB_STAT_FLAG_EMITTER_USED) != 0u) &&
-                          ((sc.flags & OB_STAT_FLAG_CPU_FALLBACK) == 0u) &&
-                          ((sw.flags & OB_STAT_FLAG_CPU_FALLBACK) == 0u) &&
+                          ((sc.flags & FREETPU_STAT_FLAG_EMITTER_USED) != 0u) &&
+                          ((sw.flags & FREETPU_STAT_FLAG_EMITTER_USED) != 0u) &&
+                          ((sc.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) == 0u) &&
+                          ((sw.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) == 0u) &&
                           (sw.cache_hits == 1u) &&
                           (ctx->mock_mode ||
-                           (((sc.flags & OB_STAT_FLAG_MOCK) == 0u) &&
-                            ((sw.flags & OB_STAT_FLAG_MOCK) == 0u)));
-    bool ok = (st == OB_OK) && (max_err == 0) && stats_ok;
+                           (((sc.flags & FREETPU_STAT_FLAG_MOCK) == 0u) &&
+                            ((sw.flags & FREETPU_STAT_FLAG_MOCK) == 0u)));
+    bool ok = (st == FREETPU_OK) && (max_err == 0) && stats_ok;
     if (!ok) all_ok = false;
     std::printf("swiglu[%s]: ok=%d pm=%u wl=%d tiles=%u/%u hits=%u flags=0x%x max_abs_err=%d cold_us=%llu warm_hw_us=%llu warm_wall_us=%llu\n",
                 c.label, ok ? 1 : 0, ctx->cfg.perf_mode, ctx->fw_wakelock_held ? 1 : 0,
@@ -1498,52 +1498,52 @@ int run_test_swiglu(int iters, int perf_mode, const char* dive_interp_path,
     if (profile) print_profile_line(c.label, ctx);
   }
 
-  // Part B: End-to-end FP32 Q8_0 / Q4_0 ob_gemm_swiglu_f32_quant live NMSE & latency
+  // Part B: End-to-end FP32 Q8_0 / Q4_0 freetpu_gemm_swiglu_f32_quant live NMSE & latency
   auto make_q8 = [&](uint32_t rows, uint32_t cols, float scale,
-                     std::vector<ob_block_q8_0_t>* q8, std::vector<float>* deq) {
-    const uint32_t nb = cols / OB_QK8_0;
+                     std::vector<freetpu_block_q8_0_t>* q8, std::vector<float>* deq) {
+    const uint32_t nb = cols / FREETPU_QK8_0;
     q8->resize(static_cast<size_t>(rows) * nb);
     deq->resize(static_cast<size_t>(rows) * cols);
     for (uint32_t r = 0u; r < rows; ++r) {
       for (uint32_t bi = 0u; bi < nb; ++bi) {
-        float tmp[OB_QK8_0];
+        float tmp[FREETPU_QK8_0];
         float am = 0.0f;
-        for (uint32_t j = 0u; j < OB_QK8_0; ++j) {
+        for (uint32_t j = 0u; j < FREETPU_QK8_0; ++j) {
           tmp[j] = next_g() * scale;
           float av = std::fabs(tmp[j]);
           if (av > am) am = av;
         }
         uint16_t dh = fp32_to_fp16(am > 0.0f ? (am / 127.0f) : 1.0f);
         float d = fp16_to_fp32(dh);
-        ob_block_q8_0_t& blk = (*q8)[static_cast<size_t>(r) * nb + bi];
+        freetpu_block_q8_0_t& blk = (*q8)[static_cast<size_t>(r) * nb + bi];
         blk.d = dh;
-        for (uint32_t j = 0u; j < OB_QK8_0; ++j) {
+        for (uint32_t j = 0u; j < FREETPU_QK8_0; ++j) {
           long q = (d > 0.0f) ? std::lround(tmp[j] / d) : 0L;
           if (q < -127) q = -127;
           if (q > 127) q = 127;
           blk.qs[j] = static_cast<int8_t>(q);
-          (*deq)[static_cast<size_t>(r) * cols + bi * OB_QK8_0 + j] = d * static_cast<float>(q);
+          (*deq)[static_cast<size_t>(r) * cols + bi * FREETPU_QK8_0 + j] = d * static_cast<float>(q);
         }
       }
     }
   };
   auto make_q4 = [&](uint32_t rows, uint32_t cols, float scale,
-                     std::vector<ob_block_q4_0_t>* q4, std::vector<float>* deq) {
-    const uint32_t nb = cols / OB_QK8_0;
+                     std::vector<freetpu_block_q4_0_t>* q4, std::vector<float>* deq) {
+    const uint32_t nb = cols / FREETPU_QK8_0;
     q4->resize(static_cast<size_t>(rows) * nb);
     deq->resize(static_cast<size_t>(rows) * cols);
     for (uint32_t r = 0u; r < rows; ++r) {
       for (uint32_t bi = 0u; bi < nb; ++bi) {
-        float tmp[OB_QK8_0];
+        float tmp[FREETPU_QK8_0];
         float am = 0.0f;
-        for (uint32_t j = 0u; j < OB_QK8_0; ++j) {
+        for (uint32_t j = 0u; j < FREETPU_QK8_0; ++j) {
           tmp[j] = next_g() * scale;
           float av = std::fabs(tmp[j]);
           if (av > am) am = av;
         }
         uint16_t dh = fp32_to_fp16(am > 0.0f ? (am / 7.0f) : 1.0f);
         float d = fp16_to_fp32(dh);
-        ob_block_q4_0_t& blk = (*q4)[static_cast<size_t>(r) * nb + bi];
+        freetpu_block_q4_0_t& blk = (*q4)[static_cast<size_t>(r) * nb + bi];
         blk.d = dh;
         for (uint32_t j = 0u; j < 16u; ++j) {
           long q0 = (d > 0.0f) ? std::lround(tmp[j] / d) : 0L;
@@ -1553,8 +1553,8 @@ int run_test_swiglu(int iters, int perf_mode, const char* dive_interp_path,
           if (q1 < -8) q1 = -8;
           if (q1 > 7) q1 = 7;
           blk.qs[j] = static_cast<uint8_t>((q0 + 8) | ((q1 + 8) << 4));
-          (*deq)[static_cast<size_t>(r) * cols + bi * OB_QK8_0 + j] = d * static_cast<float>(q0);
-          (*deq)[static_cast<size_t>(r) * cols + bi * OB_QK8_0 + j + 16u] = d * static_cast<float>(q1);
+          (*deq)[static_cast<size_t>(r) * cols + bi * FREETPU_QK8_0 + j] = d * static_cast<float>(q0);
+          (*deq)[static_cast<size_t>(r) * cols + bi * FREETPU_QK8_0 + j + 16u] = d * static_cast<float>(q1);
         }
       }
     }
@@ -1607,8 +1607,8 @@ int run_test_swiglu(int iters, int perf_mode, const char* dive_interp_path,
   for (const F32Case& fc : f32_cases) {
     std::vector<float> a(static_cast<size_t>(fc.M) * fc.K);
     for (float& v : a) v = next_g() * 0.8f;
-    std::vector<ob_block_q8_0_t> g8, u8, d8;
-    std::vector<ob_block_q4_0_t> g4, u4, d4;
+    std::vector<freetpu_block_q8_0_t> g8, u8, d8;
+    std::vector<freetpu_block_q4_0_t> g4, u4, d4;
     std::vector<float> gd, ud, dd;
     if (fc.is_q4) {
       make_q4(fc.H, fc.K, 0.04f, &g4, &gd);
@@ -1620,28 +1620,28 @@ int run_test_swiglu(int iters, int perf_mode, const char* dive_interp_path,
       make_q8(fc.N, fc.H, 0.05f, &d8, &dd);
     }
     std::vector<float> c_out(static_cast<size_t>(fc.M) * fc.N, 0.0f);
-    ob_gemm_swiglu_quant_desc_t sd{};
+    freetpu_gemm_swiglu_quant_desc_t sd{};
     sd.w_gate_hk = fc.is_q4 ? static_cast<const void*>(g4.data()) : static_cast<const void*>(g8.data());
     sd.w_up_hk   = fc.is_q4 ? static_cast<const void*>(u4.data()) : static_cast<const void*>(u8.data());
     sd.w_down_nh = fc.is_q4 ? static_cast<const void*>(d4.data()) : static_cast<const void*>(d8.data());
     sd.m_dim = fc.M; sd.k_dim = fc.K; sd.h_dim = fc.H; sd.n_dim = fc.N;
     sd.gate_is_q4_0 = fc.is_q4; sd.up_is_q4_0 = fc.is_q4; sd.down_is_q4_0 = fc.is_q4;
 
-    ob_invoke_stats_t sc{}, sw{};
-    st = ob_gemm_swiglu_f32_quant(ctx, a.data(), &sd, c_out.data(), &sc);
-    if (profile) ob_context_reset_profile(ctx);
-    ob_profile_stats_t p0{}, p1{};
-    (void)ob_context_get_profile(ctx, &p0);
+    freetpu_invoke_stats_t sc{}, sw{};
+    st = freetpu_gemm_swiglu_f32_quant(ctx, a.data(), &sd, c_out.data(), &sc);
+    if (profile) freetpu_context_reset_profile(ctx);
+    freetpu_profile_stats_t p0{}, p1{};
+    (void)freetpu_context_get_profile(ctx, &p0);
     const int warm_iters = std::max(1, iters);
-    for (int it = 0; st == OB_OK && it < warm_iters; ++it) {
-      st = ob_gemm_swiglu_f32_quant(ctx, a.data(), &sd, c_out.data(), &sw);
+    for (int it = 0; st == FREETPU_OK && it < warm_iters; ++it) {
+      st = freetpu_gemm_swiglu_f32_quant(ctx, a.data(), &sd, c_out.data(), &sw);
     }
-    (void)ob_context_get_profile(ctx, &p1);
+    (void)freetpu_context_get_profile(ctx, &p1);
     const uint64_t d_chained = p1.swiglu_chunks_chained - p0.swiglu_chunks_chained;
     const uint64_t d_fb = p1.swiglu_fallbacks - p0.swiglu_fallbacks;
     double nmse = swiglu_ref_nmse(a, gd, ud, dd, c_out, fc.M, fc.K, fc.H, fc.N);
     const bool expect_chained = !(fc.is_q4 != 0u && fc.M > 8u);
-    bool ok = (st == OB_OK) &&
+    bool ok = (st == FREETPU_OK) &&
               (expect_chained
                    ? (sw.tiles_dispatched == fc.exp_chunks &&
                       sw.cache_hits == fc.exp_chunks &&
@@ -1663,29 +1663,29 @@ int run_test_swiglu(int iters, int perf_mode, const char* dive_interp_path,
     if (profile) print_profile_line(fc.label, ctx);
   }
 
-  ob_context_destroy(ctx);
+  freetpu_context_destroy(ctx);
   return all_ok ? 0 : 1;
 }
 
 int run_test_w8a16(int iters, int perf_mode, const char* dive_interp_path, bool mock, bool profile) {
-  ob_config_t cfg = ob_config_default();
+  freetpu_config_t cfg = freetpu_config_default();
   cfg.mock_mode = mock ? 1 : 0;
   cfg.max_inflight = 16u;
   cfg.graph_cache_capacity = 64u;
   if (perf_mode >= 0) cfg.perf_mode = static_cast<uint32_t>(perf_mode);
 
-  ob_context_t* ctx = nullptr;
-  ob_status_t st = ob_context_create(&cfg, &ctx);
-  if (st != OB_OK || !ctx) {
-    std::fprintf(stderr, "w8a16 ob_context_create failed: %s\n", ob_status_string(st));
+  freetpu_context_t* ctx = nullptr;
+  freetpu_status_t st = freetpu_context_create(&cfg, &ctx);
+  if (st != FREETPU_OK || !ctx) {
+    std::fprintf(stderr, "w8a16 freetpu_context_create failed: %s\n", freetpu_status_string(st));
     return 1;
   }
-  if (profile) ob_context_set_profile(ctx, 1);
-  st = ob_gemm_register_builtin_emitter(ctx, dive_interp_path);
-  if (st != OB_OK) {
+  if (profile) freetpu_context_set_profile(ctx, 1);
+  st = freetpu_gemm_register_builtin_emitter(ctx, dive_interp_path);
+  if (st != FREETPU_OK) {
     std::fprintf(stderr, "w8a16 register_builtin_emitter failed: %s (%s)\n",
-                 ob_status_string(st), ob_context_last_error(ctx));
-    ob_context_destroy(ctx);
+                 freetpu_status_string(st), freetpu_context_last_error(ctx));
+    freetpu_context_destroy(ctx);
     return 1;
   }
 
@@ -1754,10 +1754,10 @@ int run_test_w8a16(int iters, int perf_mode, const char* dive_interp_path, bool 
     }
 
     std::vector<float> out(tc.N, 0.0f);
-    ob_invoke_stats_t sc{}, sw{};
-    st = ob_gemm_matmul_f32_w8a16_tile(ctx, a.data(), w.data(), sb.data(), tc.K, tc.N, out.data(), &sc);
-    for (int it = 0; st == OB_OK && it < std::max(1, iters); ++it) {
-      st = ob_gemm_matmul_f32_w8a16_tile(ctx, a.data(), w.data(), sb.data(), tc.K, tc.N, out.data(), &sw);
+    freetpu_invoke_stats_t sc{}, sw{};
+    st = freetpu_gemm_matmul_f32_w8a16_tile(ctx, a.data(), w.data(), sb.data(), tc.K, tc.N, out.data(), &sc);
+    for (int it = 0; st == FREETPU_OK && it < std::max(1, iters); ++it) {
+      st = freetpu_gemm_matmul_f32_w8a16_tile(ctx, a.data(), w.data(), sb.data(), tc.K, tc.N, out.data(), &sw);
     }
 
     bool finite_ok = true;
@@ -1773,7 +1773,7 @@ int run_test_w8a16(int iters, int perf_mode, const char* dive_interp_path, bool 
         ? (static_cast<double>(static_cast<size_t>(tc.K) * tc.N) /
            (static_cast<double>(sw.hw_execution_us) * 1e3))
         : 0.0;
-    const bool ok = (st == OB_OK) && finite_ok && (rel_l2 < 5e-4);
+    const bool ok = (st == FREETPU_OK) && finite_ok && (rel_l2 < 5e-4);
     if (!ok) all_ok = false;
     std::printf("w8a16[%s]: ok=%d pm=%u wl=%d hit=%u cold_us=%llu hw_us=%llu wall_us=%llu gbps=%.2f relL2=%.3e\n",
                 tc.label, ok ? 1 : 0, ctx->cfg.perf_mode, ctx->fw_wakelock_held ? 1 : 0,
@@ -1785,7 +1785,7 @@ int run_test_w8a16(int iters, int perf_mode, const char* dive_interp_path, bool 
   }
 
   if (profile) print_profile_line("w8a16", ctx);
-  ob_context_destroy(ctx);
+  freetpu_context_destroy(ctx);
   return all_ok ? 0 : 1;
 }
 
@@ -1890,72 +1890,72 @@ int main(int argc, char** argv) {
     return run_mock_smoke();
   }
 
-  ob_config_t cfg = ob_config_default();
+  freetpu_config_t cfg = freetpu_config_default();
   if (perf_mode >= 0) cfg.perf_mode = static_cast<uint32_t>(perf_mode);
-  ob_context_t* ctx = nullptr;
-  ob_status_t st = ob_context_create(&cfg, &ctx);
-  if (st != OB_OK || !ctx) {
-    std::fprintf(stderr, "ob_context_create failed: %s\n", ob_status_string(st));
+  freetpu_context_t* ctx = nullptr;
+  freetpu_status_t st = freetpu_context_create(&cfg, &ctx);
+  if (st != FREETPU_OK || !ctx) {
+    std::fprintf(stderr, "freetpu_context_create failed: %s\n", freetpu_status_string(st));
     return 1;
   }
-  if (profile) ob_context_set_profile(ctx, 1);
+  if (profile) freetpu_context_set_profile(ctx, 1);
 
-  ob_graph_t* graph = nullptr;
-  st = ob_graph_register_dgc0_file(ctx, dgc0_path, 0u, &graph);
-  if (st != OB_OK || !graph) {
-    std::fprintf(stderr, "ob_graph_register_dgc0_file failed: %s (%s)\n",
-                 ob_status_string(st), ob_context_last_error(ctx));
-    ob_context_destroy(ctx);
+  freetpu_graph_t* graph = nullptr;
+  st = freetpu_graph_register_dgc0_file(ctx, dgc0_path, 0u, &graph);
+  if (st != FREETPU_OK || !graph) {
+    std::fprintf(stderr, "freetpu_graph_register_dgc0_file failed: %s (%s)\n",
+                 freetpu_status_string(st), freetpu_context_last_error(ctx));
+    freetpu_context_destroy(ctx);
     return 1;
   }
 
-  ob_dgc0_info_t info {};
-  ob_graph_get_info(graph, &info);
+  freetpu_dgc0_info_t info {};
+  freetpu_graph_get_info(graph, &info);
 
-  std::vector<ob_buffer_t*> in_bufs(info.num_inputs, nullptr);
-  std::vector<ob_buffer_t*> out_bufs(info.num_outputs, nullptr);
+  std::vector<freetpu_buffer_t*> in_bufs(info.num_inputs, nullptr);
+  std::vector<freetpu_buffer_t*> out_bufs(info.num_outputs, nullptr);
 
   std::vector<uint8_t> in_blob;
   if (in_path && !read_file(in_path, &in_blob)) {
     std::fprintf(stderr, "Failed reading --in %s\n", in_path);
-    ob_graph_release(graph);
-    ob_context_destroy(ctx);
+    freetpu_graph_release(graph);
+    freetpu_context_destroy(ctx);
     return 1;
   }
 
   size_t cursor = 0;
   for (uint32_t i = 0; i < info.num_inputs; ++i) {
     size_t sz = static_cast<size_t>(info.input_sizes[i]);
-    st = ob_buffer_alloc(ctx, sz, OB_BUF_TO_DEVICE | OB_BUF_ZERO_INIT, &in_bufs[i]);
-    if (st != OB_OK) break;
+    st = freetpu_buffer_alloc(ctx, sz, FREETPU_BUF_TO_DEVICE | FREETPU_BUF_ZERO_INIT, &in_bufs[i]);
+    if (st != FREETPU_OK) break;
     if (!in_blob.empty() && cursor + sz <= in_blob.size()) {
-      st = ob_buffer_write(in_bufs[i], in_blob.data() + cursor, sz, 0u);
+      st = freetpu_buffer_write(in_bufs[i], in_blob.data() + cursor, sz, 0u);
       cursor += sz;
-      if (st != OB_OK) break;
+      if (st != FREETPU_OK) break;
     }
   }
-  for (uint32_t i = 0; st == OB_OK && i < info.num_outputs; ++i) {
-    st = ob_buffer_alloc(ctx, static_cast<size_t>(info.output_sizes[i]),
-                         OB_BUF_FROM_DEVICE | OB_BUF_ZERO_INIT, &out_bufs[i]);
+  for (uint32_t i = 0; st == FREETPU_OK && i < info.num_outputs; ++i) {
+    st = freetpu_buffer_alloc(ctx, static_cast<size_t>(info.output_sizes[i]),
+                         FREETPU_BUF_FROM_DEVICE | FREETPU_BUF_ZERO_INIT, &out_bufs[i]);
   }
 
-  ob_invoke_stats_t last_stats {};
-  for (int it = 0; st == OB_OK && it < iters; ++it) {
-    st = ob_graph_invoke(graph, in_bufs.data(), info.num_inputs,
+  freetpu_invoke_stats_t last_stats {};
+  for (int it = 0; st == FREETPU_OK && it < iters; ++it) {
+    st = freetpu_graph_invoke(graph, in_bufs.data(), info.num_inputs,
                          out_bufs.data(), info.num_outputs, &last_stats);
   }
 
-  int rc = (st == OB_OK) ? 0 : 1;
-  if (st != OB_OK) {
-    std::fprintf(stderr, "ob_graph_invoke failed: %s (%s)\n",
-                 ob_status_string(st), ob_context_last_error(ctx));
+  int rc = (st == FREETPU_OK) ? 0 : 1;
+  if (st != FREETPU_OK) {
+    std::fprintf(stderr, "freetpu_graph_invoke failed: %s (%s)\n",
+                 freetpu_status_string(st), freetpu_context_last_error(ctx));
   } else {
     int max_err = -1;
     if (ref_path && info.num_outputs > 0u) {
       std::vector<uint8_t> ref_blob;
       std::vector<uint8_t> out0(static_cast<size_t>(info.output_sizes[0]), 0);
       if (read_file(ref_path, &ref_blob) &&
-          ob_buffer_read(out_bufs[0], out0.data(), out0.size(), 0u) == OB_OK &&
+          freetpu_buffer_read(out_bufs[0], out0.data(), out0.size(), 0u) == FREETPU_OK &&
           ref_blob.size() == out0.size()) {
         max_err = 0;
         for (size_t i = 0; i < out0.size(); ++i) {
@@ -1969,7 +1969,7 @@ int main(int argc, char** argv) {
         rc = 1;
       }
     }
-    std::printf("openbuenos_selftest: ok=%d handle=0x%x hw_us=%llu wall_us=%llu max_abs_err=%d\n",
+    std::printf("freetpu_selftest: ok=%d handle=0x%x hw_us=%llu wall_us=%llu max_abs_err=%d\n",
                 rc == 0 ? 1 : 0, last_stats.model_handle,
                 static_cast<unsigned long long>(last_stats.hw_execution_us),
                 static_cast<unsigned long long>(last_stats.wall_time_us),
@@ -1977,9 +1977,9 @@ int main(int argc, char** argv) {
     if (profile) print_profile_line("dgc0", ctx);
   }
 
-  for (ob_buffer_t* b : out_bufs) ob_buffer_free(b);
-  for (ob_buffer_t* b : in_bufs) ob_buffer_free(b);
-  ob_graph_release(graph);
-  ob_context_destroy(ctx);
+  for (freetpu_buffer_t* b : out_bufs) freetpu_buffer_free(b);
+  for (freetpu_buffer_t* b : in_bufs) freetpu_buffer_free(b);
+  freetpu_graph_release(graph);
+  freetpu_context_destroy(ctx);
   return rc;
 }

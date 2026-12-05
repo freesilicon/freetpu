@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Dedicated unit & numerical accuracy test suite for modern GGUF quant formats
-// (Q4_K, Q6_K, IQ4_NL, IQ4_XS) + Q8_0/Q4_0 regression in libopenbuenos.
+// (Q4_K, Q6_K, IQ4_NL, IQ4_XS) + Q8_0/Q4_0 regression in libfreetpu.
 
 #include "freetpu.h"
-#include "ob_internal.h"
-#include "ob_quant_unpack.hpp"
+#include "freetpu_internal.h"
+#include "freetpu_quant_unpack.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -65,7 +65,7 @@ float ref_fp16_to_fp32(uint16_t h) {
 }
 
 // Independent reference ggml formulas (written directly from GGUF spec).
-void ref_dequant_q4_k(const ob_block_q4_k_t* blocks, uint32_t nb, float* y) {
+void ref_dequant_q4_k(const freetpu_block_q4_k_t* blocks, uint32_t nb, float* y) {
   for (uint32_t i = 0u; i < nb; ++i) {
     const uint8_t* q = blocks[i].qs;
     uint16_t dh = 0u, dmh = 0u;
@@ -101,7 +101,7 @@ void ref_dequant_q4_k(const ob_block_q4_k_t* blocks, uint32_t nb, float* y) {
   }
 }
 
-void ref_dequant_q6_k(const ob_block_q6_k_t* blocks, uint32_t nb, float* y) {
+void ref_dequant_q6_k(const freetpu_block_q6_k_t* blocks, uint32_t nb, float* y) {
   for (uint32_t i = 0u; i < nb; ++i) {
     uint16_t dh = 0u;
     std::memcpy(&dh, &blocks[i].d, 2u);
@@ -129,7 +129,7 @@ void ref_dequant_q6_k(const ob_block_q6_k_t* blocks, uint32_t nb, float* y) {
   }
 }
 
-void ref_dequant_iq4_nl(const ob_block_iq4_nl_t* blocks, uint32_t nb, float* y) {
+void ref_dequant_iq4_nl(const freetpu_block_iq4_nl_t* blocks, uint32_t nb, float* y) {
   static const int8_t kLut[16] = {
       -127, -104, -83, -65, -49, -35, -22, -10,
          1,   13,  25,  38,  53,  69,  89, 113
@@ -146,7 +146,7 @@ void ref_dequant_iq4_nl(const ob_block_iq4_nl_t* blocks, uint32_t nb, float* y) 
   }
 }
 
-void ref_dequant_iq4_xs(const ob_block_iq4_xs_t* blocks, uint32_t nb, float* y) {
+void ref_dequant_iq4_xs(const freetpu_block_iq4_xs_t* blocks, uint32_t nb, float* y) {
   static const int8_t kLut[16] = {
       -127, -104, -83, -65, -49, -35, -22, -10,
          1,   13,  25,  38,  53,  69,  89, 113
@@ -183,14 +183,14 @@ double compute_nmse(const std::vector<float>& got, const std::vector<float>& ref
   return (ref_sq > 0.0) ? (err_sq / ref_sq) : err_sq;
 }
 
-std::vector<uint8_t> make_random_quant_matrix(ob_quant_type_t type,
+std::vector<uint8_t> make_random_quant_matrix(freetpu_quant_type_t type,
                                               uint32_t n_rows,
                                               uint32_t k_dim,
                                               uint32_t seed,
                                               bool asymmetric_q4_k = false) {
   std::mt19937 rng(seed);
-  const uint32_t qk = ob_quant_block_elements(type);
-  const size_t blk_sz = ob_quant_block_bytes(type);
+  const uint32_t qk = freetpu_quant_block_elements(type);
+  const size_t blk_sz = freetpu_quant_block_bytes(type);
   const uint32_t nb_k = k_dim / qk;
   std::vector<uint8_t> buf(static_cast<size_t>(n_rows) * nb_k * blk_sz, 0u);
 
@@ -202,23 +202,23 @@ std::vector<uint8_t> make_random_quant_matrix(ob_quant_type_t type,
   for (uint32_t r = 0u; r < n_rows; ++r) {
     for (uint32_t bi = 0u; bi < nb_k; ++bi) {
       uint8_t* bp = buf.data() + (static_cast<size_t>(r) * nb_k + bi) * blk_sz;
-      if (type == OB_QUANT_Q8_0) {
-        auto* blk = reinterpret_cast<ob_block_q8_0_t*>(bp);
+      if (type == FREETPU_QUANT_Q8_0) {
+        auto* blk = reinterpret_cast<freetpu_block_q8_0_t*>(bp);
         uint16_t dh = f32_to_f16(d_dist(rng));
         std::memcpy(&blk->d, &dh, 2u);
         for (uint32_t j = 0u; j < 32u; ++j) {
           blk->qs[j] = static_cast<int8_t>(sc8_dist(rng));
         }
-      } else if (type == OB_QUANT_Q4_0) {
-        auto* blk = reinterpret_cast<ob_block_q4_0_t*>(bp);
+      } else if (type == FREETPU_QUANT_Q4_0) {
+        auto* blk = reinterpret_cast<freetpu_block_q4_0_t*>(bp);
         const float dval = d_dist(rng) * ((rng() & 1u) ? -1.0f : 1.0f);
         uint16_t dh = f32_to_f16(dval);
         std::memcpy(&blk->d, &dh, 2u);
         for (uint32_t j = 0u; j < 16u; ++j) {
           blk->qs[j] = static_cast<uint8_t>(byte_dist(rng));
         }
-      } else if (type == OB_QUANT_Q4_K) {
-        auto* blk = reinterpret_cast<ob_block_q4_k_t*>(bp);
+      } else if (type == FREETPU_QUANT_Q4_K) {
+        auto* blk = reinterpret_cast<freetpu_block_q4_k_t*>(bp);
         uint16_t dh = f32_to_f16(asymmetric_q4_k ? 0.002f : (0.0005f + 0.003f * (rng() & 7u)));
         // In standard zero-centered Q4_K, min ~= 7.5 * sc * d; in asymmetric_q4_k, huge dmin shifts all weights negative!
         uint16_t dmh = f32_to_f16(asymmetric_q4_k ? 0.25f : (0.003f + 0.018f * (rng() & 7u)));
@@ -229,7 +229,7 @@ std::vector<uint8_t> make_random_quant_matrix(ob_quant_type_t type,
           sc[j] = static_cast<uint8_t>(asymmetric_q4_k ? (4 + (j % 4)) : sc6_dist(rng));
           mn[j] = static_cast<uint8_t>(asymmetric_q4_k ? (48 + (j % 8)) : (sc[j] / 2u + 1u));
         }
-        std::memset(blk->scales, 0, OB_K_SCALE_SIZE);
+        std::memset(blk->scales, 0, FREETPU_K_SCALE_SIZE);
         for (uint32_t j = 0u; j < 4u; ++j) {
           blk->scales[j] = static_cast<uint8_t>(sc[j] & 63u);
           blk->scales[j + 4u] = static_cast<uint8_t>(mn[j] & 63u);
@@ -242,21 +242,21 @@ std::vector<uint8_t> make_random_quant_matrix(ob_quant_type_t type,
         for (uint32_t j = 0u; j < 128u; ++j) {
           blk->qs[j] = static_cast<uint8_t>(byte_dist(rng));
         }
-      } else if (type == OB_QUANT_Q6_K) {
-        auto* blk = reinterpret_cast<ob_block_q6_k_t*>(bp);
+      } else if (type == FREETPU_QUANT_Q6_K) {
+        auto* blk = reinterpret_cast<freetpu_block_q6_k_t*>(bp);
         uint16_t dh = f32_to_f16(0.001f + 0.002f * (rng() & 7u));
         std::memcpy(&blk->d, &dh, 2u);
         for (uint32_t j = 0u; j < 128u; ++j) blk->ql[j] = static_cast<uint8_t>(byte_dist(rng));
         for (uint32_t j = 0u; j < 64u; ++j) blk->qh[j] = static_cast<uint8_t>(byte_dist(rng));
         for (uint32_t j = 0u; j < 16u; ++j) blk->scales[j] = static_cast<int8_t>(sc8_dist(rng));
-      } else if (type == OB_QUANT_IQ4_NL) {
-        auto* blk = reinterpret_cast<ob_block_iq4_nl_t*>(bp);
+      } else if (type == FREETPU_QUANT_IQ4_NL) {
+        auto* blk = reinterpret_cast<freetpu_block_iq4_nl_t*>(bp);
         const float dval = (0.001f + 0.004f * (rng() & 7u)) * ((rng() & 1u) ? -1.0f : 1.0f);
         uint16_t dh = f32_to_f16(dval);
         std::memcpy(&blk->d, &dh, 2u);
         for (uint32_t j = 0u; j < 16u; ++j) blk->qs[j] = static_cast<uint8_t>(byte_dist(rng));
-      } else if (type == OB_QUANT_IQ4_XS) {
-        auto* blk = reinterpret_cast<ob_block_iq4_xs_t*>(bp);
+      } else if (type == FREETPU_QUANT_IQ4_XS) {
+        auto* blk = reinterpret_cast<freetpu_block_iq4_xs_t*>(bp);
         const float dval = (0.0002f + 0.0005f * (rng() & 7u)) * ((rng() & 1u) ? -1.0f : 1.0f);
         uint16_t dh = f32_to_f16(dval);
         std::memcpy(&blk->d, &dh, 2u);
@@ -270,12 +270,12 @@ std::vector<uint8_t> make_random_quant_matrix(ob_quant_type_t type,
   return buf;
 }
 
-std::vector<float> dequant_matrix_ref(ob_quant_type_t type,
+std::vector<float> dequant_matrix_ref(freetpu_quant_type_t type,
                                       const std::vector<uint8_t>& raw,
                                       uint32_t n_rows,
                                       uint32_t k_dim) {
-  const uint32_t qk = ob_quant_block_elements(type);
-  const size_t row_bytes = static_cast<size_t>(k_dim / qk) * ob_quant_block_bytes(type);
+  const uint32_t qk = freetpu_quant_block_elements(type);
+  const size_t row_bytes = static_cast<size_t>(k_dim / qk) * freetpu_quant_block_bytes(type);
   std::vector<float> out(static_cast<size_t>(n_rows) * k_dim, 0.0f);
   for (uint32_t r = 0u; r < n_rows; ++r) {
     ob::quant::dequant_row_scalar_f32(type, raw.data() + static_cast<size_t>(r) * row_bytes,
@@ -290,7 +290,7 @@ class TempFile {
     if (!path_.empty()) ::unlink(path_.c_str());
   }
   bool write(const void* data, size_t n) {
-    char tmpl[] = "/tmp/ob_quant_test_XXXXXX";
+    char tmpl[] = "/tmp/freetpu_quant_test_XXXXXX";
     int fd = ::mkstemp(tmpl);
     if (fd < 0) return false;
     const uint8_t* p = static_cast<const uint8_t*>(data);
@@ -387,61 +387,61 @@ void unpack_ext2_w8a16_tile(const uint8_t* ext2, uint32_t hw_n, uint32_t hw_k,
 }
 
 void test_abi_and_validation() {
-  CHECK(OB_QUANT_Q8_0 == 0);
-  CHECK(OB_QUANT_Q4_0 == 1);
-  CHECK(OB_QUANT_Q4_K == 2);
-  CHECK(OB_QUANT_Q6_K == 3);
-  CHECK(OB_QUANT_IQ4_NL == 4);
-  CHECK(OB_QUANT_IQ4_XS == 5);
+  CHECK(FREETPU_QUANT_Q8_0 == 0);
+  CHECK(FREETPU_QUANT_Q4_0 == 1);
+  CHECK(FREETPU_QUANT_Q4_K == 2);
+  CHECK(FREETPU_QUANT_Q6_K == 3);
+  CHECK(FREETPU_QUANT_IQ4_NL == 4);
+  CHECK(FREETPU_QUANT_IQ4_XS == 5);
 
-  CHECK(ob_quant_block_elements(OB_QUANT_Q8_0) == 32u);
-  CHECK(ob_quant_block_elements(OB_QUANT_Q4_0) == 32u);
-  CHECK(ob_quant_block_elements(OB_QUANT_Q4_K) == 256u);
-  CHECK(ob_quant_block_elements(OB_QUANT_Q6_K) == 256u);
-  CHECK(ob_quant_block_elements(OB_QUANT_IQ4_NL) == 32u);
-  CHECK(ob_quant_block_elements(OB_QUANT_IQ4_XS) == 256u);
-  CHECK(ob_quant_block_elements(static_cast<ob_quant_type_t>(99)) == 0u);
+  CHECK(freetpu_quant_block_elements(FREETPU_QUANT_Q8_0) == 32u);
+  CHECK(freetpu_quant_block_elements(FREETPU_QUANT_Q4_0) == 32u);
+  CHECK(freetpu_quant_block_elements(FREETPU_QUANT_Q4_K) == 256u);
+  CHECK(freetpu_quant_block_elements(FREETPU_QUANT_Q6_K) == 256u);
+  CHECK(freetpu_quant_block_elements(FREETPU_QUANT_IQ4_NL) == 32u);
+  CHECK(freetpu_quant_block_elements(FREETPU_QUANT_IQ4_XS) == 256u);
+  CHECK(freetpu_quant_block_elements(static_cast<freetpu_quant_type_t>(99)) == 0u);
 
-  CHECK(ob_quant_block_bytes(OB_QUANT_Q8_0) == 34u);
-  CHECK(ob_quant_block_bytes(OB_QUANT_Q4_0) == 18u);
-  CHECK(ob_quant_block_bytes(OB_QUANT_Q4_K) == 144u);
-  CHECK(ob_quant_block_bytes(OB_QUANT_Q6_K) == 210u);
-  CHECK(ob_quant_block_bytes(OB_QUANT_IQ4_NL) == 18u);
-  CHECK(ob_quant_block_bytes(OB_QUANT_IQ4_XS) == 136u);
-  CHECK(ob_quant_block_bytes(static_cast<ob_quant_type_t>(99)) == 0u);
+  CHECK(freetpu_quant_block_bytes(FREETPU_QUANT_Q8_0) == 34u);
+  CHECK(freetpu_quant_block_bytes(FREETPU_QUANT_Q4_0) == 18u);
+  CHECK(freetpu_quant_block_bytes(FREETPU_QUANT_Q4_K) == 144u);
+  CHECK(freetpu_quant_block_bytes(FREETPU_QUANT_Q6_K) == 210u);
+  CHECK(freetpu_quant_block_bytes(FREETPU_QUANT_IQ4_NL) == 18u);
+  CHECK(freetpu_quant_block_bytes(FREETPU_QUANT_IQ4_XS) == 136u);
+  CHECK(freetpu_quant_block_bytes(static_cast<freetpu_quant_type_t>(99)) == 0u);
 
-  CHECK(std::strcmp(ob_quant_type_name(OB_QUANT_Q4_K), "Q4_K") == 0);
-  CHECK(std::strcmp(ob_quant_type_name(OB_QUANT_Q6_K), "Q6_K") == 0);
-  CHECK(std::strcmp(ob_quant_type_name(OB_QUANT_IQ4_NL), "IQ4_NL") == 0);
-  CHECK(std::strcmp(ob_quant_type_name(OB_QUANT_IQ4_XS), "IQ4_XS") == 0);
+  CHECK(std::strcmp(freetpu_quant_type_name(FREETPU_QUANT_Q4_K), "Q4_K") == 0);
+  CHECK(std::strcmp(freetpu_quant_type_name(FREETPU_QUANT_Q6_K), "Q6_K") == 0);
+  CHECK(std::strcmp(freetpu_quant_type_name(FREETPU_QUANT_IQ4_NL), "IQ4_NL") == 0);
+  CHECK(std::strcmp(freetpu_quant_type_name(FREETPU_QUANT_IQ4_XS), "IQ4_XS") == 0);
 
-  ob_gemm_f32_quant_job_t job{};
-  ob_gemm_f32_quant_job_set_type(&job, OB_QUANT_IQ4_XS);
-  CHECK(ob_gemm_f32_quant_job_get_type(&job) == OB_QUANT_IQ4_XS);
+  freetpu_gemm_f32_quant_job_t job{};
+  freetpu_gemm_f32_quant_job_set_type(&job, FREETPU_QUANT_IQ4_XS);
+  CHECK(freetpu_gemm_f32_quant_job_get_type(&job) == FREETPU_QUANT_IQ4_XS);
   CHECK(job.is_q4_0 == 5u);
 
-  // K % 256 != 0 must fail cleanly with OB_ERR_INVALID_ARG for 256-weight super-blocks.
-  ob_config_t cfg = ob_config_default();
+  // K % 256 != 0 must fail cleanly with FREETPU_ERR_INVALID_ARG for 256-weight super-blocks.
+  freetpu_config_t cfg = freetpu_config_default();
   cfg.mock_mode = 1;
-  ob_context_t* ctx = nullptr;
-  CHECK(ob_context_create(&cfg, &ctx) == OB_OK);
+  freetpu_context_t* ctx = nullptr;
+  CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK);
 
   std::vector<float> a(576u, 1.0f);
   std::vector<float> c(64u, 0.0f);
   std::vector<uint8_t> dummy_b(64u * 256u, 0u);
-  const ob_quant_type_t super_types[3] = {OB_QUANT_Q4_K, OB_QUANT_Q6_K, OB_QUANT_IQ4_XS};
+  const freetpu_quant_type_t super_types[3] = {FREETPU_QUANT_Q4_K, FREETPU_QUANT_Q6_K, FREETPU_QUANT_IQ4_XS};
   const uint32_t bad_ks[5] = {32u, 64u, 128u, 192u, 576u};
-  for (ob_quant_type_t qt : super_types) {
+  for (freetpu_quant_type_t qt : super_types) {
     for (uint32_t bad_k : bad_ks) {
-      CHECK(ob_quant_dequantize_row_f32(qt, dummy_b.data(), bad_k, a.data()) == OB_ERR_INVALID_ARG);
-      ob_gemm_f32_quant_job_t bj{};
+      CHECK(freetpu_quant_dequantize_row_f32(qt, dummy_b.data(), bad_k, a.data()) == FREETPU_ERR_INVALID_ARG);
+      freetpu_gemm_f32_quant_job_t bj{};
       bj.b_nk = dummy_b.data();
       bj.c_mn = c.data();
       bj.n_dim = 16u;
-      ob_gemm_f32_quant_job_set_type(&bj, qt);
-      CHECK(ob_gemm_matmul_f32_quant_batch(ctx, a.data(), 1u, bad_k, &bj, 1u, nullptr) == OB_ERR_INVALID_ARG);
+      freetpu_gemm_f32_quant_job_set_type(&bj, qt);
+      CHECK(freetpu_gemm_matmul_f32_quant_batch(ctx, a.data(), 1u, bad_k, &bj, 1u, nullptr) == FREETPU_ERR_INVALID_ARG);
     }
-    ob_gemm_swiglu_quant_desc_t sd{};
+    freetpu_gemm_swiglu_quant_desc_t sd{};
     sd.w_gate_hk = dummy_b.data();
     sd.w_up_hk = dummy_b.data();
     sd.w_down_nh = dummy_b.data();
@@ -449,25 +449,25 @@ void test_abi_and_validation() {
     sd.k_dim = 64u;
     sd.h_dim = 256u;
     sd.n_dim = 16u;
-    ob_gemm_swiglu_quant_desc_set_types(&sd, qt, OB_QUANT_Q8_0, OB_QUANT_Q8_0);
-    CHECK(ob_gemm_swiglu_f32_quant(ctx, a.data(), &sd, c.data(), nullptr) == OB_ERR_INVALID_ARG);
+    freetpu_gemm_swiglu_quant_desc_set_types(&sd, qt, FREETPU_QUANT_Q8_0, FREETPU_QUANT_Q8_0);
+    CHECK(freetpu_gemm_swiglu_f32_quant(ctx, a.data(), &sd, c.data(), nullptr) == FREETPU_ERR_INVALID_ARG);
 
     sd.k_dim = 256u;
     sd.h_dim = 128u;
-    ob_gemm_swiglu_quant_desc_set_types(&sd, OB_QUANT_Q8_0, OB_QUANT_Q8_0, qt);
-    CHECK(ob_gemm_swiglu_f32_quant(ctx, a.data(), &sd, c.data(), nullptr) == OB_ERR_INVALID_ARG);
+    freetpu_gemm_swiglu_quant_desc_set_types(&sd, FREETPU_QUANT_Q8_0, FREETPU_QUANT_Q8_0, qt);
+    CHECK(freetpu_gemm_swiglu_f32_quant(ctx, a.data(), &sd, c.data(), nullptr) == FREETPU_ERR_INVALID_ARG);
   }
   // Invalid enum value
   {
-    ob_gemm_f32_quant_job_t bj{};
+    freetpu_gemm_f32_quant_job_t bj{};
     bj.b_nk = dummy_b.data();
     bj.c_mn = c.data();
     bj.n_dim = 16u;
     bj.is_q4_0 = 6u;
-    CHECK(ob_gemm_matmul_f32_quant_batch(ctx, a.data(), 1u, 256u, &bj, 1u, nullptr) == OB_ERR_INVALID_ARG);
+    CHECK(freetpu_gemm_matmul_f32_quant_batch(ctx, a.data(), 1u, 256u, &bj, 1u, nullptr) == FREETPU_ERR_INVALID_ARG);
   }
 
-  ob_context_destroy(ctx);
+  freetpu_context_destroy(ctx);
   std::printf("[PASS] test_abi_and_validation\n");
 }
 
@@ -475,34 +475,34 @@ void test_bit_exact_dequant_and_column_extract() {
   constexpr uint32_t kK = 512u;
   constexpr uint32_t kN = 7u;
 
-  const ob_quant_type_t types[4] = {
-      OB_QUANT_Q4_K, OB_QUANT_Q6_K, OB_QUANT_IQ4_NL, OB_QUANT_IQ4_XS
+  const freetpu_quant_type_t types[4] = {
+      FREETPU_QUANT_Q4_K, FREETPU_QUANT_Q6_K, FREETPU_QUANT_IQ4_NL, FREETPU_QUANT_IQ4_XS
   };
 
   for (uint32_t ti = 0u; ti < 4u; ++ti) {
-    const ob_quant_type_t qt = types[ti];
+    const freetpu_quant_type_t qt = types[ti];
     const auto raw = make_random_quant_matrix(qt, kN, kK, 1000u + ti);
-    const uint32_t qk = ob_quant_block_elements(qt);
+    const uint32_t qk = freetpu_quant_block_elements(qt);
     const uint32_t nb = kK / qk;
-    const size_t row_bytes = static_cast<size_t>(nb) * ob_quant_block_bytes(qt);
+    const size_t row_bytes = static_cast<size_t>(nb) * freetpu_quant_block_bytes(qt);
 
     std::vector<float> ref_mat(static_cast<size_t>(kN) * kK, 0.0f);
     for (uint32_t r = 0u; r < kN; ++r) {
       const uint8_t* rp = raw.data() + static_cast<size_t>(r) * row_bytes;
       float* ref_row = ref_mat.data() + static_cast<size_t>(r) * kK;
-      if (qt == OB_QUANT_Q4_K) {
-        ref_dequant_q4_k(reinterpret_cast<const ob_block_q4_k_t*>(rp), nb, ref_row);
-      } else if (qt == OB_QUANT_Q6_K) {
-        ref_dequant_q6_k(reinterpret_cast<const ob_block_q6_k_t*>(rp), nb, ref_row);
-      } else if (qt == OB_QUANT_IQ4_NL) {
-        ref_dequant_iq4_nl(reinterpret_cast<const ob_block_iq4_nl_t*>(rp), nb, ref_row);
+      if (qt == FREETPU_QUANT_Q4_K) {
+        ref_dequant_q4_k(reinterpret_cast<const freetpu_block_q4_k_t*>(rp), nb, ref_row);
+      } else if (qt == FREETPU_QUANT_Q6_K) {
+        ref_dequant_q6_k(reinterpret_cast<const freetpu_block_q6_k_t*>(rp), nb, ref_row);
+      } else if (qt == FREETPU_QUANT_IQ4_NL) {
+        ref_dequant_iq4_nl(reinterpret_cast<const freetpu_block_iq4_nl_t*>(rp), nb, ref_row);
       } else {
-        ref_dequant_iq4_xs(reinterpret_cast<const ob_block_iq4_xs_t*>(rp), nb, ref_row);
+        ref_dequant_iq4_xs(reinterpret_cast<const freetpu_block_iq4_xs_t*>(rp), nb, ref_row);
       }
 
       std::vector<float> got_fast(kK, 0.0f);
       std::vector<float> got_scalar(kK, 0.0f);
-      CHECK(ob_quant_dequantize_row_f32(qt, rp, kK, got_fast.data()) == OB_OK);
+      CHECK(freetpu_quant_dequantize_row_f32(qt, rp, kK, got_fast.data()) == FREETPU_OK);
       ob::quant::dequant_row_scalar_f32(qt, rp, kK, got_scalar.data());
 
       for (uint32_t k = 0u; k < kK; ++k) {
@@ -512,7 +512,7 @@ void test_bit_exact_dequant_and_column_extract() {
         std::memcpy(&b_scal, &got_scalar[k], 4u);
         if (b_ref != b_fast || b_ref != b_scal) {
           std::fprintf(stderr, "BIT MISMATCH %s row=%u k=%u ref=%g (0x%08x) fast=%g (0x%08x) scalar=%g (0x%08x)\n",
-                       ob_quant_type_name(qt), r, k,
+                       freetpu_quant_type_name(qt), r, k,
                        ref_row[k], b_ref, got_fast[k], b_fast, got_scalar[k], b_scal);
           CHECK(false);
         }
@@ -541,34 +541,34 @@ void test_bit_exact_dequant_and_column_extract() {
 
   // Dedicated Q6_K -32 recentering boundary check: ql=0,qh=0 -> -32; ql=0,qh=0xAA -> 0; ql=0xFF,qh=0xFF -> +31.
   {
-    ob_block_q6_k_t blk{};
+    freetpu_block_q6_k_t blk{};
     uint16_t one = f32_to_f16(1.0f);
     std::memcpy(&blk.d, &one, 2u);
     std::memset(blk.scales, 1, sizeof(blk.scales));
     std::vector<float> out(256u, 0.0f);
-    CHECK(ob_quant_dequantize_row_f32(OB_QUANT_Q6_K, &blk, 256u, out.data()) == OB_OK);
+    CHECK(freetpu_quant_dequantize_row_f32(FREETPU_QUANT_Q6_K, &blk, 256u, out.data()) == FREETPU_OK);
     for (uint32_t i = 0u; i < 256u; ++i) CHECK(out[i] == -32.0f);
 
     std::memset(blk.qh, 0xAA, sizeof(blk.qh)); // 2-bit pattern '10' (=2) in all 4 planes -> 32 - 32 = 0
-    CHECK(ob_quant_dequantize_row_f32(OB_QUANT_Q6_K, &blk, 256u, out.data()) == OB_OK);
+    CHECK(freetpu_quant_dequantize_row_f32(FREETPU_QUANT_Q6_K, &blk, 256u, out.data()) == FREETPU_OK);
     for (uint32_t i = 0u; i < 256u; ++i) CHECK(out[i] == 0.0f);
 
     std::memset(blk.ql, 0xFF, sizeof(blk.ql));
     std::memset(blk.qh, 0xFF, sizeof(blk.qh)); // 15 | (3<<4) = 63 -> 63 - 32 = +31
-    CHECK(ob_quant_dequantize_row_f32(OB_QUANT_Q6_K, &blk, 256u, out.data()) == OB_OK);
+    CHECK(freetpu_quant_dequantize_row_f32(FREETPU_QUANT_Q6_K, &blk, 256u, out.data()) == FREETPU_OK);
     for (uint32_t i = 0u; i < 256u; ++i) CHECK(out[i] == 31.0f);
   }
 
   // Dedicated IQ4_NL exhaustive 16-codebook verification
   {
-    ob_block_iq4_nl_t blk{};
+    freetpu_block_iq4_nl_t blk{};
     uint16_t two = f32_to_f16(2.0f);
     std::memcpy(&blk.d, &two, 2u);
     for (uint32_t j = 0u; j < 16u; ++j) {
       blk.qs[j] = static_cast<uint8_t>(j | ((15u - j) << 4));
     }
     std::vector<float> out(32u, 0.0f);
-    CHECK(ob_quant_dequantize_row_f32(OB_QUANT_IQ4_NL, &blk, 32u, out.data()) == OB_OK);
+    CHECK(freetpu_quant_dequantize_row_f32(FREETPU_QUANT_IQ4_NL, &blk, 32u, out.data()) == FREETPU_OK);
     for (uint32_t j = 0u; j < 16u; ++j) {
       CHECK(out[j] == 2.0f * static_cast<float>(ob::quant::kValuesIq4Nl[j]));
       CHECK(out[j + 16u] == 2.0f * static_cast<float>(ob::quant::kValuesIq4Nl[15u - j]));
@@ -583,12 +583,12 @@ void test_q4_k_algebraic_dmin_centering() {
   constexpr uint32_t kK = 512u;
 
   // Build heavily asymmetric Q4_K weights where all entries are shifted far negative by dmin (~[-14, -12]).
-  auto raw = make_random_quant_matrix(OB_QUANT_Q4_K, kN, kK, 4242u, /*asymmetric_q4_k=*/true);
+  auto raw = make_random_quant_matrix(FREETPU_QUANT_Q4_K, kN, kK, 4242u, /*asymmetric_q4_k=*/true);
   // Make row 0 a pure constant non-zero row (`q=0, dmin=0.5, m=10` -> every weight == -5.0f).
   {
-    auto* r0 = reinterpret_cast<ob_block_q4_k_t*>(raw.data());
+    auto* r0 = reinterpret_cast<freetpu_block_q4_k_t*>(raw.data());
     for (uint32_t bi = 0u; bi < kK / 256u; ++bi) {
-      std::memset(&r0[bi], 0, sizeof(ob_block_q4_k_t));
+      std::memset(&r0[bi], 0, sizeof(freetpu_block_q4_k_t));
       uint16_t dmin_h = f32_to_f16(0.5f);
       std::memcpy(&r0[bi].dmin, &dmin_h, 2u);
       for (uint32_t j = 0u; j < 4u; ++j) r0[bi].scales[j + 4u] = 10u;
@@ -596,12 +596,12 @@ void test_q4_k_algebraic_dmin_centering() {
     }
   }
 
-  const auto w_ref = dequant_matrix_ref(OB_QUANT_Q4_K, raw, kN, kK);
+  const auto w_ref = dequant_matrix_ref(FREETPU_QUANT_Q4_K, raw, kN, kK);
   std::vector<int8_t> bq_centered(static_cast<size_t>(kN) * kK, 0);
   std::vector<float> sb_centered(kN, 0.0f);
   std::vector<float> mu_centered(kN, 0.0f);
   const bool any_off = ob::quant::requant_rows(
-      OB_QUANT_Q4_K, raw.data(), kK, 0u, kN, 0u, kK, kK,
+      FREETPU_QUANT_Q4_K, raw.data(), kK, 0u, kN, 0u, kK, kK,
       bq_centered.data(), sb_centered.data(), mu_centered.data(), nullptr, nullptr);
   CHECK(any_off);
   // Row 0 is constant -5.0f -> exact offset -5.0f, zero scale, zero int8 residuals!
@@ -619,7 +619,7 @@ void test_q4_k_algebraic_dmin_centering() {
   std::vector<int8_t> bq_naive(static_cast<size_t>(kN) * kK, 0);
   std::vector<float> sb_naive(kN, 0.0f);
   const bool naive_off = ob::quant::requant_rows(
-      OB_QUANT_Q4_K, raw.data(), kK, 0u, kN, 0u, kK, kK,
+      FREETPU_QUANT_Q4_K, raw.data(), kK, 0u, kN, 0u, kK, kK,
       bq_naive.data(), sb_naive.data(), nullptr, nullptr, nullptr);
   CHECK(!naive_off);
 
@@ -655,7 +655,7 @@ void test_q4_k_algebraic_dmin_centering() {
     double out_term = 0.0;
     for (const auto& kv : outliers) {
       float wcol = 0.0f;
-      ob::quant::extract_column_f32(OB_QUANT_Q4_K, raw.data(), kK, n, 1u, kv.first, &wcol);
+      ob::quant::extract_column_f32(FREETPU_QUANT_Q4_K, raw.data(), kK, n, 1u, kv.first, &wcol);
       out_term += static_cast<double>(kv.second) * static_cast<double>(wcol);
     }
     y_cent[n] = static_cast<float>(static_cast<double>(dot_c) * sa * sb_centered[n] +
@@ -678,15 +678,15 @@ void test_gemm_cache_ext2_w8a8_and_w8a16_accuracy() {
   TempFile interp_file;
   CHECK(interp_file.write(synth_interp.data(), synth_interp.size()));
 
-  ob_config_t cfg = ob_config_default();
+  freetpu_config_t cfg = freetpu_config_default();
   cfg.mock_mode = 1;
-  ob_context_t* ctx = nullptr;
-  CHECK(ob_context_create(&cfg, &ctx) == OB_OK);
-  CHECK(ob_gemm_register_builtin_emitter(ctx, interp_file.path()) == OB_OK);
+  freetpu_context_t* ctx = nullptr;
+  CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK);
+  CHECK(freetpu_gemm_register_builtin_emitter(ctx, interp_file.path()) == FREETPU_OK);
 
-  const ob_quant_type_t all_types[6] = {
-      OB_QUANT_Q8_0, OB_QUANT_Q4_0, OB_QUANT_Q4_K,
-      OB_QUANT_Q6_K, OB_QUANT_IQ4_NL, OB_QUANT_IQ4_XS
+  const freetpu_quant_type_t all_types[6] = {
+      FREETPU_QUANT_Q8_0, FREETPU_QUANT_Q4_0, FREETPU_QUANT_Q4_K,
+      FREETPU_QUANT_Q6_K, FREETPU_QUANT_IQ4_NL, FREETPU_QUANT_IQ4_XS
   };
 
   std::mt19937 rng(2026u);
@@ -694,9 +694,9 @@ void test_gemm_cache_ext2_w8a8_and_w8a16_accuracy() {
 
   // Test 1: M=1 lt_1x* (K=512, N=512) + M=64 lt_64x* (K=512, N=128) + small tile M=4 (K=256, N=64, sub-superblock tk=64!)
   for (uint32_t ti = 0u; ti < 6u; ++ti) {
-    const ob_quant_type_t qt = all_types[ti];
+    const freetpu_quant_type_t qt = all_types[ti];
     const uint32_t K = 512u, N = 512u;
-    const auto w_raw = make_random_quant_matrix(qt, N, K, 3000u + ti, qt == OB_QUANT_Q4_K);
+    const auto w_raw = make_random_quant_matrix(qt, N, K, 3000u + ti, qt == FREETPU_QUANT_Q4_K);
     const auto w_ref = dequant_matrix_ref(qt, w_raw, N, K);
 
     std::vector<float> a(K);
@@ -709,25 +709,25 @@ void test_gemm_cache_ext2_w8a8_and_w8a16_accuracy() {
     }
 
     // Register as immutable weight region to also test O(1) immutable hash path!
-    CHECK(ob_gemm_register_immutable_weights(ctx, w_raw.data(), w_raw.size(), 1u) == OB_OK);
+    CHECK(freetpu_gemm_register_immutable_weights(ctx, w_raw.data(), w_raw.size(), 1u) == FREETPU_OK);
 
     std::vector<float> y_mock(N, 0.0f);
-    ob_gemm_f32_quant_job_t job{};
+    freetpu_gemm_f32_quant_job_t job{};
     job.b_nk = w_raw.data();
     job.c_mn = y_mock.data();
     job.n_dim = N;
-    job.activation = OB_ACT_NONE;
-    ob_gemm_f32_quant_job_set_type(&job, qt);
+    job.activation = FREETPU_ACT_NONE;
+    freetpu_gemm_f32_quant_job_set_type(&job, qt);
 
     const uint64_t hits_before = ctx->weight_cache_hits;
     const uint64_t misses_before = ctx->weight_cache_misses;
-    ob_invoke_stats_t st1{}, st2{};
-    CHECK(ob_gemm_matmul_f32_quant_batch(ctx, a.data(), 1u, K, &job, 1u, &st1) == OB_OK);
+    freetpu_invoke_stats_t st1{}, st2{};
+    CHECK(freetpu_gemm_matmul_f32_quant_batch(ctx, a.data(), 1u, K, &job, 1u, &st1) == FREETPU_OK);
     CHECK(ctx->weight_cache_misses == misses_before + 1u);
     CHECK(compute_nmse(y_mock, y_ref) < 1e-6);
 
     // Second call must hit the ext[2] DMA-BUF weight cache with ZERO re-unpacking!
-    CHECK(ob_gemm_matmul_f32_quant_batch(ctx, a.data(), 1u, K, &job, 1u, &st2) == OB_OK);
+    CHECK(freetpu_gemm_matmul_f32_quant_batch(ctx, a.data(), 1u, K, &job, 1u, &st2) == FREETPU_OK);
     CHECK(ctx->weight_cache_hits == hits_before + 1u);
 
     // Verify actual cached ext[2] DMA-BUF contents via exact W8A8 hardware simulation!
@@ -735,7 +735,7 @@ void test_gemm_cache_ext2_w8a8_and_w8a16_accuracy() {
     CHECK(wt != nullptr && wt->ext2_buf != nullptr);
     CHECK(wt->hw_k == K && wt->hw_n == N);
     std::vector<int8_t> bq_unpacked;
-    unpack_ext2_w8a8_tile(static_cast<const uint8_t*>(ob_buffer_data(wt->ext2_buf)),
+    unpack_ext2_w8a8_tile(static_cast<const uint8_t*>(freetpu_buffer_data(wt->ext2_buf)),
                           N, K, /*is_lt64=*/false, &bq_unpacked);
 
     std::vector<int8_t> aq(K, 0);
@@ -749,7 +749,7 @@ void test_gemm_cache_ext2_w8a8_and_w8a16_accuracy() {
     for (uint32_t k = 0u; k < K; ++k) a_sum += static_cast<double>(a[k]);
 
     const bool has_mu = (wt->row_s_b.size() >= 2u * N);
-    if (qt == OB_QUANT_Q4_K) {
+    if (qt == FREETPU_QUANT_Q4_K) {
       CHECK(has_mu);
     } else {
       CHECK(wt->row_s_b.size() == N);
@@ -775,7 +775,7 @@ void test_gemm_cache_ext2_w8a8_and_w8a16_accuracy() {
     const double nmse_w8a8 = compute_nmse(y_hw_w8a8, y_ref);
     const double nmse_w8a16 = compute_nmse(y_hw_w8a16, y_ref);
     std::printf("  [OK] %-6s W8A8_ext2_NMSE=%.3e W8A16_ext2_NMSE=%.3e (D=%u->%u)\n",
-                ob_quant_type_name(qt), nmse_w8a8, nmse_w8a16, wt->scale_d, eff_d);
+                freetpu_quant_type_name(qt), nmse_w8a8, nmse_w8a16, wt->scale_d, eff_d);
     CHECK(nmse_w8a8 < 1e-3);
     CHECK(nmse_w8a16 < 1e-3);
 
@@ -791,17 +791,17 @@ void test_gemm_cache_ext2_w8a8_and_w8a16_accuracy() {
     std::vector<float> a64(static_cast<size_t>(M64) * K);
     for (float& v : a64) v = nd(rng);
     std::vector<float> c64(static_cast<size_t>(M64) * N64, 0.0f);
-    ob_gemm_f32_quant_job_t j64{};
+    freetpu_gemm_f32_quant_job_t j64{};
     j64.b_nk = w_raw.data();
     j64.c_mn = c64.data();
     j64.n_dim = N64;
-    ob_gemm_f32_quant_job_set_type(&j64, qt);
-    CHECK(ob_gemm_matmul_f32_quant_batch(ctx, a64.data(), M64, K, &j64, 1u, nullptr) == OB_OK);
+    freetpu_gemm_f32_quant_job_set_type(&j64, qt);
+    CHECK(freetpu_gemm_matmul_f32_quant_batch(ctx, a64.data(), M64, K, &j64, 1u, nullptr) == FREETPU_OK);
     // Inspect cached lt_64x ext[2] tile
     ob::CachedWeightTile* wt64 = ctx->weight_cache_lru.front();
     CHECK(wt64 != nullptr && wt64->ext2_buf != nullptr && wt64->hw_k == K && wt64->hw_n == N64);
     std::vector<int8_t> bq64;
-    unpack_ext2_w8a8_tile(static_cast<const uint8_t*>(ob_buffer_data(wt64->ext2_buf)),
+    unpack_ext2_w8a8_tile(static_cast<const uint8_t*>(freetpu_buffer_data(wt64->ext2_buf)),
                           N64, K, /*is_lt64=*/true, &bq64);
     std::vector<float> y64_ref(static_cast<size_t>(M64) * N64, 0.0f);
     for (uint32_t m = 0u; m < M64; ++m) {
@@ -835,32 +835,32 @@ void test_gemm_cache_ext2_w8a8_and_w8a16_accuracy() {
           cs_ref[static_cast<size_t>(m) * Ns + n] = static_cast<float>(acc);
         }
       }
-      ob_gemm_f32_quant_job_t js{};
+      freetpu_gemm_f32_quant_job_t js{};
       js.b_nk = ws_raw.data();
       js.c_mn = cs.data();
       js.n_dim = Ns;
-      ob_gemm_f32_quant_job_set_type(&js, qt);
-      CHECK(ob_gemm_matmul_f32_quant_batch(ctx, as.data(), Ms, Ks, &js, 1u, nullptr) == OB_OK);
+      freetpu_gemm_f32_quant_job_set_type(&js, qt);
+      CHECK(freetpu_gemm_matmul_f32_quant_batch(ctx, as.data(), Ms, Ks, &js, 1u, nullptr) == FREETPU_OK);
       CHECK(compute_nmse(cs, cs_ref) < 1e-6);
     }
 
-    CHECK(ob_gemm_unregister_immutable_weights(ctx, w_raw.data(), w_raw.size()) == OB_OK);
+    CHECK(freetpu_gemm_unregister_immutable_weights(ctx, w_raw.data(), w_raw.size()) == FREETPU_OK);
   }
 
   // Test 2: Mixed-quant QKV horizontal fusion (Q=Q4_K, K=Q4_K, V=Q6_K -> single 1x1024x1536 fused tile!)
   {
     constexpr uint32_t K = 1024u, Nq = 1024u, Nk = 256u, Nv = 256u;
-    auto wq = make_random_quant_matrix(OB_QUANT_Q4_K, Nq, K, 8101u, true);
-    auto wk = make_random_quant_matrix(OB_QUANT_Q4_K, Nk, K, 8102u, true);
-    auto wv = make_random_quant_matrix(OB_QUANT_Q6_K, Nv, K, 8103u, false);
+    auto wq = make_random_quant_matrix(FREETPU_QUANT_Q4_K, Nq, K, 8101u, true);
+    auto wk = make_random_quant_matrix(FREETPU_QUANT_Q4_K, Nk, K, 8102u, true);
+    auto wv = make_random_quant_matrix(FREETPU_QUANT_Q6_K, Nv, K, 8103u, false);
     // Keep Q6_K super-block d and sub-block scale magnitudes tightly clustered
     // (like real LLM v_proj weights) so Q4_K+Q4_K+Q6_K have matched normalized L2
     // and satisfy the horizontal-fusion scale_d spread guard (<= 1.5x).
     for (uint32_t r = 0u; r < Nv; ++r) {
-      const uint32_t nb = K / OB_QK_K;
+      const uint32_t nb = K / FREETPU_QK_K;
       for (uint32_t b = 0u; b < nb; ++b) {
-        auto* blk = reinterpret_cast<ob_block_q6_k_t*>(
-            wv.data() + (static_cast<size_t>(r) * nb + b) * sizeof(ob_block_q6_k_t));
+        auto* blk = reinterpret_cast<freetpu_block_q6_k_t*>(
+            wv.data() + (static_cast<size_t>(r) * nb + b) * sizeof(freetpu_block_q6_k_t));
         const uint16_t dh = f32_to_f16(0.004f);
         std::memcpy(&blk->d, &dh, 2u);
         for (uint32_t j = 0u; j < 16u; ++j) {
@@ -869,20 +869,20 @@ void test_gemm_cache_ext2_w8a8_and_w8a16_accuracy() {
         }
       }
     }
-    const auto wq_f = dequant_matrix_ref(OB_QUANT_Q4_K, wq, Nq, K);
-    const auto wk_f = dequant_matrix_ref(OB_QUANT_Q4_K, wk, Nk, K);
-    const auto wv_f = dequant_matrix_ref(OB_QUANT_Q6_K, wv, Nv, K);
+    const auto wq_f = dequant_matrix_ref(FREETPU_QUANT_Q4_K, wq, Nq, K);
+    const auto wk_f = dequant_matrix_ref(FREETPU_QUANT_Q4_K, wk, Nk, K);
+    const auto wv_f = dequant_matrix_ref(FREETPU_QUANT_Q6_K, wv, Nv, K);
 
     std::vector<float> a(K);
     for (float& v : a) v = nd(rng);
     std::vector<float> cq(Nq, 0.0f), ck(Nk, 0.0f), cv(Nv, 0.0f);
-    ob_gemm_f32_quant_job_t jobs[3]{};
-    jobs[0] = {wq.data(), cq.data(), Nq, OB_ACT_NONE, static_cast<uint8_t>(OB_QUANT_Q4_K), {0, 0, 0}};
-    jobs[1] = {wk.data(), ck.data(), Nk, OB_ACT_NONE, static_cast<uint8_t>(OB_QUANT_Q4_K), {0, 0, 0}};
-    jobs[2] = {wv.data(), cv.data(), Nv, OB_ACT_NONE, static_cast<uint8_t>(OB_QUANT_Q6_K), {0, 0, 0}};
+    freetpu_gemm_f32_quant_job_t jobs[3]{};
+    jobs[0] = {wq.data(), cq.data(), Nq, FREETPU_ACT_NONE, static_cast<uint8_t>(FREETPU_QUANT_Q4_K), {0, 0, 0}};
+    jobs[1] = {wk.data(), ck.data(), Nk, FREETPU_ACT_NONE, static_cast<uint8_t>(FREETPU_QUANT_Q4_K), {0, 0, 0}};
+    jobs[2] = {wv.data(), cv.data(), Nv, FREETPU_ACT_NONE, static_cast<uint8_t>(FREETPU_QUANT_Q6_K), {0, 0, 0}};
 
     const uint64_t hf_before = ctx->prof.horiz_fusions;
-    CHECK(ob_gemm_matmul_f32_quant_batch(ctx, a.data(), 1u, K, jobs, 3u, nullptr) == OB_OK);
+    CHECK(freetpu_gemm_matmul_f32_quant_batch(ctx, a.data(), 1u, K, jobs, 3u, nullptr) == FREETPU_OK);
     CHECK(ctx->prof.horiz_fusions > hf_before);
 
     // Check fused cached tile ext[2] simulated W8A8 accuracy across Q (asymmetric Q4_K), K (Q4_K), V (Q6_K)!
@@ -894,7 +894,7 @@ void test_gemm_cache_ext2_w8a8_and_w8a16_accuracy() {
     for (uint32_t i = Nq + Nk; i < Ntot; ++i) CHECK(wt->row_s_b[Ntot + i] == 0.0f);
 
     std::vector<int8_t> bq_f;
-    unpack_ext2_w8a8_tile(static_cast<const uint8_t*>(ob_buffer_data(wt->ext2_buf)),
+    unpack_ext2_w8a8_tile(static_cast<const uint8_t*>(freetpu_buffer_data(wt->ext2_buf)),
                           Ntot, K, false, &bq_f);
     std::vector<int8_t> aq(K, 0);
     float sa = 0.0f;
@@ -929,7 +929,7 @@ void test_gemm_cache_ext2_w8a8_and_w8a16_accuracy() {
     CHECK(qkv_nmse < 1e-3);
   }
 
-  ob_context_destroy(ctx);
+  freetpu_context_destroy(ctx);
   std::printf("[PASS] test_gemm_cache_ext2_w8a8_and_w8a16_accuracy\n");
 }
 
@@ -938,19 +938,19 @@ void test_swiglu_modern_quants() {
   TempFile interp_file;
   CHECK(interp_file.write(synth_interp.data(), synth_interp.size()));
 
-  ob_config_t cfg = ob_config_default();
+  freetpu_config_t cfg = freetpu_config_default();
   cfg.mock_mode = 1;
-  ob_context_t* ctx = nullptr;
-  CHECK(ob_context_create(&cfg, &ctx) == OB_OK);
-  CHECK(ob_gemm_register_builtin_emitter(ctx, interp_file.path()) == OB_OK);
+  freetpu_context_t* ctx = nullptr;
+  CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK);
+  CHECK(freetpu_gemm_register_builtin_emitter(ctx, interp_file.path()) == FREETPU_OK);
 
   std::mt19937 rng(5555u);
   std::normal_distribution<float> nd(0.0f, 0.5f);
 
   struct SwigluCase {
-    ob_quant_type_t g;
-    ob_quant_type_t u;
-    ob_quant_type_t d;
+    freetpu_quant_type_t g;
+    freetpu_quant_type_t u;
+    freetpu_quant_type_t d;
     uint32_t M;
     uint32_t K;
     uint32_t H;
@@ -958,15 +958,15 @@ void test_swiglu_modern_quants() {
     bool asym_down;
   };
   const SwigluCase cases[] = {
-      {OB_QUANT_Q4_K,   OB_QUANT_Q4_K,   OB_QUANT_Q4_K,   1u,  512u,  512u,  512u, false},
-      {OB_QUANT_Q6_K,   OB_QUANT_Q6_K,   OB_QUANT_Q6_K,   1u,  512u,  512u,  512u, false},
-      {OB_QUANT_IQ4_NL, OB_QUANT_IQ4_NL, OB_QUANT_IQ4_NL, 1u,  512u,  512u,  512u, false},
-      {OB_QUANT_IQ4_XS, OB_QUANT_IQ4_XS, OB_QUANT_IQ4_XS, 1u,  512u,  512u,  512u, false},
+      {FREETPU_QUANT_Q4_K,   FREETPU_QUANT_Q4_K,   FREETPU_QUANT_Q4_K,   1u,  512u,  512u,  512u, false},
+      {FREETPU_QUANT_Q6_K,   FREETPU_QUANT_Q6_K,   FREETPU_QUANT_Q6_K,   1u,  512u,  512u,  512u, false},
+      {FREETPU_QUANT_IQ4_NL, FREETPU_QUANT_IQ4_NL, FREETPU_QUANT_IQ4_NL, 1u,  512u,  512u,  512u, false},
+      {FREETPU_QUANT_IQ4_XS, FREETPU_QUANT_IQ4_XS, FREETPU_QUANT_IQ4_XS, 1u,  512u,  512u,  512u, false},
       // Mixed Q4_K_M realistic MLP (gate=Q4_K, up=Q4_K, down=Q6_K) at M=1 (chained-eligible K=1536, N=1536) and M=4!
-      {OB_QUANT_Q4_K,   OB_QUANT_Q4_K,   OB_QUANT_Q6_K,   1u, 1536u, 1024u, 1536u, false},
-      {OB_QUANT_Q4_K,   OB_QUANT_Q4_K,   OB_QUANT_Q6_K,   4u,  512u,  512u,  512u, false},
+      {FREETPU_QUANT_Q4_K,   FREETPU_QUANT_Q4_K,   FREETPU_QUANT_Q6_K,   1u, 1536u, 1024u, 1536u, false},
+      {FREETPU_QUANT_Q4_K,   FREETPU_QUANT_Q4_K,   FREETPU_QUANT_Q6_K,   4u,  512u,  512u,  512u, false},
       // Skewed asymmetric Q4_K W_down at chained-eligible K=1536, N=1536 -> verifies DC guard + fallback accuracy!
-      {OB_QUANT_Q4_K,   OB_QUANT_Q4_K,   OB_QUANT_Q4_K,   1u, 1536u,  512u, 1536u, true},
+      {FREETPU_QUANT_Q4_K,   FREETPU_QUANT_Q4_K,   FREETPU_QUANT_Q4_K,   1u, 1536u,  512u, 1536u, true},
   };
 
   for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
@@ -1004,7 +1004,7 @@ void test_swiglu_modern_quants() {
       }
     }
 
-    ob_gemm_swiglu_quant_desc_t desc{};
+    freetpu_gemm_swiglu_quant_desc_t desc{};
     desc.w_gate_hk = wg.data();
     desc.w_up_hk = wu.data();
     desc.w_down_nh = wd.data();
@@ -1012,15 +1012,15 @@ void test_swiglu_modern_quants() {
     desc.k_dim = sc.K;
     desc.h_dim = sc.H;
     desc.n_dim = sc.N;
-    ob_gemm_swiglu_quant_desc_set_types(&desc, sc.g, sc.u, sc.d);
+    freetpu_gemm_swiglu_quant_desc_set_types(&desc, sc.g, sc.u, sc.d);
 
-    ob_invoke_stats_t stats{};
-    CHECK(ob_gemm_swiglu_f32_quant(ctx, a.data(), &desc, c_got.data(), &stats) == OB_OK);
+    freetpu_invoke_stats_t stats{};
+    CHECK(freetpu_gemm_swiglu_f32_quant(ctx, a.data(), &desc, c_got.data(), &stats) == FREETPU_OK);
     const double nmse = compute_nmse(c_got, c_ref);
     CHECK(nmse < 1e-3);
   }
 
-  ob_context_destroy(ctx);
+  freetpu_context_destroy(ctx);
   std::printf("[PASS] test_swiglu_modern_quants (7/7 cases < 1e-3 NMSE)\n");
 }
 
@@ -1037,6 +1037,6 @@ int main() {
     std::fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);
     return 1;
   }
-  std::printf("ALL OB_QUANT_UNPACK TESTS PASSED\n");
+  std::printf("ALL FREETPU_QUANT_UNPACK TESTS PASSED\n");
   return 0;
 }

@@ -1,8 +1,8 @@
 # Tensor G5 (`buenos_a0`) Phase 7 Whole-Block In-SRAM Chained SwiGLU C++17 Specification
 
-Clean-room ISA specification, closed-form C++17 emission tables, and `libopenbuenos` Milestone 7B integration blueprint for **single-VII (`sgs = 1`, `11` chunks) zero-DRAM-spill LLM SwiGLU** (`gate -> 0x640 SiLU * up [0x100 MUL] -> down`).
+Clean-room ISA specification, closed-form C++17 emission tables, and `libfreetpu` Milestone 7B integration blueprint for **single-VII (`sgs = 1`, `11` chunks) zero-DRAM-spill LLM SwiGLU** (`gate -> 0x640 SiLU * up [0x100 MUL] -> down`).
 
-Verified offline against local reference corpora (gated behind `OPENBUENOS_CORPUS_DIR` in [`libopenbuenos/tests/openbuenos_host_test.cpp`](../../libopenbuenos/tests/openbuenos_host_test.cpp)):
+Verified offline against local reference corpora (gated behind `FREETPU_CORPUS_DIR` in [`libfreetpu/tests/freetpu_host_test.cpp`](../../libfreetpu/tests/freetpu_host_test.cpp)):
 - Hardware FP32-RNE Horner math parity: **`16/16` live `rango` probes, `0 / 181,760` byte diffs (`max_abs_err = 0`)**
 - Closed-form parameter-ring parity: **`18/18` `0x940` + `184/184` `0x980` parameter-ring packets 100% bit-exact**
 - Standalone non-PoT-scale `.dgc0` probes: **6 unseen LLM shapes** (including full `SmolLM2-135M` decode/prefill and `Qwen2.5-1.5B` decode/prefill).
@@ -27,7 +27,7 @@ All **16/16** Phase 7 `rango` reference probes (`work/device-runner/phase7_perf/
 | **`64x576x512x576` (`SmolLM2` Prefill)** | **`910,336`** | **`3 x pack_lt_64x`** | **`1 / 11`** | **`201.8 us`** (`561 GOPS`) | **`~120 us` (`~940 GOPS`)** | **`100 KiB`** | **`0 / 36,864`** |
 | **`64x1536x512x1536` (`Qwen2.5` Prefill)** | **`2,400,256`** | **`3 x pack_lt_64x`** | **`1 / 11`** | **`427.8 us`** (`706 GOPS`) | **`~250 us` (`~1.2 TOPS`)** | **`160 KiB`** | **`0 / 98,304`** |
 
-*\*Reference compiles ran via `tpu_direct_runner` without persistent FW WakeLock (`~12.5 GB/s`, matching Phase 6's `lt_1x2048x2048` `341 us` no-WL vs `152 us` with FW WL = `2.24x` speedup in `libopenbuenos`).*
+*\*Reference compiles ran via `tpu_direct_runner` without persistent FW WakeLock (`~12.5 GB/s`, matching Phase 6's `lt_1x2048x2048` `341 us` no-WL vs `152 us` with FW WL = `2.24x` speedup in `libfreetpu`).*
 
 ### Exact `768 KiB` Narrow SRAM Ceiling Rules
 
@@ -48,7 +48,7 @@ All **16/16** Phase 7 `rango` reference probes (`work/device-runner/phase7_perf/
 
 ### 2.1 `ext[2]` Parameter Layout (`16/16` Bit-Exact)
 
-Simply concatenate the 3 stages using `ob_gemm_emitter.cpp`'s **existing** packers:
+Simply concatenate the 3 stages using `freetpu_gemm_emitter.cpp`'s **existing** packers:
 ```cpp
 // M == 1:
 ext2 = pack_ext2(H, K, W_gate, B_gate, true)      // P_gate = H * K + 4 * H
@@ -63,7 +63,7 @@ ext2 = pack_ext2_lt_64x_impl(H, K, W_gate, B_gate) // P_gate = H * (K + 16)
 
 ### 2.2 11-Chunk DIVE VM IR (`build_dive_ext0_11chunk`)
 
-Extend `build_dive_ext0_clean` (`ob_gemm_emitter.cpp:2458`) from `7` chunks (`14` values, `24` ops) to **`11` chunks (`16` values, `32` ops)**:
+Extend `build_dive_ext0_clean` (`freetpu_gemm_emitter.cpp:2458`) from `7` chunks (`14` values, `24` ops) to **`11` chunks (`16` values, `32` ops)**:
 - Add two values: `val[14] = "variable_5.3"`, `val[15] = "variable_5.4"` (`dt = 11`, empty dims).
 - Add detail kind `DET_ADD`: `fb.start_table(); fb.add_u32(0u, byte_offset, 0u, /*force=*/true); det_off = fb.end_table();`
 - Stage DMA ops (`PutBits(offset = 37, bit_width = 64)`):
@@ -211,18 +211,18 @@ static constexpr float kSiluUnitCoeffs[8][5] = {
    - `b17 + 328` (`8b`, `0x61[9:2]`): `zp_out_hw` (`128`)
 2. **CRITICAL Shadow-Register Safety Rule for `CSR_0x100` & `CSR_0x040`**:
    - In compiler-emitted `CSR_0x100`, `0x5C` is omitted whenever `M_mul == s_gate`, and in `c[7]` `CSR_0x040` (`down`), `0x5B` is omitted whenever `M_mul` and `M_down` both have `lo12 == 0`.
-   - **Always emit ALL FIVE registers `0x5B, 0x5C, 0x5D, 0x5E, 0x5F` explicitly** (using `ob_gemm_emitter.cpp:1127-1131`) in every `CSR_0x040` and every main `CSR_0x100` packet! This guarantees bit-exact operation for **arbitrary distinct non-PoT scales** (`M_gate != M_up != s_gate != s_silu != M_mul != M_down`)!
+   - **Always emit ALL FIVE registers `0x5B, 0x5C, 0x5D, 0x5E, 0x5F` explicitly** (using `freetpu_gemm_emitter.cpp:1127-1131`) in every `CSR_0x040` and every main `CSR_0x100` packet! This guarantees bit-exact operation for **arbitrary distinct non-PoT scales** (`M_gate != M_up != s_gate != s_silu != M_mul != M_down`)!
    - Preserve the `CSR_0x100` header low byte `ef_lo`: `0x000` for `M=1 H=512`, **`0x070`** for `M=1 H=1024` and `M=64 H=512` (bit `0x20` enables dual-input `0x6c0` streams).
 
 ---
 
-## 5. Exact Chunk-by-Chunk C++17 Emission Blueprint (`ob_gemm_emitter.cpp`)
+## 5. Exact Chunk-by-Chunk C++17 Emission Blueprint (`freetpu_gemm_emitter.cpp`)
 
 ### 5.1 `M = 1` Large-Tile SwiGLU (`synthesize_swiglu_1x_chunks`)
 
 Supports **`(1, 576, 1536, 576)` (`SmolLM2` full MLP)**, **`(1, 1536, 1024, 1536)` (`Qwen2.5` decode)**, **`(1, 1536, 512, 1536)`**, and `(1, 576, 512, 576)`. Reuses `synthesize_lt_1x_chunks` primitives directly:
 
-| Chunk | Role | Exact Composition from Existing `ob_gemm_emitter.cpp` Helpers |
+| Chunk | Role | Exact Composition from Existing `freetpu_gemm_emitter.cpp` Helpers |
 |---|---|---|
 | `c[0..2]` | Prolog + `input_0` | Identical to `build_chunk0()`, `build_chunk1(1, K)`, `build_chunk2(1, K)`. |
 | `c[3]` | `input_0` load + `gate` setup | **Identical to `lt_1x(K, H)` `c[3]`** (with `M_gate` in `CSR_0x040`). |
@@ -276,7 +276,7 @@ static constexpr std::pair<uint32_t, uint32_t> kM64H512MulCsrs[] = {
 
 ---
 
-## 6. `libopenbuenos` Milestone 7B Integration Blueprint (`ob_gemm_swiglu_f32_quant`)
+## 6. `libfreetpu` Milestone 7B Integration Blueprint (`freetpu_gemm_swiglu_f32_quant`)
 
 ### 6.1 Exact Per-Row Quantization Algebra (Zero Accuracy Loss on `up` & `down`)
 

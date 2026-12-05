@@ -4,16 +4,16 @@ HOST_AR  ?= ar
 
 THIS_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 ROOT     := $(abspath $(THIS_DIR)/..)
-OB_DIR   := $(ROOT)/libfreetpu
-OB_LIB   := $(OB_DIR)/build/host/libfreetpu.a
+FREETPU_DIR   := $(ROOT)/libfreetpu
+FREETPU_LIB   := $(FREETPU_DIR)/build/host/libfreetpu.a
 
 BUILD_DIR    := $(THIS_DIR)/build/host
 ROOT_BIN_DIR := $(ROOT)/build
 
 INCS := -I$(THIS_DIR)/include
-OB_INCS := \
-	-I$(OB_DIR)/include \
-	-I$(OB_DIR)/src \
+FREETPU_INCS := \
+	-I$(FREETPU_DIR)/include \
+	-I$(FREETPU_DIR)/src \
 	-I$(ROOT)/docs/baremetal-vii \
 	-I$(ROOT)/docs/kernel-abi
 
@@ -67,17 +67,17 @@ host: $(FREETILE_LIB) $(FREETILE_TWIN_LIB) $(TWIN_CLI) $(ROOT_TWIN_CLI) \
 twin: $(TWIN_CLI) $(ROOT_TWIN_CLI)
 
 freetpu-host:
-	$(MAKE) -C $(OB_DIR) host
+	$(MAKE) -C $(FREETPU_DIR) host
 
-$(OB_LIB): freetpu-host
+$(FREETPU_LIB): freetpu-host
 
 $(BUILD_DIR)/obj/%.o: $(THIS_DIR)/src/%.cpp $(CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS_BASE) -c $< -o $@
 
-$(TWIN_OBJ): $(TWIN_SRC) $(TWIN_HDR) $(CORE_HDRS) $(OB_LIB)
+$(TWIN_OBJ): $(TWIN_SRC) $(TWIN_HDR) $(CORE_HDRS) $(FREETPU_LIB)
 	@mkdir -p $(dir $@)
-	$(HOST_CXX) $(CXXFLAGS_NOEXC) $(OB_INCS) -c $< -o $@
+	$(HOST_CXX) $(CXXFLAGS_NOEXC) $(FREETPU_INCS) -c $< -o $@
 
 $(FREETILE_LIB): $(CORE_OBJS)
 	@mkdir -p $(dir $@)
@@ -87,9 +87,9 @@ $(FREETILE_TWIN_LIB): $(TWIN_OBJ)
 	@mkdir -p $(dir $@)
 	$(HOST_AR) rcs $@ $(TWIN_OBJ)
 
-$(TWIN_CLI): $(THIS_DIR)/tools/freetile_twin_cli.cpp $(TWIN_HDR) $(FREETILE_TWIN_LIB) $(FREETILE_LIB) $(OB_LIB)
+$(TWIN_CLI): $(THIS_DIR)/tools/freetile_twin_cli.cpp $(TWIN_HDR) $(FREETILE_TWIN_LIB) $(FREETILE_LIB) $(FREETPU_LIB)
 	@mkdir -p $(dir $@)
-	$(HOST_CXX) $(CXXFLAGS_NOEXC) $< $(FREETILE_TWIN_LIB) $(FREETILE_LIB) $(OB_LIB) -o $@ $(LDFLAGS)
+	$(HOST_CXX) $(CXXFLAGS_NOEXC) $< $(FREETILE_TWIN_LIB) $(FREETILE_LIB) $(FREETPU_LIB) -o $@ $(LDFLAGS)
 
 $(ROOT_TWIN_CLI): $(TWIN_CLI)
 	@mkdir -p $(dir $@)
@@ -104,13 +104,13 @@ $(TEST_SPLINES): $(THIS_DIR)/tests/test_splines_and_flash_attn.cpp $(FREETILE_LI
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS_NOEXC) $< $(FREETILE_LIB) -o $@ $(LDFLAGS)
 
-$(TEST_PARITY): $(THIS_DIR)/tests/test_buenos_parity.cpp $(FREETILE_LIB) $(OB_LIB) $(CORE_HDRS)
+$(TEST_PARITY): $(THIS_DIR)/tests/test_buenos_parity.cpp $(FREETILE_LIB) $(FREETPU_LIB) $(CORE_HDRS)
 	@mkdir -p $(dir $@)
-	$(HOST_CXX) $(CXXFLAGS_BASE) $(OB_INCS) $< $(FREETILE_LIB) $(OB_LIB) -o $@ $(LDFLAGS)
+	$(HOST_CXX) $(CXXFLAGS_BASE) $(FREETPU_INCS) $< $(FREETILE_LIB) $(FREETPU_LIB) -o $@ $(LDFLAGS)
 
-$(TEST_TWIN): $(THIS_DIR)/tests/test_freetile_twin.cpp $(TWIN_HDR) $(FREETILE_TWIN_LIB) $(FREETILE_LIB) $(OB_LIB)
+$(TEST_TWIN): $(THIS_DIR)/tests/test_freetile_twin.cpp $(TWIN_HDR) $(FREETILE_TWIN_LIB) $(FREETILE_LIB) $(FREETPU_LIB)
 	@mkdir -p $(dir $@)
-	$(HOST_CXX) $(CXXFLAGS_NOEXC) $< $(FREETILE_TWIN_LIB) $(FREETILE_LIB) $(OB_LIB) -o $@ $(LDFLAGS)
+	$(HOST_CXX) $(CXXFLAGS_NOEXC) $< $(FREETILE_TWIN_LIB) $(FREETILE_LIB) $(FREETPU_LIB) -o $@ $(LDFLAGS)
 
 $(TEST_SELECT_TREE): $(THIS_DIR)/tests/test_select_tree_lut.cpp $(FREETILE_LIB) $(CORE_HDRS)
 	@mkdir -p $(dir $@)

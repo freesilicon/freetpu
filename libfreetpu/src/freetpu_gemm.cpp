@@ -1,5 +1,5 @@
-#include "ob_internal.h"
-#include "ob_quant_unpack.hpp"
+#include "freetpu_internal.h"
+#include "freetpu_quant_unpack.hpp"
 
 #include <algorithm>
 #include <array>
@@ -256,7 +256,7 @@ void hash_weight_tile_fast(WeightHash128* st,
   }
 }
 
-bool lookup_immutable_region_locked(const ob_context* ctx,
+bool lookup_immutable_region_locked(const freetpu_context* ctx,
                                     const void* ptr,
                                     size_t row_stride_bytes,
                                     uint32_t tn,
@@ -287,7 +287,7 @@ bool lookup_immutable_region_locked(const ob_context* ctx,
   return false;
 }
 
-void hash_weight_tile_for_ctx(const ob_context* ctx,
+void hash_weight_tile_for_ctx(const freetpu_context* ctx,
                               WeightHash128* st,
                               const uint8_t* base,
                               size_t row_stride_bytes,
@@ -328,7 +328,7 @@ struct PinnedWeightTile {
     if (tile) {
       if (tile->in_use > 0u) tile->in_use -= 1u;
       if (!tile->in_cache && tile->in_use == 0u) {
-        if (tile->ext2_buf) ob_buffer_free(tile->ext2_buf);
+        if (tile->ext2_buf) freetpu_buffer_free(tile->ext2_buf);
         delete tile;
       }
     }
@@ -344,21 +344,21 @@ struct PinnedWeightTile {
 };
 
 struct ScopedBufferRef {
-  ob_buffer* buf = nullptr;
+  freetpu_buffer* buf = nullptr;
   ScopedBufferRef() = default;
-  explicit ScopedBufferRef(ob_buffer* b) : buf(b) {
+  explicit ScopedBufferRef(freetpu_buffer* b) : buf(b) {
     if (buf) buffer_retain(buf);
   }
   ScopedBufferRef(const ScopedBufferRef&) = delete;
   ScopedBufferRef& operator=(const ScopedBufferRef&) = delete;
-  void reset(ob_buffer* b = nullptr) {
+  void reset(freetpu_buffer* b = nullptr) {
     if (buf == b) return;
-    if (buf) ob_buffer_free(buf);
+    if (buf) freetpu_buffer_free(buf);
     buf = b;
     if (buf) buffer_retain(buf);
   }
   ~ScopedBufferRef() {
-    if (buf) ob_buffer_free(buf);
+    if (buf) freetpu_buffer_free(buf);
   }
 };
 
@@ -369,7 +369,7 @@ size_t sat_add_size_t(size_t a, size_t b) {
 }
 
 std::list<CachedWeightTile*>::iterator weight_cache_untrack_locked(
-    ob_context* ctx, CachedWeightTile* tile) {
+    freetpu_context* ctx, CachedWeightTile* tile) {
   ctx->weight_cache_map.erase(tile->key);
   const size_t total_b = sat_add_size_t(tile->ext2_bytes, tile->outlier_cols_bytes);
   ctx->weight_cache_bytes -= std::min(ctx->weight_cache_bytes, total_b);
@@ -379,24 +379,24 @@ std::list<CachedWeightTile*>::iterator weight_cache_untrack_locked(
   return ctx->weight_cache_lru.erase(tile->lru_it);
 }
 
-void detach_timed_out_buffers_locked_impl(ob_context* ctx,
-                                          ob_exec_handle_t handle,
+void detach_timed_out_buffers_locked_impl(freetpu_context* ctx,
+                                          freetpu_exec_handle_t handle,
                                           CachedWeightTile* w_tile,
-                                          ob_buffer* in_buf,
-                                          ob_buffer* out_buf) {
+                                          freetpu_buffer* in_buf,
+                                          freetpu_buffer* out_buf) {
   if (!ctx || handle == 0u) return;
   if (device_attach_inflight_buffers(
           ctx, handle, {w_tile ? w_tile->ext2_buf : nullptr, in_buf, out_buf})) {
     if (w_tile && w_tile->in_cache) {
       (void)weight_cache_untrack_locked(ctx, w_tile);
     }
-    auto drop_match = [](ob_buffer*& slot_ptr, ob_buffer* match) {
+    auto drop_match = [](freetpu_buffer*& slot_ptr, freetpu_buffer* match) {
       if (slot_ptr == match && match != nullptr) {
-        ob_buffer_free(slot_ptr);
+        freetpu_buffer_free(slot_ptr);
         slot_ptr = nullptr;
       }
     };
-    for (uint32_t i = 0u; i < OB_MAX_CREDITS; ++i) {
+    for (uint32_t i = 0u; i < FREETPU_MAX_CREDITS; ++i) {
       drop_match(ctx->gemm_in_bufs[i], in_buf);
       drop_match(ctx->gemm_in_bufs_4k[i], in_buf);
       drop_match(ctx->gemm_out_bufs[i], out_buf);
@@ -446,7 +446,7 @@ constexpr size_t kHeadroomBytes = 512u * kMiB;
 constexpr size_t kHeadroomThresholdBytes = 2u * kHeadroomBytes;  // 1024 MiB
 constexpr uint64_t kExplicitMinMb = 16ull;
 constexpr uint64_t kExplicitMaxMb = 8192ull;
-constexpr uint64_t kGraphCacheCapMax = 1048576ull;          // ggml OPENBUENOS_CACHE_CAP entry limit
+constexpr uint64_t kGraphCacheCapMax = 1048576ull;          // ggml FREETPU_CACHE_CAP entry limit
 
 bool parse_env_u64(const char* name, uint64_t* out_val) {
   const char* env = std::getenv(name);
@@ -472,10 +472,10 @@ size_t clamp_explicit_request(uint64_t bytes) {
   return static_cast<size_t>(bytes);
 }
 
-// OPENBUENOS_WEIGHT_CACHE_MB. 0, negative and non-numeric values are not an override.
+// FREETPU_WEIGHT_CACHE_MB. 0, negative and non-numeric values are not an override.
 bool parse_weight_cache_mb_env(size_t* out_bytes) {
   uint64_t mb = 0ull;
-  if (!out_bytes || !parse_env_u64("OPENBUENOS_WEIGHT_CACHE_MB", &mb) || mb == 0ull) {
+  if (!out_bytes || !parse_env_u64("FREETPU_WEIGHT_CACHE_MB", &mb) || mb == 0ull) {
     return false;
   }
   uint64_t clamped = mb;
@@ -485,11 +485,11 @@ bool parse_weight_cache_mb_env(size_t* out_bytes) {
   return true;
 }
 
-// OPENBUENOS_CACHE_CAP. Values <= 1048576 remain the graph-entry count.
+// FREETPU_CACHE_CAP. Values <= 1048576 remain the graph-entry count.
 // Larger values are an explicit weight-cache byte cap (supports >= 1.5 GiB).
 bool parse_cache_cap_bytes_env(size_t* out_bytes) {
   uint64_t parsed = 0ull;
-  if (!out_bytes || !parse_env_u64("OPENBUENOS_CACHE_CAP", &parsed) ||
+  if (!out_bytes || !parse_env_u64("FREETPU_CACHE_CAP", &parsed) ||
       parsed <= kGraphCacheCapMax) {
     return false;
   }
@@ -604,7 +604,7 @@ bool read_system_mem_available_bytes(size_t* out_bytes) {
 #endif
 }
 
-size_t compute_weight_cache_budget_bytes_impl(ob_context* ctx,
+size_t compute_weight_cache_budget_bytes_impl(freetpu_context* ctx,
                                               size_t pending_dma_bytes = 0u) {
   if (!ctx) return 0u;
   size_t requested = 0u;
@@ -656,13 +656,13 @@ size_t compute_weight_cache_budget_bytes_impl(ob_context* ctx,
   return std::max<size_t>(base_cap, 1u * kMiB);
 }
 
-bool weight_cache_budget_is_dynamic(const ob_context* ctx) {
+bool weight_cache_budget_is_dynamic(const freetpu_context* ctx) {
   return ctx->simulated_mem_available_set ||
          ctx->simulated_mem_available_bytes > 0u ||
          ctx->mem_probe.fn != nullptr;
 }
 
-void ensure_weight_cache_budget(ob_context* ctx,
+void ensure_weight_cache_budget(freetpu_context* ctx,
                                 bool refresh_meminfo = false,
                                 size_t pending_dma_bytes = 0u) {
   if (ctx->weight_cache_max_bytes == 0u || refresh_meminfo ||
@@ -672,7 +672,7 @@ void ensure_weight_cache_budget(ob_context* ctx,
   }
   if (ctx->weight_cache_max_entries == 0u) {
     uint64_t lim = 0ull;
-    if (parse_env_u64("OPENBUENOS_WEIGHT_CACHE_ENTRIES", &lim)) {
+    if (parse_env_u64("FREETPU_WEIGHT_CACHE_ENTRIES", &lim)) {
       if (lim < 64ull) lim = 64ull;
       if (lim > 32768ull) lim = 32768ull;
       ctx->weight_cache_max_entries = static_cast<size_t>(lim);
@@ -682,12 +682,12 @@ void ensure_weight_cache_budget(ob_context* ctx,
   }
 }
 
-bool weight_cache_would_exceed_locked(const ob_context* ctx, size_t incoming_bytes) {
+bool weight_cache_would_exceed_locked(const freetpu_context* ctx, size_t incoming_bytes) {
   return incoming_bytes > ctx->weight_cache_max_bytes ||
          ctx->weight_cache_bytes > ctx->weight_cache_max_bytes - incoming_bytes;
 }
 
-void weight_cache_evict_locked_impl(ob_context* ctx,
+void weight_cache_evict_locked_impl(freetpu_context* ctx,
                                     size_t incoming_bytes,
                                     const CachedWeightTile* keep = nullptr,
                                     size_t incoming_entries = 1u,
@@ -705,13 +705,13 @@ void weight_cache_evict_locked_impl(ob_context* ctx,
     CachedWeightTile* victim = *it;
     if (victim == keep || victim->in_use > 0u) continue;
     it = weight_cache_untrack_locked(ctx, victim);
-    if (victim->ext2_buf) ob_buffer_free(victim->ext2_buf);
+    if (victim->ext2_buf) freetpu_buffer_free(victim->ext2_buf);
     delete victim;
     ctx->weight_cache_evictions += 1u;
   }
 }
 
-CachedWeightTile* weight_cache_find_locked(ob_context* ctx, const WeightTileKey& key) {
+CachedWeightTile* weight_cache_find_locked(freetpu_context* ctx, const WeightTileKey& key) {
   auto it = ctx->weight_cache_map.find(key);
   if (it == ctx->weight_cache_map.end()) {
     ctx->weight_cache_misses += 1u;
@@ -738,7 +738,7 @@ CachedWeightTile* weight_cache_find_locked(ob_context* ctx, const WeightTileKey&
   return t;
 }
 
-bool weight_cache_insert_locked(ob_context* ctx,
+bool weight_cache_insert_locked(freetpu_context* ctx,
                                 CachedWeightTile* tile,
                                 bool allow_evict = true) {
   const size_t pending_dma = (tile->ext2_buf && !ctx->mock_mode) ? tile->ext2_bytes : 0u;
@@ -767,7 +767,7 @@ bool weight_cache_insert_locked(ob_context* ctx,
 }
 
 template <typename DrainOneFn>
-ob_status_t weight_cache_prepare_space_locked(ob_context* ctx,
+freetpu_status_t weight_cache_prepare_space_locked(freetpu_context* ctx,
                                               size_t incoming_bytes,
                                               uint32_t& ring_count,
                                               DrainOneFn& drain_one,
@@ -775,25 +775,25 @@ ob_status_t weight_cache_prepare_space_locked(ob_context* ctx,
   ensure_weight_cache_budget(ctx, true);
   if (incoming_bytes > ctx->weight_cache_max_bytes) {
     while (ring_count > 0u) {
-      ob_status_t dst = drain_one();
-      if (dst != OB_OK) return dst;
+      freetpu_status_t dst = drain_one();
+      if (dst != FREETPU_OK) return dst;
     }
     weight_cache_evict_locked_impl(ctx, ctx->weight_cache_max_bytes);
     *out_cacheable = false;
-    return OB_OK;
+    return FREETPU_OK;
   }
   weight_cache_evict_locked_impl(ctx, incoming_bytes);
   while ((weight_cache_would_exceed_locked(ctx, incoming_bytes) ||
           ctx->weight_cache_map.size() >= ctx->weight_cache_max_entries) &&
          ring_count > 0u) {
-    ob_status_t dst = drain_one();
-    if (dst != OB_OK) return dst;
+    freetpu_status_t dst = drain_one();
+    if (dst != FREETPU_OK) return dst;
     weight_cache_evict_locked_impl(ctx, incoming_bytes);
   }
   *out_cacheable =
       !weight_cache_would_exceed_locked(ctx, incoming_bytes) &&
       (ctx->weight_cache_map.size() < ctx->weight_cache_max_entries);
-  return OB_OK;
+  return FREETPU_OK;
 }
 
 uint32_t quant_scale_D_grid_impl(double raw_d) {
@@ -861,27 +861,27 @@ uint32_t compute_tile_scale_D_impl(const int8_t* b_tile, uint32_t tn, uint32_t t
 // Persistent pre-mapped bidirectional pipeline DMA-BUF allocator:
 // checks true slab.alloc_size (not requested_size) and sizes >= 128 KiB once so
 // shape changes across M=1/M=64 never free or reallocate during inference.
-ob_status_t ensure_pipeline_buf(ob_context* ctx,
-                                ob_buffer_t** slot_buf,
+freetpu_status_t ensure_pipeline_buf(freetpu_context* ctx,
+                                freetpu_buffer_t** slot_buf,
                                 size_t needed_bytes) {
   const size_t req = std::max<size_t>(needed_bytes, 4096u);
   if (*slot_buf && (*slot_buf)->slab.alloc_size >= req) {
     if ((*slot_buf)->requested_size < req) {
       (*slot_buf)->requested_size = req;
     }
-    return OB_OK;
+    return FREETPU_OK;
   }
   if (*slot_buf) {
-    ob_buffer_free(*slot_buf);
+    freetpu_buffer_free(*slot_buf);
     *slot_buf = nullptr;
   }
   const size_t floor_sz = (ctx->pool_max_bytes >= 4u * 1024u * 1024u)
                               ? kMinPipelineBufBytes
                               : 4096u;
   const size_t alloc_req = std::max<size_t>(req, floor_sz);
-  ob_status_t st = ob_buffer_alloc(
-      ctx, alloc_req, OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, slot_buf);
-  if (st == OB_OK && *slot_buf && (*slot_buf)->requested_size < req) {
+  freetpu_status_t st = freetpu_buffer_alloc(
+      ctx, alloc_req, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_ZERO_INIT, slot_buf);
+  if (st == FREETPU_OK && *slot_buf && (*slot_buf)->requested_size < req) {
     (*slot_buf)->requested_size = req;
   }
   return st;
@@ -892,27 +892,27 @@ ob_status_t ensure_pipeline_buf(ob_context* ctx,
 //     32-page 128 KiB DMA_BUF_IOCTL_SYNC cache flush/invalidate on M=1 decode tiles!).
 //   - Large tier (needed_bytes > 4096): >= 128 KiB slab in `large_buf` (zero churn
 //     across M=64 prefill shapes).
-ob_status_t ensure_pipeline_buf_tiered(ob_context* ctx,
-                                       ob_buffer_t** small_buf,
-                                       ob_buffer_t** large_buf,
+freetpu_status_t ensure_pipeline_buf_tiered(freetpu_context* ctx,
+                                       freetpu_buffer_t** small_buf,
+                                       freetpu_buffer_t** large_buf,
                                        size_t needed_bytes,
-                                       ob_buffer_t** out_buf) {
+                                       freetpu_buffer_t** out_buf) {
   if (needed_bytes <= 4096u) {
     if (*small_buf && (*small_buf)->slab.alloc_size >= 4096u) {
       *out_buf = *small_buf;
-      return OB_OK;
+      return FREETPU_OK;
     }
     if (*small_buf) {
-      ob_buffer_free(*small_buf);
+      freetpu_buffer_free(*small_buf);
       *small_buf = nullptr;
     }
-    ob_status_t st = ob_buffer_alloc(
-        ctx, 4096u, OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, small_buf);
-    if (st == OB_OK) *out_buf = *small_buf;
+    freetpu_status_t st = freetpu_buffer_alloc(
+        ctx, 4096u, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_ZERO_INIT, small_buf);
+    if (st == FREETPU_OK) *out_buf = *small_buf;
     return st;
   }
-  ob_status_t st = ensure_pipeline_buf(ctx, large_buf, needed_bytes);
-  if (st == OB_OK) *out_buf = *large_buf;
+  freetpu_status_t st = ensure_pipeline_buf(ctx, large_buf, needed_bytes);
+  if (st == FREETPU_OK) *out_buf = *large_buf;
   return st;
 }
 
@@ -1091,8 +1091,8 @@ uint64_t hash_swiglu_graph_key(uint32_t hw_m, uint32_t hw_k, uint32_t hw_h, uint
   return h == 0u ? 1u : h;
 }
 
-ob_status_t acquire_swiglu_entry(ob_context* ctx,
-                                 const ob_swiglu_int8_desc_t& desc,
+freetpu_status_t acquire_swiglu_entry(freetpu_context* ctx,
+                                 const freetpu_swiglu_int8_desc_t& desc,
                                  uint64_t cache_key,
                                  CachedGraph** out_entry,
                                  bool* out_cache_hit) {
@@ -1100,22 +1100,22 @@ ob_status_t acquire_swiglu_entry(ob_context* ctx,
   *out_cache_hit = false;
   if (cache_key != 0u && graph_cache_lookup_entry_u64(ctx, cache_key, out_entry)) {
     *out_cache_hit = true;
-    return OB_OK;
+    return FREETPU_OK;
   }
   if (ctx->builtin_dive_interp.empty()) {
     set_last_error(ctx, "Builtin emitter has no loaded RV64 DIVE interpreter for SwiGLU");
-    return OB_ERR_UNSUPPORTED;
+    return FREETPU_ERR_UNSUPPORTED;
   }
   std::vector<uint8_t> dgc0;
   std::string err;
   bool emitted_by_freetile = false;
-  ob_status_t st = OB_ERR_UNSUPPORTED;
+  freetpu_status_t st = FREETPU_ERR_UNSUPPORTED;
   if (ctx->freetile_enabled) {
     std::string ft_err;
     st = freetile_try_emit_swiglu_dgc0(
         desc, ctx->builtin_dive_interp.data(), ctx->builtin_dive_interp.size(),
         &dgc0, &ft_err);
-    if (st == OB_OK && !dgc0.empty()) {
+    if (st == FREETPU_OK && !dgc0.empty()) {
       ctx->freetile_emits.fetch_add(1u, std::memory_order_relaxed);
       emitted_by_freetile = true;
     } else {
@@ -1128,13 +1128,13 @@ ob_status_t acquire_swiglu_entry(ob_context* ctx,
         desc, ctx->builtin_dive_interp.data(), ctx->builtin_dive_interp.size(),
         &dgc0, nullptr, &err);
   }
-  if (st != OB_OK) {
+  if (st != FREETPU_OK) {
     if (!err.empty()) set_last_error(ctx, err);
     return st;
   }
   st = graph_register_dgc0_internal(
       ctx, dgc0.data(), dgc0.size(), cache_key, true, out_entry, out_cache_hit);
-  if (st == OB_OK && *out_entry && !(*out_cache_hit) && emitted_by_freetile) {
+  if (st == FREETPU_OK && *out_entry && !(*out_cache_hit) && emitted_by_freetile) {
     (*out_entry)->emitted_by_freetile = true;
   }
   return st;
@@ -1150,7 +1150,7 @@ uint64_t hash_w8a16_shape_key(uint32_t hw_k, uint32_t hw_n, float pt_scale,
   return h ? h : 1ULL;
 }
 
-ob_status_t acquire_w8a16_pt_1x_entry(ob_context* ctx,
+freetpu_status_t acquire_w8a16_pt_1x_entry(freetpu_context* ctx,
                                       uint32_t hw_k,
                                       uint32_t hw_n,
                                       float pt_scale,
@@ -1160,25 +1160,25 @@ ob_status_t acquire_w8a16_pt_1x_entry(ob_context* ctx,
   *out_entry = nullptr;
   *out_cache_hit = false;
   if (!ctx->builtin_emitter_active || ctx->builtin_dive_interp.empty()) {
-    return OB_ERR_UNSUPPORTED;
+    return FREETPU_ERR_UNSUPPORTED;
   }
   const uint64_t cache_key =
       hash_w8a16_shape_key(hw_k, hw_n, pt_scale, slot_id, ctx->freetile_enabled);
   if (graph_cache_lookup_entry_u64(ctx, cache_key, out_entry)) {
     *out_cache_hit = true;
-    return OB_OK;
+    return FREETPU_OK;
   }
   std::vector<uint8_t> dgc0;
   std::string err;
   bool emitted_by_freetile = false;
-  ob_status_t st = OB_ERR_UNSUPPORTED;
+  freetpu_status_t st = FREETPU_ERR_UNSUPPORTED;
   if (ctx->freetile_enabled) {
     std::string ft_err;
     st = freetile_try_emit_w8a16_dgc0(
         hw_k, hw_n, pt_scale, nullptr,
         ctx->builtin_dive_interp.data(), ctx->builtin_dive_interp.size(),
         &dgc0, &ft_err);
-    if (st == OB_OK && !dgc0.empty()) {
+    if (st == FREETPU_OK && !dgc0.empty()) {
       ctx->freetile_emits.fetch_add(1u, std::memory_order_relaxed);
       emitted_by_freetile = true;
     } else {
@@ -1192,13 +1192,13 @@ ob_status_t acquire_w8a16_pt_1x_entry(ob_context* ctx,
         ctx->builtin_dive_interp.data(), ctx->builtin_dive_interp.size(),
         &dgc0, &err);
   }
-  if (st != OB_OK) {
+  if (st != FREETPU_OK) {
     if (!err.empty()) set_last_error(ctx, err);
     return st;
   }
   st = graph_register_dgc0_internal(
       ctx, dgc0.data(), dgc0.size(), cache_key, true, out_entry, out_cache_hit);
-  if (st == OB_OK && *out_entry && !(*out_cache_hit) && emitted_by_freetile) {
+  if (st == FREETPU_OK && *out_entry && !(*out_cache_hit) && emitted_by_freetile) {
     (*out_entry)->emitted_by_freetile = true;
   }
   return st;
@@ -1254,11 +1254,11 @@ float prepare_w8a16_input_row_f32(const float* a_row,
 
 // Zero-alloc fast-path cached graph acquisition returning CachedGraph* (+1 ref_count).
 // Caller transfers that single +1 ref_count straight into device_submit_execute_async,
-// eliminating per-tile `new/delete ob_graph` and halving cache_mu lock/unlock hops!
-ob_status_t acquire_tile_entry(ob_context* ctx,
-                               ob_gemm_emitter_fn emitter,
+// eliminating per-tile `new/delete freetpu_graph` and halving cache_mu lock/unlock hops!
+freetpu_status_t acquire_tile_entry(freetpu_context* ctx,
+                               freetpu_gemm_emitter_fn emitter,
                                void* user_data,
-                               const ob_gemm_desc_t& desc,
+                               const freetpu_gemm_desc_t& desc,
                                CachedGraph** out_entry,
                                bool* out_cache_hit) {
   *out_entry = nullptr;
@@ -1266,7 +1266,7 @@ ob_status_t acquire_tile_entry(ob_context* ctx,
 
   if (desc.cache_key != 0u && graph_cache_lookup_entry_u64(ctx, desc.cache_key, out_entry)) {
     *out_cache_hit = true;
-    return OB_OK;
+    return FREETPU_OK;
   }
 
   if (ctx->emitter_scratch.size() < 1024u * 1024u) {
@@ -1274,28 +1274,28 @@ ob_status_t acquire_tile_entry(ob_context* ctx,
   }
   ctx->last_emit_was_freetile = false;
   size_t dgc0_size = 0u;
-  ob_status_t st = emitter(&desc, ctx->emitter_scratch.data(),
+  freetpu_status_t st = emitter(&desc, ctx->emitter_scratch.data(),
                            ctx->emitter_scratch.size(), &dgc0_size, user_data);
-  if (st == OB_ERR_OVERFLOW && dgc0_size > ctx->emitter_scratch.size()) {
+  if (st == FREETPU_ERR_OVERFLOW && dgc0_size > ctx->emitter_scratch.size()) {
     ctx->emitter_scratch.resize(dgc0_size);
     ctx->last_emit_was_freetile = false;
     st = emitter(&desc, ctx->emitter_scratch.data(),
                  ctx->emitter_scratch.size(), &dgc0_size, user_data);
   }
-  if (st != OB_OK) return st;
+  if (st != FREETPU_OK) return st;
   const bool emitted_by_freetile = ctx->last_emit_was_freetile;
 
   const bool share_zero = (desc.weights_nk == nullptr && desc.packed_params == nullptr);
   st = graph_register_dgc0_internal(
       ctx, ctx->emitter_scratch.data(), dgc0_size, desc.cache_key,
       share_zero, out_entry, out_cache_hit);
-  if (st == OB_OK && *out_entry && !(*out_cache_hit) && emitted_by_freetile) {
+  if (st == FREETPU_OK && *out_entry && !(*out_cache_hit) && emitted_by_freetile) {
     (*out_entry)->emitted_by_freetile = true;
   }
   return st;
 }
 
-inline void release_tile_entry(ob_context* ctx, CachedGraph* entry) {
+inline void release_tile_entry(freetpu_context* ctx, CachedGraph* entry) {
   if (!ctx || !entry) return;
   std::lock_guard<std::mutex> lk(ctx->cache_mu);
   graph_entry_unref_locked(ctx, entry);
@@ -1583,7 +1583,7 @@ std::vector<TileRect> build_tile_rects(uint32_t hw_m,
   return out;
 }
 
-// Build scheduled tile groups for ob_gemm_matmul_f32_quant_batch, performing
+// Build scheduled tile groups for freetpu_gemm_matmul_f32_quant_batch, performing
 // horizontal weight-concat fusion across jobs sharing (k0, tk, hw_k) whenever
 // concatenated slices fit into a single lt_1x* (N_sum <= 2048) or lt_64x*
 // (N_sum <= 1536) large tile:
@@ -1594,7 +1594,7 @@ std::vector<TileRect> build_tile_rects(uint32_t hw_m,
 //   - Qwen2.5 Q+K+V (M=64): 1536 + (256+256=512) -> 64x1536x1536 + 64x1536x512 (3 -> 2!)
 void build_scheduled_groups(uint32_t hw_m,
                             uint32_t k_dim,
-                            const ob_gemm_f32_quant_job_t* jobs,
+                            const freetpu_gemm_f32_quant_job_t* jobs,
                             uint32_t num_jobs,
                             uint32_t max_k,
                             uint32_t max_n,
@@ -1608,7 +1608,7 @@ void build_scheduled_groups(uint32_t hw_m,
   auto append_unfused_range = [&](uint32_t job_idx, uint32_t k0, uint32_t tk,
                                   uint32_t n0, uint32_t tn) {
     std::vector<TileRect> rects;
-    append_small_tile_rects(hw_m, k0, tk, n0, tn, max_k, max_n, OB_QK8_0,
+    append_small_tile_rects(hw_m, k0, tk, n0, tn, max_k, max_n, FREETPU_QK8_0,
                             builtin_active, &rects);
     for (const TileRect& r : rects) {
       ScheduledGroup g {};
@@ -1748,7 +1748,7 @@ void build_scheduled_groups(uint32_t hw_m,
   // Standard unfused per-job tiling (grouped by shared (k0, tk, hw_k))
   for (uint32_t j = 0u; j < num_jobs; ++j) {
     std::vector<TileRect> jtiles = build_tile_rects(
-        hw_m, k_dim, jobs[j].n_dim, max_k, max_n, OB_QK8_0,
+        hw_m, k_dim, jobs[j].n_dim, max_k, max_n, FREETPU_QK8_0,
         builtin_active, true, lt_enabled, blt_enabled);
     for (const TileRect& tr : jtiles) {
       ScheduledGroup g {};
@@ -1802,14 +1802,14 @@ void cpu_matmul_int8_tile(const int8_t* a_mk,
   }
 }
 
-inline uint64_t quant_tile_hash_tag(ob_quant_type_t qtype) {
+inline uint64_t quant_tile_hash_tag(freetpu_quant_type_t qtype) {
   switch (qtype) {
-    case OB_QUANT_Q8_0:   return 0x51385F5754494C45ULL; // "Q8_WTILE"
-    case OB_QUANT_Q4_0:   return 0x51345F5754494C45ULL; // "Q4_WTILE"
-    case OB_QUANT_Q4_K:   return 0x51344B5F5754494CULL; // "Q4K_WTIL"
-    case OB_QUANT_Q6_K:   return 0x51364B5F5754494CULL; // "Q6K_WTIL"
-    case OB_QUANT_IQ4_NL: return 0x4951344E5F57544CULL; // "IQ4N_WTL"
-    case OB_QUANT_IQ4_XS: return 0x495134585F57544CULL; // "IQ4X_WTL"
+    case FREETPU_QUANT_Q8_0:   return 0x51385F5754494C45ULL; // "Q8_WTILE"
+    case FREETPU_QUANT_Q4_0:   return 0x51345F5754494C45ULL; // "Q4_WTILE"
+    case FREETPU_QUANT_Q4_K:   return 0x51344B5F5754494CULL; // "Q4K_WTIL"
+    case FREETPU_QUANT_Q6_K:   return 0x51364B5F5754494CULL; // "Q6K_WTIL"
+    case FREETPU_QUANT_IQ4_NL: return 0x4951344E5F57544CULL; // "IQ4N_WTL"
+    case FREETPU_QUANT_IQ4_XS: return 0x495134585F57544CULL; // "IQ4X_WTL"
     default:              return 0x51554E4B5F57544CULL;
   }
 }
@@ -1838,9 +1838,9 @@ inline void add_scaled_offset_row_f32(float* c_row,
 }
 
 void apply_activation_inplace_impl(float* c_mn, size_t count, uint32_t act) {
-  if (!c_mn || act == OB_ACT_NONE) return;
+  if (!c_mn || act == FREETPU_ACT_NONE) return;
   size_t i = 0u;
-  if (act == OB_ACT_RELU) {
+  if (act == FREETPU_ACT_RELU) {
 #if defined(__ARM_NEON) && defined(__aarch64__)
     const float32x4_t v_zero = vdupq_n_f32(0.0f);
     for (; i + 4u <= count; i += 4u) {
@@ -1850,7 +1850,7 @@ void apply_activation_inplace_impl(float* c_mn, size_t count, uint32_t act) {
     for (; i < count; ++i) {
       if (c_mn[i] < 0.0f) c_mn[i] = 0.0f;
     }
-  } else if (act == OB_ACT_RELU6) {
+  } else if (act == FREETPU_ACT_RELU6) {
 #if defined(__ARM_NEON) && defined(__aarch64__)
     const float32x4_t v_zero = vdupq_n_f32(0.0f);
     const float32x4_t v_six = vdupq_n_f32(6.0f);
@@ -1862,7 +1862,7 @@ void apply_activation_inplace_impl(float* c_mn, size_t count, uint32_t act) {
       float v = c_mn[i];
       c_mn[i] = (v < 0.0f) ? 0.0f : ((v > 6.0f) ? 6.0f : v);
     }
-  } else if (act == OB_ACT_SILU) {
+  } else if (act == FREETPU_ACT_SILU) {
 #if defined(__ARM_NEON) && defined(__aarch64__)
     const float32x4_t v_one = vdupq_n_f32(1.0f);
     for (; i + 4u <= count; i += 4u) {
@@ -1875,7 +1875,7 @@ void apply_activation_inplace_impl(float* c_mn, size_t count, uint32_t act) {
       float x = c_mn[i];
       c_mn[i] = x / (1.0f + std::exp(-x));
     }
-  } else if (act == OB_ACT_GELU) {
+  } else if (act == FREETPU_ACT_GELU) {
     constexpr float kSqrt2OverPi = 0.7978845608028654f;
 #if defined(__ARM_NEON) && defined(__aarch64__)
     // Exact algebraic identity: 0.5 * x * (1 + tanh(u)) == x / (1 + exp(-2 * u))
@@ -1900,7 +1900,7 @@ void apply_activation_inplace_impl(float* c_mn, size_t count, uint32_t act) {
 }
 
 void apply_activation_inplace_parallel(float* c_mn, size_t count, uint32_t act, WorkerPool* pool) {
-  if (!c_mn || act == OB_ACT_NONE || count == 0u) return;
+  if (!c_mn || act == FREETPU_ACT_NONE || count == 0u) return;
   if (pool && count >= 16384u) {
     const uint32_t chunks = static_cast<uint32_t>((count + 4095u) / 4096u);
     pool->parallel_for_fn(chunks, 1u, [&](uint32_t s, uint32_t e, uint32_t) {
@@ -2403,7 +2403,7 @@ inline float compute_row_sum_excluding_outliers(const float* a_row,
 }
 
 // Extract exact FP32 outlier column across any mix of supported GGUF quant formats.
-void extract_outlier_col_impl(const ob_gemm_f32_quant_job_t* jobs,
+void extract_outlier_col_impl(const freetpu_gemm_f32_quant_job_t* jobs,
                               const FusedSubSlice* subs,
                               uint32_t num_subs,
                               uint32_t k_dim,
@@ -2413,8 +2413,8 @@ void extract_outlier_col_impl(const ob_gemm_f32_quant_job_t* jobs,
   const uint32_t abs_k = k0 + k_off;
   for (uint32_t si = 0u; si < num_subs; ++si) {
     const FusedSubSlice& sub = subs[si];
-    const ob_gemm_f32_quant_job_t& job = jobs[sub.job_idx];
-    quant::extract_column_f32(static_cast<ob_quant_type_t>(job.is_q4_0),
+    const freetpu_gemm_f32_quant_job_t& job = jobs[sub.job_idx];
+    quant::extract_column_f32(static_cast<freetpu_quant_type_t>(job.is_q4_0),
                               job.b_nk, k_dim, sub.n0, sub.tn, abs_k,
                               dst_col + sub.out_off);
   }
@@ -2444,7 +2444,7 @@ inline void dequant_accum_row_i32_impl(int32_t* c_row,
 
 }  // namespace
 
-size_t compute_weight_cache_budget_bytes(ob_context* ctx) {
+size_t compute_weight_cache_budget_bytes(freetpu_context* ctx) {
   return compute_weight_cache_budget_bytes_impl(ctx);
 }
 
@@ -2456,22 +2456,22 @@ bool parse_linux_meminfo_available_bytes(const char* text, size_t* out_bytes) {
   return parse_linux_meminfo_available_bytes_impl(text, out_bytes);
 }
 
-void weight_cache_evict_locked(ob_context* ctx,
+void weight_cache_evict_locked(freetpu_context* ctx,
                                size_t incoming_bytes,
                                const CachedWeightTile* keep,
                                size_t incoming_entries) {
   weight_cache_evict_locked_impl(ctx, incoming_bytes, keep, incoming_entries);
 }
 
-void detach_timed_out_buffers_locked(ob_context* ctx,
-                                     ob_exec_handle_t handle,
+void detach_timed_out_buffers_locked(freetpu_context* ctx,
+                                     freetpu_exec_handle_t handle,
                                      CachedWeightTile* w_tile,
-                                     ob_buffer* in_buf,
-                                     ob_buffer* out_buf) {
+                                     freetpu_buffer* in_buf,
+                                     freetpu_buffer* out_buf) {
   detach_timed_out_buffers_locked_impl(ctx, handle, w_tile, in_buf, out_buf);
 }
 
-bool weight_cache_sim_access(ob_context* ctx, uint64_t tag, size_t bytes, bool* out_hit) {
+bool weight_cache_sim_access(freetpu_context* ctx, uint64_t tag, size_t bytes, bool* out_hit) {
   if (out_hit) *out_hit = false;
   if (!ctx || bytes == 0u) return false;
   std::lock_guard<std::mutex> lk(ctx->gemm_mu);
@@ -2488,7 +2488,7 @@ bool weight_cache_sim_access(ob_context* ctx, uint64_t tag, size_t bytes, bool* 
   // callers consume under PinnedWeightTile. This host-only helper holds no
   // pin, so reclaim it here instead of leaking it.
   if (existing) {
-    if (existing->ext2_buf) ob_buffer_free(existing->ext2_buf);
+    if (existing->ext2_buf) freetpu_buffer_free(existing->ext2_buf);
     delete existing;
   }
   CachedWeightTile* tile = new (std::nothrow) CachedWeightTile();
@@ -2635,7 +2635,7 @@ void w8a16_pt_epilogue_f32(float* c_row,
   }
 }
 
-void gemm_release_pipeline_buffers(ob_context* ctx) {
+void gemm_release_pipeline_buffers(freetpu_context* ctx) {
   if (!ctx) return;
   {
     std::lock_guard<std::mutex> flk(ctx->swiglu_fb_mu);
@@ -2643,26 +2643,26 @@ void gemm_release_pipeline_buffers(ob_context* ctx) {
     std::vector<float>().swap(ctx->swiglu_up_scratch);
   }
   std::lock_guard<std::mutex> lk(ctx->gemm_mu);
-  for (uint32_t i = 0; i < OB_MAX_CREDITS; ++i) {
+  for (uint32_t i = 0; i < FREETPU_MAX_CREDITS; ++i) {
     if (ctx->gemm_in_bufs[i]) {
-      ob_buffer_free(ctx->gemm_in_bufs[i]);
+      freetpu_buffer_free(ctx->gemm_in_bufs[i]);
       ctx->gemm_in_bufs[i] = nullptr;
     }
     if (ctx->gemm_out_bufs[i]) {
-      ob_buffer_free(ctx->gemm_out_bufs[i]);
+      freetpu_buffer_free(ctx->gemm_out_bufs[i]);
       ctx->gemm_out_bufs[i] = nullptr;
     }
     if (ctx->gemm_in_bufs_4k[i]) {
-      ob_buffer_free(ctx->gemm_in_bufs_4k[i]);
+      freetpu_buffer_free(ctx->gemm_in_bufs_4k[i]);
       ctx->gemm_in_bufs_4k[i] = nullptr;
     }
     if (ctx->gemm_out_bufs_4k[i]) {
-      ob_buffer_free(ctx->gemm_out_bufs_4k[i]);
+      freetpu_buffer_free(ctx->gemm_out_bufs_4k[i]);
       ctx->gemm_out_bufs_4k[i] = nullptr;
     }
   }
   for (CachedWeightTile* t : ctx->weight_cache_lru) {
-    if (t->ext2_buf) ob_buffer_free(t->ext2_buf);
+    if (t->ext2_buf) freetpu_buffer_free(t->ext2_buf);
     delete t;
   }
   ctx->weight_cache_lru.clear();
@@ -2673,7 +2673,7 @@ void gemm_release_pipeline_buffers(ob_context* ctx) {
 }
 
 static bool compute_allow_lt_64x(uint32_t k_dim,
-                          const ob_gemm_f32_quant_job_t* jobs,
+                          const freetpu_gemm_f32_quant_job_t* jobs,
                           uint32_t num_jobs,
                           uint32_t max_k,
                           uint32_t max_n,
@@ -2738,7 +2738,7 @@ static void split_scheduled_group_subs(const ScheduledGroup& grp,
     }
     if (rects.empty()) {
       append_small_tile_rects(hw_m, k0, tk, sub.n0, sub.tn, max_k, max_n,
-                              OB_QK8_0, builtin_active, &rects);
+                              FREETPU_QK8_0, builtin_active, &rects);
     }
     for (const TileRect& r : rects) {
       ScheduledGroup sg {};
@@ -2754,9 +2754,9 @@ static void split_scheduled_group_subs(const ScheduledGroup& grp,
   }
 }
 
-static WeightTileKey compute_quant_group_weight_key(const ob_context* ctx,
+static WeightTileKey compute_quant_group_weight_key(const freetpu_context* ctx,
                                              uint32_t k_dim,
-                                             const ob_gemm_f32_quant_job_t* jobs,
+                                             const freetpu_gemm_f32_quant_job_t* jobs,
                                              const ScheduledGroup& grp,
                                              uint32_t pack_fmt,
                                              bool strict_hash) {
@@ -2769,14 +2769,14 @@ static WeightTileKey compute_quant_group_weight_key(const ob_context* ctx,
 
   if (num_subs == 1u) {
     const FusedSubSlice& sub = grp.subs[0];
-    const ob_gemm_f32_quant_job_t& job = jobs[sub.job_idx];
-    const ob_quant_type_t qtype = static_cast<ob_quant_type_t>(job.is_q4_0);
+    const freetpu_gemm_f32_quant_job_t& job = jobs[sub.job_idx];
+    const freetpu_quant_type_t qtype = static_cast<freetpu_quant_type_t>(job.is_q4_0);
     const uint64_t tag = quant_tile_hash_tag(qtype);
     uint32_t whdr[5] = {sub.tn, tk, hw_k, hw_n, pack_fmt};
     hash128_update(&wh_st, &tag, sizeof(tag));
     hash128_update(&wh_st, whdr, sizeof(whdr));
-    const uint32_t qk = ob_quant_block_elements(qtype);
-    const size_t blk_sz = ob_quant_block_bytes(qtype);
+    const uint32_t qk = freetpu_quant_block_elements(qtype);
+    const size_t blk_sz = freetpu_quant_block_bytes(qtype);
     const uint32_t nb_k_q = k_dim / qk;
     const uint32_t blk_start = k0 / qk;
     const uint32_t blk_end = (k0 + tk + qk - 1u) / qk;
@@ -2798,12 +2798,12 @@ static WeightTileKey compute_quant_group_weight_key(const ob_context* ctx,
     hash128_update(&wh_st, fhdr, sizeof(fhdr));
     for (uint32_t si = 0u; si < num_subs; ++si) {
       const FusedSubSlice& sub = grp.subs[si];
-      const ob_gemm_f32_quant_job_t& job = jobs[sub.job_idx];
-      const ob_quant_type_t qtype = static_cast<ob_quant_type_t>(job.is_q4_0);
+      const freetpu_gemm_f32_quant_job_t& job = jobs[sub.job_idx];
+      const freetpu_quant_type_t qtype = static_cast<freetpu_quant_type_t>(job.is_q4_0);
       uint32_t shdr[3] = {sub.tn, sub.out_off, static_cast<uint32_t>(qtype)};
       hash128_update(&wh_st, shdr, sizeof(shdr));
-      const uint32_t qk = ob_quant_block_elements(qtype);
-      const size_t blk_sz = ob_quant_block_bytes(qtype);
+      const uint32_t qk = freetpu_quant_block_elements(qtype);
+      const size_t blk_sz = freetpu_quant_block_bytes(qtype);
       const uint32_t nb_k_q = k_dim / qk;
       const uint32_t blk_start = k0 / qk;
       const uint32_t blk_end = (k0 + tk + qk - 1u) / qk;
@@ -2824,9 +2824,9 @@ static WeightTileKey compute_quant_group_weight_key(const ob_context* ctx,
 }
 
 template <typename PrepareSpaceFn>
-ob_status_t pack_quant_group_tile_locked(ob_context* ctx,
+freetpu_status_t pack_quant_group_tile_locked(freetpu_context* ctx,
                                          uint32_t k_dim,
-                                         const ob_gemm_f32_quant_job_t* jobs,
+                                         const freetpu_gemm_f32_quant_job_t* jobs,
                                          const ScheduledGroup& grp,
                                          bool tile_use_w8a16,
                                          bool is_lt64_tile,
@@ -2860,11 +2860,11 @@ ob_status_t pack_quant_group_tile_locked(ob_context* ctx,
   // When prepacking at load time (abort_if_uncacheable && single-sub), bail BEFORE unpacking if budget is full.
   if (abort_if_uncacheable && num_subs == 1u) {
     bool fit_precheck = false;
-    ob_status_t chk_st = prepare_space(ext2_slab_bytes, &fit_precheck);
-    if (chk_st != OB_OK) return chk_st;
+    freetpu_status_t chk_st = prepare_space(ext2_slab_bytes, &fit_precheck);
+    if (chk_st != FREETPU_OK) return chk_st;
     if (!fit_precheck) {
       *out_skipped_budget = true;
-      return OB_OK;
+      return FREETPU_OK;
     }
   }
 
@@ -2884,8 +2884,8 @@ ob_status_t pack_quant_group_tile_locked(ob_context* ctx,
 
   for (uint32_t si = 0u; si < num_subs; ++si) {
     const FusedSubSlice& sub = grp.subs[si];
-    const ob_gemm_f32_quant_job_t& job = jobs[sub.job_idx];
-    const ob_quant_type_t qtype = static_cast<ob_quant_type_t>(job.is_q4_0);
+    const freetpu_gemm_f32_quant_job_t& job = jobs[sub.job_idx];
+    const freetpu_quant_type_t qtype = static_cast<freetpu_quant_type_t>(job.is_q4_0);
     int8_t* bq_dst = b_q_tile->data() + static_cast<size_t>(sub.out_off) * hw_k;
     float* sb_dst = sb_vec.data() + sub.out_off;
     float* off_dst = grp_has_q4_k ? (offset_vec.data() + sub.out_off) : nullptr;
@@ -2927,8 +2927,8 @@ ob_status_t pack_quant_group_tile_locked(ob_context* ctx,
     // cache a zero-byte split sentinel and run sub-jobs independently with exact D.
     if (num_subs >= 2u && min_sub_d > 0u && (scale_d * 2u > min_sub_d * 3u)) {
       bool sentinel_ok = false;
-      ob_status_t spst = prepare_space(0u, &sentinel_ok);
-      if (spst != OB_OK) return spst;
+      freetpu_status_t spst = prepare_space(0u, &sentinel_ok);
+      if (spst != FREETPU_OK) return spst;
       if (sentinel_ok) {
         CachedWeightTile* sentinel = new (std::nothrow) CachedWeightTile();
         if (sentinel) {
@@ -2946,25 +2946,25 @@ ob_status_t pack_quant_group_tile_locked(ob_context* ctx,
       }
       *out_scale_d = scale_d;
       *out_rejected_fusion = true;
-      return OB_OK;
+      return FREETPU_OK;
     }
   }
 
   bool cacheable = false;
-  ob_status_t pst = prepare_space(ext2_slab_bytes, &cacheable);
-  if (pst != OB_OK) return pst;
+  freetpu_status_t pst = prepare_space(ext2_slab_bytes, &cacheable);
+  if (pst != FREETPU_OK) return pst;
   if (abort_if_uncacheable && !cacheable) {
     *out_skipped_budget = true;
-    return OB_OK;
+    return FREETPU_OK;
   }
 
-  ob_buffer* wbuf = nullptr;
-  ob_status_t wst = ob_buffer_alloc(
-      ctx, ext2_sz, OB_BUF_BIDIRECTIONAL | OB_BUF_NO_POOL, &wbuf);
-  if (wst == OB_OK) {
+  freetpu_buffer* wbuf = nullptr;
+  freetpu_status_t wst = freetpu_buffer_alloc(
+      ctx, ext2_sz, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_NO_POOL, &wbuf);
+  if (wst == FREETPU_OK) {
     wst = buffer_sync_begin_write(wbuf);
-    if (wst == OB_OK) {
-      uint8_t* dst_ext2 = static_cast<uint8_t*>(ob_buffer_data(wbuf));
+    if (wst == FREETPU_OK) {
+      uint8_t* dst_ext2 = static_cast<uint8_t*>(freetpu_buffer_data(wbuf));
       if (tile_use_w8a16) {
         pack_w8a16_ext2_into(dst_ext2, hw_n, hw_k, b_q_tile->data());
       } else if (is_lt64_tile) {
@@ -2977,16 +2977,16 @@ ob_status_t pack_quant_group_tile_locked(ob_context* ctx,
       wst = buffer_sync_end_write(wbuf);
     }
   }
-  if (wst != OB_OK) {
-    if (wbuf) ob_buffer_free(wbuf);
+  if (wst != FREETPU_OK) {
+    if (wbuf) freetpu_buffer_free(wbuf);
     return wst;
   }
   ctx->weight_pack_count += 1u;
 
   CachedWeightTile* tile = new (std::nothrow) CachedWeightTile();
   if (!tile) {
-    ob_buffer_free(wbuf);
-    return OB_ERR_NO_MEMORY;
+    freetpu_buffer_free(wbuf);
+    return FREETPU_ERR_NO_MEMORY;
   }
   tile->key = wh;
   tile->scale_d = scale_d;
@@ -2999,10 +2999,10 @@ ob_status_t pack_quant_group_tile_locked(ob_context* ctx,
     if (!weight_cache_insert_locked(ctx, tile, !abort_if_uncacheable)) {
       tile->in_cache = false;
       if (abort_if_uncacheable) {
-        ob_buffer_free(wbuf);
+        freetpu_buffer_free(wbuf);
         delete tile;
         *out_skipped_budget = true;
-        return OB_OK;
+        return FREETPU_OK;
       }
     }
   } else {
@@ -3010,22 +3010,22 @@ ob_status_t pack_quant_group_tile_locked(ob_context* ctx,
   }
   *out_scale_d = scale_d;
   *out_tile = tile;
-  return OB_OK;
+  return FREETPU_OK;
 }
 
 }  // namespace ob
 
 extern "C" {
 
-ob_status_t ob_gemm_register_immutable_weights(ob_context_t* ctx,
+freetpu_status_t freetpu_gemm_register_immutable_weights(freetpu_context_t* ctx,
                                                const void*   base,
                                                size_t        size,
                                                uint64_t      version) {
-  if (!ctx || !base || size == 0u) return OB_ERR_INVALID_ARG;
+  if (!ctx || !base || size == 0u) return FREETPU_ERR_INVALID_ARG;
   const uintptr_t begin = reinterpret_cast<uintptr_t>(base);
   const uintptr_t max_ptr = static_cast<uintptr_t>(-1);
   if (size > static_cast<size_t>(max_ptr - begin)) {
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
   const uintptr_t end = begin + static_cast<uintptr_t>(size);
 
@@ -3033,7 +3033,7 @@ ob_status_t ob_gemm_register_immutable_weights(ob_context_t* ctx,
   auto& regions = ctx->immutable_weight_regions;
   for (const ob::ImmutableWeightRegion& r : regions) {
     if (r.begin == begin && r.end == end && r.version == version) {
-      return OB_OK;
+      return FREETPU_OK;
     }
   }
   regions.erase(
@@ -3044,18 +3044,18 @@ ob_status_t ob_gemm_register_immutable_weights(ob_context_t* ctx,
       regions.end());
   const uint64_t gen = ctx->next_immutable_region_gen++;
   regions.push_back(ob::ImmutableWeightRegion{begin, end, version, gen});
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t ob_gemm_unregister_immutable_weights(ob_context_t* ctx,
+freetpu_status_t freetpu_gemm_unregister_immutable_weights(freetpu_context_t* ctx,
                                                  const void*   base,
                                                  size_t        size) {
-  if (!ctx || (!base && size != 0u)) return OB_ERR_INVALID_ARG;
-  if (!base) return OB_OK;
+  if (!ctx || (!base && size != 0u)) return FREETPU_ERR_INVALID_ARG;
+  if (!base) return FREETPU_OK;
   const uintptr_t begin = reinterpret_cast<uintptr_t>(base);
   const uintptr_t max_ptr = static_cast<uintptr_t>(-1);
   if (size > static_cast<size_t>(max_ptr - begin)) {
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
   const uintptr_t end = (size > 0u) ? (begin + static_cast<uintptr_t>(size)) : begin;
 
@@ -3068,27 +3068,27 @@ ob_status_t ob_gemm_unregister_immutable_weights(ob_context_t* ctx,
                        return r.begin < end && begin < r.end;
                      }),
       regions.end());
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-size_t ob_gemm_packed_weight_bytes(uint32_t k_dim, uint32_t n_dim) {
+size_t freetpu_gemm_packed_weight_bytes(uint32_t k_dim, uint32_t n_dim) {
   if (k_dim == 0u || n_dim == 0u) return 0u;
   const size_t n_pad = static_cast<size_t>(ob::align_up_u32(n_dim, 8u));
   const size_t k_pad = static_cast<size_t>(ob::align_up_u32(k_dim, 4u));
   return n_pad * sizeof(int32_t) + (k_pad / 4u) * n_pad * 4u;
 }
 
-ob_status_t ob_gemm_pack_weights_int8(const int8_t* weights_nk,
+freetpu_status_t freetpu_gemm_pack_weights_int8(const int8_t* weights_nk,
                                       const int32_t* bias_n,
                                       uint32_t k_dim,
                                       uint32_t n_dim,
                                       uint8_t* out_packed,
                                       size_t out_cap) {
   if (!weights_nk || !out_packed || k_dim == 0u || n_dim == 0u) {
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
-  const size_t needed = ob_gemm_packed_weight_bytes(k_dim, n_dim);
-  if (out_cap < needed) return OB_ERR_OVERFLOW;
+  const size_t needed = freetpu_gemm_packed_weight_bytes(k_dim, n_dim);
+  if (out_cap < needed) return FREETPU_ERR_OVERFLOW;
 
   const uint32_t n_pad = ob::align_up_u32(n_dim, 8u);
   const uint32_t k_pad = ob::align_up_u32(k_dim, 4u);
@@ -3123,35 +3123,35 @@ ob_status_t ob_gemm_pack_weights_int8(const int8_t* weights_nk,
       }
     }
   }
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t ob_gemm_register_emitter(ob_context_t* ctx,
-                                     ob_gemm_emitter_fn fn,
+freetpu_status_t freetpu_gemm_register_emitter(freetpu_context_t* ctx,
+                                     freetpu_gemm_emitter_fn fn,
                                      void* user_data) {
-  if (!ctx) return OB_ERR_INVALID_ARG;
+  if (!ctx) return FREETPU_ERR_INVALID_ARG;
   std::lock_guard<std::mutex> lk(ctx->gemm_mu);
   ctx->gemm_emitter = fn;
   ctx->gemm_emitter_user_data = user_data;
   ctx->builtin_emitter_active = false;
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t ob_gemm_set_tile_limits(ob_context_t* ctx,
+freetpu_status_t freetpu_gemm_set_tile_limits(freetpu_context_t* ctx,
                                     uint32_t max_m,
                                     uint32_t max_k,
                                     uint32_t max_n) {
   if (!ctx || max_m == 0u || max_k == 0u || max_n == 0u) {
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
   std::lock_guard<std::mutex> lk(ctx->gemm_mu);
   ctx->tile_max_m = max_m;
   ctx->tile_max_k = max_k;
   ctx->tile_max_n = max_n;
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
+freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
                                 const int8_t* a_mk,
                                 const int8_t* b_nk,
                                 const int32_t* bias_n,
@@ -3161,9 +3161,9 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
                                 uint32_t n_dim,
                                 int32_t zp_a,
                                 int32_t zp_b,
-                                ob_invoke_stats_t* out_stats) {
+                                freetpu_invoke_stats_t* out_stats) {
   if (!ctx || !a_mk || !b_nk || !c_mn || m_dim == 0u || k_dim == 0u || n_dim == 0u) {
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
 
   const uint64_t t0_ns = ob::monotonic_now_ns();
@@ -3172,7 +3172,7 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
   const uint32_t max_m = ctx->tile_max_m;
   const uint32_t max_k = ctx->tile_max_k;
   const uint32_t max_n = ctx->tile_max_n;
-  const ob_gemm_emitter_fn emitter = ctx->gemm_emitter;
+  const freetpu_gemm_emitter_fn emitter = ctx->gemm_emitter;
   void* const emitter_ud = ctx->gemm_emitter_user_data;
   const bool builtin_active = ctx->builtin_emitter_active;
   const bool prof_on = ctx->profile_enabled;
@@ -3181,7 +3181,7 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
   const bool blt_enabled = ctx->batched_large_tiles_enabled;
   const uint32_t param_swap_slots = ctx->param_swap_slots;
   const uint32_t ring_depth =
-      std::max<uint32_t>(1u, std::min<uint32_t>(ctx->credit_size, OB_MAX_CREDITS));
+      std::max<uint32_t>(1u, std::min<uint32_t>(ctx->credit_size, FREETPU_MAX_CREDITS));
 
   for (uint32_t m = 0; m < m_dim; ++m) {
     int32_t* c_row = c_mn + static_cast<size_t>(m) * n_dim;
@@ -3200,10 +3200,10 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
   bool used_cpu_fallback = false;
 
   struct PendingInt8Tile {
-    ob_exec_handle_t handle = 0u;
+    freetpu_exec_handle_t handle = 0u;
     ob::CachedWeightTile* w_tile = nullptr;
-    ob_buffer* in_buf = nullptr;
-    ob_buffer* out_buf = nullptr;
+    freetpu_buffer* in_buf = nullptr;
+    freetpu_buffer* out_buf = nullptr;
     uint32_t slot = 0u;
     uint32_t in_slot = 0u;
     uint32_t m0 = 0u, tm = 0u, hw_m = 0u;
@@ -3211,24 +3211,24 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
     uint32_t hw_n = 0u;
     uint32_t scale_d = 1u;
   };
-  std::array<PendingInt8Tile, OB_MAX_CREDITS> ring{};
-  std::array<uint32_t, OB_MAX_CREDITS> in_refcnt{};
+  std::array<PendingInt8Tile, FREETPU_MAX_CREDITS> ring{};
+  std::array<uint32_t, FREETPU_MAX_CREDITS> in_refcnt{};
   uint32_t ring_head = 0u;
   uint32_t ring_count = 0u;
 
-  auto drain_one_harvested = [&](ob_status_t wst, const ob_invoke_stats_t& istats) -> ob_status_t {
+  auto drain_one_harvested = [&](freetpu_status_t wst, const freetpu_invoke_stats_t& istats) -> freetpu_status_t {
     PendingInt8Tile& p = ring[ring_head];
-    ob_status_t rst = OB_OK;
-    if (wst == OB_OK) {
+    freetpu_status_t rst = FREETPU_OK;
+    if (wst == FREETPU_OK) {
       total_hw_us += istats.hw_execution_us;
       if (!ctx->mock_mode) {
         const uint64_t td0 = prof_on ? ob::monotonic_now_ns() : 0u;
         rst = ob::buffer_sync_begin_read(p.out_buf);
         if (prof_on) ctx->prof.dma_sync_ns += (ob::monotonic_now_ns() - td0);
-        if (rst == OB_OK) {
+        if (rst == FREETPU_OK) {
           const uint64_t tq0 = prof_on ? ob::monotonic_now_ns() : 0u;
           const int8_t* raw_out =
-              static_cast<const int8_t*>(ob_buffer_data(p.out_buf));
+              static_cast<const int8_t*>(freetpu_buffer_data(p.out_buf));
           const int32_t d_i32 = static_cast<int32_t>(p.scale_d);
           if (ctx->worker_pool.num_threads > 1u &&
               p.tm >= 8u && static_cast<size_t>(p.tm) * p.tn >= 16384u) {
@@ -3258,57 +3258,57 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
     if (p.w_tile) {
       if (p.w_tile->in_use > 0u) p.w_tile->in_use -= 1u;
       if (!p.w_tile->in_cache && p.w_tile->in_use == 0u) {
-        if (p.w_tile->ext2_buf) ob_buffer_free(p.w_tile->ext2_buf);
+        if (p.w_tile->ext2_buf) freetpu_buffer_free(p.w_tile->ext2_buf);
         delete p.w_tile;
       }
     }
-    if (p.in_buf) ob_buffer_free(p.in_buf);
-    if (p.out_buf) ob_buffer_free(p.out_buf);
+    if (p.in_buf) freetpu_buffer_free(p.in_buf);
+    if (p.out_buf) freetpu_buffer_free(p.out_buf);
     if (in_refcnt[p.in_slot] > 0u) in_refcnt[p.in_slot] -= 1u;
     p = PendingInt8Tile{};
     ring_head = (ring_head + 1u) % ring_depth;
     ring_count -= 1u;
-    return (wst != OB_OK) ? wst : rst;
+    return (wst != FREETPU_OK) ? wst : rst;
   };
 
-  auto drain_one = [&]() -> ob_status_t {
+  auto drain_one = [&]() -> freetpu_status_t {
     PendingInt8Tile& p = ring[ring_head];
-    ob_invoke_stats_t istats {};
+    freetpu_invoke_stats_t istats {};
     const uint64_t tw0 = prof_on ? ob::monotonic_now_ns() : 0u;
-    ob_status_t wst = ob::device_wait_handle(ctx, p.handle, ctx->cfg.timeout_ms, &istats);
+    freetpu_status_t wst = ob::device_wait_handle(ctx, p.handle, ctx->cfg.timeout_ms, &istats);
     if (prof_on) ctx->prof.wait_ns += (ob::monotonic_now_ns() - tw0);
     return drain_one_harvested(wst, istats);
   };
 
-  auto try_drain_ready = [&]() -> ob_status_t {
+  auto try_drain_ready = [&]() -> freetpu_status_t {
     while (ring_count >= 2u) {
-      ob_status_t wst = OB_OK;
-      ob_invoke_stats_t istats {};
+      freetpu_status_t wst = FREETPU_OK;
+      freetpu_invoke_stats_t istats {};
       if (!ob::device_try_wait_handle(ctx, ring[ring_head].handle, &wst, &istats)) {
         break;
       }
-      ob_status_t dst = drain_one_harvested(wst, istats);
-      if (dst != OB_OK) return dst;
+      freetpu_status_t dst = drain_one_harvested(wst, istats);
+      if (dst != FREETPU_OK) return dst;
     }
-    return OB_OK;
+    return FREETPU_OK;
   };
 
   auto drain_all_cleanup = [&]() {
     while (ring_count > 0u) {
       PendingInt8Tile& p = ring[ring_head];
-      ob_status_t wst = ob::device_wait_handle(ctx, p.handle, ctx->cfg.timeout_ms, nullptr);
-      if (wst != OB_OK) {
+      freetpu_status_t wst = ob::device_wait_handle(ctx, p.handle, ctx->cfg.timeout_ms, nullptr);
+      if (wst != FREETPU_OK) {
         ob::detach_timed_out_buffers_locked(ctx, p.handle, p.w_tile, p.in_buf, p.out_buf);
       }
       if (p.w_tile) {
         if (p.w_tile->in_use > 0u) p.w_tile->in_use -= 1u;
         if (!p.w_tile->in_cache && p.w_tile->in_use == 0u) {
-          if (p.w_tile->ext2_buf) ob_buffer_free(p.w_tile->ext2_buf);
+          if (p.w_tile->ext2_buf) freetpu_buffer_free(p.w_tile->ext2_buf);
           delete p.w_tile;
         }
       }
-      if (p.in_buf) ob_buffer_free(p.in_buf);
-      if (p.out_buf) ob_buffer_free(p.out_buf);
+      if (p.in_buf) freetpu_buffer_free(p.in_buf);
+      if (p.out_buf) freetpu_buffer_free(p.out_buf);
       if (in_refcnt[p.in_slot] > 0u) in_refcnt[p.in_slot] -= 1u;
       p = PendingInt8Tile{};
       ring_head = (ring_head + 1u) % ring_depth;
@@ -3337,8 +3337,8 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
     uint32_t cached_k0 = 0xFFFFFFFFu;
     uint32_t cached_tk = 0u;
     uint32_t cached_hw_k = 0u;
-    uint32_t active_in_slot = OB_MAX_CREDITS;
-    ob_buffer* active_in_buf = nullptr;
+    uint32_t active_in_slot = FREETPU_MAX_CREDITS;
+    freetpu_buffer* active_in_buf = nullptr;
 
     for (const ob::TileRect& tr : tiles) {
       const uint32_t k0 = tr.k0;
@@ -3365,7 +3365,7 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
             cached_k0 = k0;
             cached_tk = tk;
             cached_hw_k = hw_k;
-            active_in_slot = OB_MAX_CREDITS;
+            active_in_slot = FREETPU_MAX_CREDITS;
             active_in_buf = nullptr;
           }
 
@@ -3399,19 +3399,19 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
                   : ob::pack_ext2_size_for_tile(hw_n, hw_k, false);
               bool cacheable = false;
               const size_t ext2_slab_bytes = ob::buffer_slab_size(ext2_sz);
-              ob_status_t pst = ob::weight_cache_prepare_space_locked(
+              freetpu_status_t pst = ob::weight_cache_prepare_space_locked(
                   ctx, ext2_slab_bytes, ring_count, drain_one, &cacheable);
-              if (pst != OB_OK) {
+              if (pst != FREETPU_OK) {
                 drain_all_cleanup();
                 return pst;
               }
-              ob_buffer* wbuf = nullptr;
-              ob_status_t wst = ob_buffer_alloc(
-                  ctx, ext2_sz, OB_BUF_BIDIRECTIONAL | OB_BUF_NO_POOL, &wbuf);
-              if (wst == OB_OK) {
+              freetpu_buffer* wbuf = nullptr;
+              freetpu_status_t wst = freetpu_buffer_alloc(
+                  ctx, ext2_sz, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_NO_POOL, &wbuf);
+              if (wst == FREETPU_OK) {
                 wst = ob::buffer_sync_begin_write(wbuf);
-                if (wst == OB_OK) {
-                  uint8_t* dst_ext2 = static_cast<uint8_t*>(ob_buffer_data(wbuf));
+                if (wst == FREETPU_OK) {
+                  uint8_t* dst_ext2 = static_cast<uint8_t*>(freetpu_buffer_data(wbuf));
                   if (is_lt64_tile) {
                     ob::pack_ext2_for_lt_64x_into(
                         dst_ext2, hw_n, hw_k, b_tile.data(), nullptr, &ctx->worker_pool);
@@ -3423,17 +3423,17 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
                 }
               }
               if (prof_on) ctx->prof.weight_pack_ns += (ob::monotonic_now_ns() - tp0);
-              if (wst != OB_OK) {
-                if (wbuf) ob_buffer_free(wbuf);
+              if (wst != FREETPU_OK) {
+                if (wbuf) freetpu_buffer_free(wbuf);
                 drain_all_cleanup();
                 return wst;
               }
               ctx->weight_pack_count += 1u;
               w_tile = new (std::nothrow) ob::CachedWeightTile();
               if (!w_tile) {
-                ob_buffer_free(wbuf);
+                freetpu_buffer_free(wbuf);
                 drain_all_cleanup();
-                return OB_ERR_NO_MEMORY;
+                return FREETPU_ERR_NO_MEMORY;
               }
               w_tile->key = wh;
               w_tile->scale_d = scale_d;
@@ -3462,8 +3462,8 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
           ob::PinnedWeightTile pinned_w(w_tile);
 
           if (ring_count >= ring_depth) {
-            ob_status_t dst = drain_one();
-            if (dst != OB_OK) {
+            freetpu_status_t dst = drain_one();
+            if (dst != FREETPU_OK) {
               pinned_w.reset();
               drain_all_cleanup();
               return dst;
@@ -3471,7 +3471,7 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
           }
           const uint32_t slot = (ring_head + ring_count) % ring_depth;
 
-          ob_gemm_desc_t desc {};
+          freetpu_gemm_desc_t desc {};
           desc.m_dim = hw_m;
           desc.k_dim = hw_k;
           desc.n_dim = hw_n;
@@ -3481,7 +3481,7 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
           desc.zp_w = zp_b;
           desc.s_out = static_cast<float>(scale_d);
           desc.zp_out = 0;
-          desc.activation = OB_ACT_NONE;
+          desc.activation = FREETPU_ACT_NONE;
           desc.bias_n = nullptr;
           if (builtin_active) {
             desc.weights_nk = nullptr;
@@ -3490,11 +3490,11 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
                 ctx->freetile_enabled);
           } else {
             desc.weights_nk = b_tile.data();
-            const size_t packed_sz = ob_gemm_packed_weight_bytes(hw_k, hw_n);
+            const size_t packed_sz = freetpu_gemm_packed_weight_bytes(hw_k, hw_n);
             packed_tile.resize(packed_sz);
-            ob_status_t pst = ob_gemm_pack_weights_int8(
+            freetpu_status_t pst = freetpu_gemm_pack_weights_int8(
                 b_tile.data(), nullptr, hw_k, hw_n, packed_tile.data(), packed_tile.size());
-            if (pst != OB_OK) {
+            if (pst != FREETPU_OK) {
               pinned_w.reset();
               drain_all_cleanup();
               return pst;
@@ -3508,9 +3508,9 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
           const uint64_t ts0 = prof_on ? ob::monotonic_now_ns() : 0u;
           ob::CachedGraph* entry = nullptr;
           bool was_hit = false;
-          ob_status_t gst = ob::acquire_tile_entry(
+          freetpu_status_t gst = ob::acquire_tile_entry(
               ctx, emitter, emitter_ud, desc, &entry, &was_hit);
-          if (gst == OB_OK) {
+          if (gst == FREETPU_OK) {
             used_emitter = true;
             if (entry && entry->emitted_by_freetile) used_freetile = true;
             if (was_hit) cache_hits += 1u;
@@ -3524,38 +3524,38 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
                 !entry->parsed.output_sizes.empty()
                     ? static_cast<size_t>(entry->parsed.output_sizes[0]) : 1u);
 
-            ob_buffer* out_buf = nullptr;
-            ob_status_t bst = ob::ensure_pipeline_buf_tiered(
+            freetpu_buffer* out_buf = nullptr;
+            freetpu_status_t bst = ob::ensure_pipeline_buf_tiered(
                 ctx, &ctx->gemm_out_bufs_4k[slot], &ctx->gemm_out_bufs[slot], out_alloc, &out_buf);
             uint64_t in_sync_ns = 0u;
-            if (bst == OB_OK) {
-              if (active_in_slot == OB_MAX_CREDITS ||
+            if (bst == FREETPU_OK) {
+              if (active_in_slot == FREETPU_MAX_CREDITS ||
                   !active_in_buf ||
                   active_in_buf->slab.alloc_size < in_alloc) {
                 uint32_t chosen = 0u;
                 for (uint32_t c = 0u; c < ring_depth; ++c) {
                   if (in_refcnt[c] == 0u) { chosen = c; break; }
                 }
-                ob_buffer* in_buf = nullptr;
+                freetpu_buffer* in_buf = nullptr;
                 bst = ob::ensure_pipeline_buf_tiered(
                     ctx, &ctx->gemm_in_bufs_4k[chosen], &ctx->gemm_in_bufs[chosen], in_alloc, &in_buf);
-                if (bst == OB_OK) {
+                if (bst == FREETPU_OK) {
                   const uint64_t td0 = prof_on ? ob::monotonic_now_ns() : 0u;
-                  bst = ob_buffer_write(in_buf, a_tile.data(), a_tile.size(), 0u);
+                  bst = freetpu_buffer_write(in_buf, a_tile.data(), a_tile.size(), 0u);
                   if (prof_on) {
                     in_sync_ns = ob::monotonic_now_ns() - td0;
                     ctx->prof.dma_sync_ns += in_sync_ns;
                   }
                 }
-                if (bst == OB_OK) {
+                if (bst == FREETPU_OK) {
                   active_in_slot = chosen;
                   active_in_buf = in_buf;
                 }
               }
             }
 
-            ob_exec_handle_t exec_h = 0u;
-            if (bst == OB_OK) {
+            freetpu_exec_handle_t exec_h = 0u;
+            if (bst == FREETPU_OK) {
               bst = ob::device_submit_execute_async(
                   ctx, entry,
                   &active_in_buf, 1u,
@@ -3567,7 +3567,7 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
               const uint64_t submit_total = ob::monotonic_now_ns() - ts0;
               ctx->prof.submit_ns += (submit_total > in_sync_ns) ? (submit_total - in_sync_ns) : 0u;
             }
-            if (bst != OB_OK) {
+            if (bst != FREETPU_OK) {
               ob::release_tile_entry(ctx, entry);
               pinned_w.reset();
               drain_all_cleanup();
@@ -3596,15 +3596,15 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
 
             if (!ctx->mock_mode) {
               tile_handled_by_hw = true;
-              ob_status_t od_st = try_drain_ready();
-              if (od_st != OB_OK) {
+              freetpu_status_t od_st = try_drain_ready();
+              if (od_st != FREETPU_OK) {
                 drain_all_cleanup();
                 return od_st;
               }
             }
           } else {
             pinned_w.reset();
-            if (gst != OB_ERR_UNSUPPORTED) {
+            if (gst != FREETPU_ERR_UNSUPPORTED) {
               drain_all_cleanup();
               return gst;
             }
@@ -3621,8 +3621,8 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
   }
 
   while (ring_count > 0u) {
-    ob_status_t dst = drain_one();
-    if (dst != OB_OK) {
+    freetpu_status_t dst = drain_one();
+    if (dst != FREETPU_OK) {
       drain_all_cleanup();
       return dst;
     }
@@ -3640,47 +3640,47 @@ ob_status_t ob_gemm_matmul_int8(ob_context_t* ctx,
     out_stats->wall_time_us = wall_ns / 1000ULL;
     out_stats->tiles_dispatched = tiles_dispatched;
     out_stats->cache_hits = cache_hits;
-    if (ctx->mock_mode) out_stats->flags |= OB_STAT_FLAG_MOCK;
-    if (used_emitter) out_stats->flags |= OB_STAT_FLAG_EMITTER_USED;
-    if (used_freetile) out_stats->flags |= OB_STAT_FLAG_FREETILE;
-    if (used_cpu_fallback) out_stats->flags |= OB_STAT_FLAG_CPU_FALLBACK;
-    if (cache_hits > 0u) out_stats->flags |= OB_STAT_FLAG_CACHE_HIT;
+    if (ctx->mock_mode) out_stats->flags |= FREETPU_STAT_FLAG_MOCK;
+    if (used_emitter) out_stats->flags |= FREETPU_STAT_FLAG_EMITTER_USED;
+    if (used_freetile) out_stats->flags |= FREETPU_STAT_FLAG_FREETILE;
+    if (used_cpu_fallback) out_stats->flags |= FREETPU_STAT_FLAG_CPU_FALLBACK;
+    if (cache_hits > 0u) out_stats->flags |= FREETPU_STAT_FLAG_CACHE_HIT;
   }
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
+freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
                                            const float* a_mk,
                                            uint32_t m_dim,
                                            uint32_t k_dim,
-                                           const ob_gemm_f32_quant_job_t* jobs,
+                                           const freetpu_gemm_f32_quant_job_t* jobs,
                                            uint32_t num_jobs,
-                                           ob_invoke_stats_t* out_stats) {
+                                           freetpu_invoke_stats_t* out_stats) {
   if (!ctx || !a_mk || !jobs || num_jobs == 0u ||
-      m_dim == 0u || k_dim == 0u || (k_dim % OB_QK8_0) != 0u) {
-    return OB_ERR_INVALID_ARG;
+      m_dim == 0u || k_dim == 0u || (k_dim % FREETPU_QK8_0) != 0u) {
+    return FREETPU_ERR_INVALID_ARG;
   }
   bool has_any_q4_k = false;
   for (uint32_t j = 0; j < num_jobs; ++j) {
     if (!jobs[j].b_nk || !jobs[j].c_mn || jobs[j].n_dim == 0u ||
         !ob::quant::is_valid_type(jobs[j].is_q4_0)) {
-      return OB_ERR_INVALID_ARG;
+      return FREETPU_ERR_INVALID_ARG;
     }
-    const ob_quant_type_t qt = static_cast<ob_quant_type_t>(jobs[j].is_q4_0);
-    const uint32_t qk = ob_quant_block_elements(qt);
+    const freetpu_quant_type_t qt = static_cast<freetpu_quant_type_t>(jobs[j].is_q4_0);
+    const uint32_t qk = freetpu_quant_block_elements(qt);
     if (qk == 0u || (k_dim % qk) != 0u) {
-      return OB_ERR_INVALID_ARG;
+      return FREETPU_ERR_INVALID_ARG;
     }
-    if (qt == OB_QUANT_Q4_K) has_any_q4_k = true;
+    if (qt == FREETPU_QUANT_Q4_K) has_any_q4_k = true;
   }
 
   const uint64_t t0_ns = ob::monotonic_now_ns();
   std::lock_guard<std::mutex> lk(ctx->gemm_mu);
 
   const uint32_t max_m = ctx->tile_max_m;
-  const uint32_t max_k = std::max<uint32_t>(OB_QK8_0, (ctx->tile_max_k / OB_QK8_0) * OB_QK8_0);
+  const uint32_t max_k = std::max<uint32_t>(FREETPU_QK8_0, (ctx->tile_max_k / FREETPU_QK8_0) * FREETPU_QK8_0);
   const uint32_t max_n = ctx->tile_max_n;
-  const ob_gemm_emitter_fn emitter = ctx->gemm_emitter;
+  const freetpu_gemm_emitter_fn emitter = ctx->gemm_emitter;
   void* const emitter_ud = ctx->gemm_emitter_user_data;
   const bool builtin_active = ctx->builtin_emitter_active;
   const bool prof_on = ctx->profile_enabled;
@@ -3693,7 +3693,7 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
   const bool hw_transport =
       !ctx->mock_mode || (ctx->test_hooks != nullptr && ctx->test_hooks->pop_resp != nullptr);
   const uint32_t ring_depth =
-      std::max<uint32_t>(1u, std::min<uint32_t>(ctx->credit_size, OB_MAX_CREDITS));
+      std::max<uint32_t>(1u, std::min<uint32_t>(ctx->credit_size, FREETPU_MAX_CREDITS));
   // Engage lock-free 1-helper SPSC async dequant ONLY for batched prefill (m_dim > 8);
   // keep M=1 decode 100% inline/lock-free with zero helper wakeups.
   const bool use_async_dq =
@@ -3737,10 +3737,10 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
   };
 
   struct PendingF32Tile {
-    ob_exec_handle_t handle = 0u;
+    freetpu_exec_handle_t handle = 0u;
     ob::CachedWeightTile* w_tile = nullptr;
-    ob_buffer* in_buf = nullptr;
-    ob_buffer* out_buf = nullptr;
+    freetpu_buffer* in_buf = nullptr;
+    freetpu_buffer* out_buf = nullptr;
     uint32_t slot = 0u;
     uint32_t in_slot = 0u;
     uint32_t m0 = 0u, tm = 0u, hw_m = 0u;
@@ -3759,7 +3759,7 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
     // Dequant handoff payload (populated by main thread after TPU harvest, executed
     // either inline or FIFO-serially on the lock-free SPSC helper thread):
     uint64_t dq_seq = 0u;
-    const ob_gemm_f32_quant_job_t* jobs_ptr = nullptr;
+    const freetpu_gemm_f32_quant_job_t* jobs_ptr = nullptr;
     const InputSlotMeta* im_ptr = nullptr;
     const void* raw_out = nullptr;
     uint32_t k_dim = 0u;
@@ -3776,7 +3776,7 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
     std::vector<float> spill_scratch;
     uint64_t dq_ns = 0u;
     uint64_t dq_sync_ns = 0u;
-    ob_status_t dq_status = OB_OK;
+    freetpu_status_t dq_status = FREETPU_OK;
 
     static void run_dequant_job(void* raw) {
       PendingF32Tile* p = static_cast<PendingF32Tile*>(raw);
@@ -3786,7 +3786,7 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
       const float* mu_base = (sb_len >= static_cast<size_t>(p->tn_total) * 2u)
                                  ? (sb_base + p->tn_total)
                                  : nullptr;
-      const ob_gemm_f32_quant_job_t* jobs_p = p->jobs_ptr;
+      const freetpu_gemm_f32_quant_job_t* jobs_p = p->jobs_ptr;
       const InputSlotMeta* im = p->im_ptr;
       const float* a_sum_ptr =
           (mu_base && im)
@@ -3798,7 +3798,7 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
         const float a_sum_0 = a_sum_ptr ? a_sum_ptr[0] : 0.0f;
         for (uint32_t si = 0u; si < p->num_subs; ++si) {
           const ob::FusedSubSlice& sub = p->subs[si];
-          const ob_gemm_f32_quant_job_t& job = jobs_p[sub.job_idx];
+          const freetpu_gemm_f32_quant_job_t& job = jobs_p[sub.job_idx];
           const float* sb_ptr = sb_base + sub.out_off;
           float* c_row = job.c_mn + static_cast<size_t>(p->m0) * job.n_dim + sub.n0;
           ob::w8a16_pt_epilogue_f32(
@@ -3837,7 +3837,7 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
           }
           for (uint32_t si = 0u; si < p->num_subs; ++si) {
             const ob::FusedSubSlice& sub = p->subs[si];
-            const ob_gemm_f32_quant_job_t& job = jobs_p[sub.job_idx];
+            const freetpu_gemm_f32_quant_job_t& job = jobs_p[sub.job_idx];
             const float* sb_ptr = sb_base + sub.out_off;
             float* c_row = job.c_mn + static_cast<size_t>(p->m0 + mi) * job.n_dim + sub.n0;
             if (p->sub_done[si]) {
@@ -3878,31 +3878,31 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
     }
   };
 
-  std::array<PendingF32Tile, OB_MAX_CREDITS> ring{};
-  std::array<InputSlotMeta, OB_MAX_CREDITS> in_slots{};
+  std::array<PendingF32Tile, FREETPU_MAX_CREDITS> ring{};
+  std::array<InputSlotMeta, FREETPU_MAX_CREDITS> in_slots{};
   uint64_t sub_seq = 0u;
   uint64_t tpu_seq = 0u;
   uint64_t reap_seq = 0u;
   uint64_t last_dq_seq = 0u;
-  ob_status_t first_dq_err = OB_OK;
+  freetpu_status_t first_dq_err = FREETPU_OK;
 
   auto release_reaped_slot = [&](PendingF32Tile& rp) {
     if (prof_on) {
       ctx->prof.dequant_ns += rp.dq_ns;
       ctx->prof.dma_sync_ns += rp.dq_sync_ns;
     }
-    if (rp.dq_status != OB_OK && first_dq_err == OB_OK) {
+    if (rp.dq_status != FREETPU_OK && first_dq_err == FREETPU_OK) {
       first_dq_err = rp.dq_status;
     }
     if (rp.w_tile) {
       if (rp.w_tile->in_use > 0u) rp.w_tile->in_use -= 1u;
       if (!rp.w_tile->in_cache && rp.w_tile->in_use == 0u) {
-        if (rp.w_tile->ext2_buf) ob_buffer_free(rp.w_tile->ext2_buf);
+        if (rp.w_tile->ext2_buf) freetpu_buffer_free(rp.w_tile->ext2_buf);
         delete rp.w_tile;
       }
     }
-    if (rp.in_buf) ob_buffer_free(rp.in_buf);
-    if (rp.out_buf) ob_buffer_free(rp.out_buf);
+    if (rp.in_buf) freetpu_buffer_free(rp.in_buf);
+    if (rp.out_buf) freetpu_buffer_free(rp.out_buf);
     if (in_slots[rp.in_slot].refcnt > 0u) in_slots[rp.in_slot].refcnt -= 1u;
     rp.handle = 0u;
     rp.dq_seq = 0u;
@@ -3914,7 +3914,7 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
     rp.is_w8a16 = false;
     rp.dq_ns = 0u;
     rp.dq_sync_ns = 0u;
-    rp.dq_status = OB_OK;
+    rp.dq_status = FREETPU_OK;
   };
 
   auto reap_ready = [&]() {
@@ -3938,16 +3938,16 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
     ++reap_seq;
   };
 
-  auto harvest_one_with_result = [&](ob_status_t wst, const ob_invoke_stats_t& istats) -> ob_status_t {
+  auto harvest_one_with_result = [&](freetpu_status_t wst, const freetpu_invoke_stats_t& istats) -> freetpu_status_t {
     PendingF32Tile& p = ring[static_cast<uint32_t>(tpu_seq % ring_depth)];
     p.dq_seq = 0u;
     p.dq_ns = 0u;
     p.dq_sync_ns = 0u;
-    p.dq_status = OB_OK;
-    ob_status_t rst = OB_OK;
+    p.dq_status = FREETPU_OK;
+    freetpu_status_t rst = FREETPU_OK;
     bool dispatched_async = false;
 
-    if (wst == OB_OK) {
+    if (wst == FREETPU_OK) {
       total_hw_us += istats.hw_execution_us;
       if (hw_transport) {
         uint32_t eff_d = p.scale_d_u32;
@@ -3955,8 +3955,8 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
         rst = ob::buffer_sync_begin_read(p.out_buf);
         if (prof_on) ctx->prof.dma_sync_ns += (ob::monotonic_now_ns() - td0);
 
-        if (rst == OB_OK) {
-          const void* raw_out_ptr = ob_buffer_data(p.out_buf);
+        if (rst == FREETPU_OK) {
+          const void* raw_out_ptr = freetpu_buffer_data(p.out_buf);
           bool read_active = true;
           p.sub_done.fill(false);
           const float* sa_ptr =
@@ -3980,7 +3980,7 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
             const uint64_t tq0 = prof_on ? ob::monotonic_now_ns() : 0u;
             const float eff_scale_d = static_cast<float>(scale_d_cur);
             const ob::FusedSubSlice& sub = p.subs[si];
-            const ob_gemm_f32_quant_job_t& job = jobs[sub.job_idx];
+            const freetpu_gemm_f32_quant_job_t& job = jobs[sub.job_idx];
             const float* sb_ptr = sb_base + sub.out_off;
             for (uint32_t mi = 0; mi < p.tm; ++mi) {
               const float sa_d = sa_ptr[mi] * eff_scale_d;
@@ -4037,20 +4037,20 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
               rst = ob::buffer_sync_end_read(p.out_buf);
               if (prof_on) ctx->prof.dma_sync_ns += (ob::monotonic_now_ns() - tde0);
               read_active = false;
-              if (rst != OB_OK) break;
+              if (rst != FREETPU_OK) break;
 
               ctx->prof.sat_retries += 1u;
               eff_d = ob::quant_scale_D_grid(
                   std::min<double>(static_cast<double>(eff_d) * kRetryMults[retry],
                                    static_cast<double>(1u << 24)));
-              ob_gemm_desc_t rdesc {};
+              freetpu_gemm_desc_t rdesc {};
               rdesc.m_dim = p.hw_m;
               rdesc.k_dim = p.hw_k;
               rdesc.n_dim = p.hw_n;
               rdesc.s_in = 1.0f;
               rdesc.s_w = 1.0f;
               rdesc.s_out = static_cast<float>(eff_d);
-              rdesc.activation = OB_ACT_NONE;
+              rdesc.activation = FREETPU_ACT_NONE;
               rdesc.cache_key = ob::hash_shape_key(
                   p.hw_m, p.hw_k, p.hw_n, 0, 0, eff_d, p.slot % param_swap_slots,
                   ctx->freetile_enabled);
@@ -4059,26 +4059,26 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
               ob::CachedGraph* rentry = nullptr;
               bool rhit = false;
               rst = ob::acquire_tile_entry(ctx, emitter, emitter_ud, rdesc, &rentry, &rhit);
-              if (rst != OB_OK) break;
+              if (rst != FREETPU_OK) break;
               if (rentry && rentry->emitted_by_freetile) used_freetile = true;
               if (rhit) cache_hits += 1u;
-              ob_exec_handle_t rh = 0u;
+              freetpu_exec_handle_t rh = 0u;
               rst = ob::device_submit_execute_async(
                   ctx, rentry,
                   &p.in_buf, 1u,
                   &p.out_buf, 1u,
                   &rh, p.w_tile->ext2_buf);
               if (prof_on) ctx->prof.submit_ns += (ob::monotonic_now_ns() - trs0);
-              if (rst != OB_OK) {
+              if (rst != FREETPU_OK) {
                 ob::release_tile_entry(ctx, rentry);
                 break;
               }
               tiles_dispatched += 1u;
-              ob_invoke_stats_t rstats {};
+              freetpu_invoke_stats_t rstats {};
               const uint64_t trw0 = prof_on ? ob::monotonic_now_ns() : 0u;
               rst = ob::device_wait_handle(ctx, rh, ctx->cfg.timeout_ms, &rstats);
               if (prof_on) ctx->prof.wait_ns += (ob::monotonic_now_ns() - trw0);
-              if (rst != OB_OK) {
+              if (rst != FREETPU_OK) {
                 ob::detach_timed_out_buffers_locked(ctx, rh, p.w_tile, p.in_buf, p.out_buf);
                 break;
               }
@@ -4087,14 +4087,14 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
               const uint64_t tdr0 = prof_on ? ob::monotonic_now_ns() : 0u;
               rst = ob::buffer_sync_begin_read(p.out_buf);
               if (prof_on) ctx->prof.dma_sync_ns += (ob::monotonic_now_ns() - tdr0);
-              if (rst != OB_OK) break;
-              raw_out_ptr = ob_buffer_data(p.out_buf);
+              if (rst != FREETPU_OK) break;
+              raw_out_ptr = freetpu_buffer_data(p.out_buf);
               raw_out = static_cast<const int8_t*>(raw_out_ptr);
               read_active = true;
             }
           }
 
-          if (rst == OB_OK && read_active) {
+          if (rst == FREETPU_OK && read_active) {
             p.jobs_ptr = jobs;
             p.im_ptr = &in_slots[p.in_slot];
             p.raw_out = raw_out_ptr;
@@ -4214,9 +4214,9 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
             }
           } else if (read_active) {
             const uint64_t td1 = prof_on ? ob::monotonic_now_ns() : 0u;
-            ob_status_t est = ob::buffer_sync_end_read(p.out_buf);
+            freetpu_status_t est = ob::buffer_sync_end_read(p.out_buf);
             if (prof_on) ctx->prof.dma_sync_ns += (ob::monotonic_now_ns() - td1);
-            if (rst == OB_OK) rst = est;
+            if (rst == FREETPU_OK) rst = est;
           }
         }
       }
@@ -4230,56 +4230,56 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
       // Completed inline (or mock/error): reap immediately when all earlier slots are reaped
       reap_ready();
     }
-    if (wst != OB_OK) return wst;
-    if (rst != OB_OK) return rst;
+    if (wst != FREETPU_OK) return wst;
+    if (rst != FREETPU_OK) return rst;
     return first_dq_err;
   };
 
-  auto harvest_one_blocking = [&]() -> ob_status_t {
+  auto harvest_one_blocking = [&]() -> freetpu_status_t {
     PendingF32Tile& p = ring[static_cast<uint32_t>(tpu_seq % ring_depth)];
-    ob_invoke_stats_t istats {};
+    freetpu_invoke_stats_t istats {};
     const uint64_t tw0 = prof_on ? ob::monotonic_now_ns() : 0u;
-    ob_status_t wst = ob::device_wait_handle(ctx, p.handle, ctx->cfg.timeout_ms, &istats);
+    freetpu_status_t wst = ob::device_wait_handle(ctx, p.handle, ctx->cfg.timeout_ms, &istats);
     if (prof_on) ctx->prof.wait_ns += (ob::monotonic_now_ns() - tw0);
     return harvest_one_with_result(wst, istats);
   };
 
   // Non-blocking harvest: feed the SPSC helper immediately as soon as any TPU tile finishes!
-  auto try_harvest_ready = [&]() -> ob_status_t {
+  auto try_harvest_ready = [&]() -> freetpu_status_t {
     const uint64_t min_inflight = use_async_dq ? 1u : 2u;
     while (sub_seq - tpu_seq >= min_inflight) {
       PendingF32Tile& p = ring[static_cast<uint32_t>(tpu_seq % ring_depth)];
-      ob_status_t wst = OB_OK;
-      ob_invoke_stats_t istats {};
+      freetpu_status_t wst = FREETPU_OK;
+      freetpu_invoke_stats_t istats {};
       if (!ob::device_try_wait_handle(ctx, p.handle, &wst, &istats)) {
         break;
       }
-      ob_status_t hst = harvest_one_with_result(wst, istats);
-      if (hst != OB_OK) return hst;
+      freetpu_status_t hst = harvest_one_with_result(wst, istats);
+      if (hst != FREETPU_OK) return hst;
     }
     reap_ready();
     return first_dq_err;
   };
 
   // Ensure at least one free ring slot (sub_seq - reap_seq < ring_depth).
-  auto ensure_ring_slot = [&]() -> ob_status_t {
+  auto ensure_ring_slot = [&]() -> freetpu_status_t {
     while (sub_seq - reap_seq >= ring_depth) {
       reap_ready();
       if (sub_seq - reap_seq < ring_depth) break;
       if (reap_seq < tpu_seq) {
         wait_and_reap_one_dq();
       } else {
-        ob_status_t hst = harvest_one_blocking();
-        if (hst != OB_OK) return hst;
+        freetpu_status_t hst = harvest_one_blocking();
+        if (hst != FREETPU_OK) return hst;
       }
     }
     return first_dq_err;
   };
 
-  auto drain_all_normal = [&]() -> ob_status_t {
+  auto drain_all_normal = [&]() -> freetpu_status_t {
     while (tpu_seq < sub_seq) {
-      ob_status_t hst = harvest_one_blocking();
-      if (hst != OB_OK) return hst;
+      freetpu_status_t hst = harvest_one_blocking();
+      if (hst != FREETPU_OK) return hst;
       reap_ready();
     }
     if (use_async_dq && last_dq_seq > 0u) {
@@ -4297,21 +4297,21 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
     while (tpu_seq < sub_seq) {
       PendingF32Tile& p = ring[static_cast<uint32_t>(tpu_seq % ring_depth)];
       if (p.handle != 0u) {
-        ob_status_t wst = ob::device_wait_handle(ctx, p.handle, ctx->cfg.timeout_ms, nullptr);
-        if (wst != OB_OK) {
+        freetpu_status_t wst = ob::device_wait_handle(ctx, p.handle, ctx->cfg.timeout_ms, nullptr);
+        if (wst != FREETPU_OK) {
           ob::detach_timed_out_buffers_locked(ctx, p.handle, p.w_tile, p.in_buf, p.out_buf);
         }
       }
       p.dq_seq = 0u;
-      p.dq_status = OB_OK;
+      p.dq_status = FREETPU_OK;
       ++tpu_seq;
     }
     reap_ready();
   };
 
-  auto prepare_cache_space = [&](size_t incoming_bytes, bool* out_cacheable) -> ob_status_t {
+  auto prepare_cache_space = [&](size_t incoming_bytes, bool* out_cacheable) -> freetpu_status_t {
     uint32_t inflight = static_cast<uint32_t>(sub_seq - reap_seq);
-    auto drain_one_slot = [&]() -> ob_status_t {
+    auto drain_one_slot = [&]() -> freetpu_status_t {
       reap_ready();
       if (reap_seq < tpu_seq) {
         wait_and_reap_one_dq();
@@ -4319,8 +4319,8 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
         return first_dq_err;
       }
       if (tpu_seq < sub_seq) {
-        ob_status_t hst = harvest_one_blocking();
-        if (hst != OB_OK) return hst;
+        freetpu_status_t hst = harvest_one_blocking();
+        if (hst != FREETPU_OK) return hst;
         if (reap_seq < tpu_seq) wait_and_reap_one_dq();
         inflight = static_cast<uint32_t>(sub_seq - reap_seq);
         return first_dq_err;
@@ -4363,13 +4363,13 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
     bool cached_a_is_w8a16 = false;
     float cached_a_w8a16_prescale_inv = 1.0f;
     uint32_t cached_a_rms_shift = 0u;
-    uint32_t active_in_slot = OB_MAX_CREDITS;
-    ob_buffer* active_in_buf = nullptr;
+    uint32_t active_in_slot = FREETPU_MAX_CREDITS;
+    freetpu_buffer* active_in_buf = nullptr;
 
     // Dispatch one ScheduledGroup (1-sub single tile or multi-sub horizontally fused tile).
-    // Returns OB_OK on success. If a multi-sub fused group's D spread exceeds 1.5x,
+    // Returns FREETPU_OK on success. If a multi-sub fused group's D spread exceeds 1.5x,
     // caches `rejected_fusion=true` and recursively dispatches each sub-slice unfused.
-    auto dispatch_group = [&](const ob::ScheduledGroup& grp, auto& self_ref) -> ob_status_t {
+    auto dispatch_group = [&](const ob::ScheduledGroup& grp, auto& self_ref) -> freetpu_status_t {
       const uint32_t k0 = grp.k0;
       const uint32_t tk = grp.tk;
       const uint32_t hw_k = grp.hw_k;
@@ -4378,14 +4378,14 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
       const uint32_t num_subs = grp.num_subs;
 
       // Helper to split a rejected multi-sub horizontal fusion cleanly into 1-sub groups.
-      auto fallback_split_subs = [&]() -> ob_status_t {
+      auto fallback_split_subs = [&]() -> freetpu_status_t {
         std::vector<ob::ScheduledGroup> split_groups;
         ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active, &split_groups);
         for (const ob::ScheduledGroup& sg : split_groups) {
-          ob_status_t sst = self_ref(sg, self_ref);
-          if (sst != OB_OK) return sst;
+          freetpu_status_t sst = self_ref(sg, self_ref);
+          if (sst != FREETPU_OK) return sst;
         }
-        return OB_OK;
+        return FREETPU_OK;
       };
 
       bool tile_handled_by_hw = false;
@@ -4399,8 +4399,8 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
         // 1. Quantize/prepare shared A ONCE per (k0, tk, hw_k, tile_use_w8a16) across sibling tiles
         if (cached_a_k0 != k0 || cached_a_tk != tk || cached_aq_hw_k != hw_k ||
             cached_a_is_w8a16 != tile_use_w8a16) {
-          ob_status_t rslot_st = ensure_ring_slot();
-          if (rslot_st != OB_OK) {
+          freetpu_status_t rslot_st = ensure_ring_slot();
+          if (rslot_st != FREETPU_OK) {
             drain_all_cleanup();
             return rslot_st;
           }
@@ -4537,7 +4537,7 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
         uint32_t scale_d = 1u;
         bool grp_has_q4_k = false;
         for (uint32_t si = 0u; si < num_subs; ++si) {
-          if (jobs[grp.subs[si].job_idx].is_q4_0 == static_cast<uint8_t>(OB_QUANT_Q4_K)) {
+          if (jobs[grp.subs[si].job_idx].is_q4_0 == static_cast<uint8_t>(FREETPU_QUANT_Q4_K)) {
             grp_has_q4_k = true;
             break;
           }
@@ -4559,12 +4559,12 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
             const uint64_t tp0 = prof_on ? ob::monotonic_now_ns() : 0u;
             bool rejected_fusion = false;
             bool skipped_budget = false;
-            ob_status_t pst = ob::pack_quant_group_tile_locked(
+            freetpu_status_t pst = ob::pack_quant_group_tile_locked(
                 ctx, k_dim, jobs, grp, tile_use_w8a16, is_lt64_tile, grp_has_q4_k, wh,
                 false, &ctx->worker_pool, &b_q_tile, prepare_cache_space,
                 &rejected_fusion, &skipped_budget, &scale_d, &w_tile);
             if (prof_on) ctx->prof.weight_pack_ns += (ob::monotonic_now_ns() - tp0);
-            if (pst != OB_OK) {
+            if (pst != FREETPU_OK) {
               drain_all_cleanup();
               return pst;
             }
@@ -4577,8 +4577,8 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
         } else {
           // Non-builtin pluggable emitter path (always 1-sub)
           const ob::FusedSubSlice& sub = grp.subs[0];
-          const ob_gemm_f32_quant_job_t& job = jobs[sub.job_idx];
-          const ob_quant_type_t qtype = static_cast<ob_quant_type_t>(job.is_q4_0);
+          const freetpu_gemm_f32_quant_job_t& job = jobs[sub.job_idx];
+          const freetpu_quant_type_t qtype = static_cast<freetpu_quant_type_t>(job.is_q4_0);
           b_q_tile.assign(static_cast<size_t>(hw_n) * hw_k, 0);
           row_s_b.assign(sub.tn, 0.0f);
           std::vector<float> offset_vec(grp_has_q4_k ? sub.tn : 0u, 0.0f);
@@ -4598,8 +4598,8 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
 
         ob::PinnedWeightTile pinned_w(w_tile);
 
-        ob_status_t rslot_st = ensure_ring_slot();
-        if (rslot_st != OB_OK) {
+        freetpu_status_t rslot_st = ensure_ring_slot();
+        if (rslot_st != FREETPU_OK) {
           pinned_w.reset();
           drain_all_cleanup();
           return rslot_st;
@@ -4609,12 +4609,12 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
         const uint64_t ts0 = prof_on ? ob::monotonic_now_ns() : 0u;
         ob::CachedGraph* entry = nullptr;
         bool was_hit = false;
-        ob_status_t gst = OB_OK;
+        freetpu_status_t gst = FREETPU_OK;
         if (tile_use_w8a16) {
           gst = ob::acquire_w8a16_pt_1x_entry(
               ctx, hw_k, hw_n, 1.0f, slot % param_swap_slots, &entry, &was_hit);
         } else {
-          ob_gemm_desc_t desc {};
+          freetpu_gemm_desc_t desc {};
           desc.m_dim = hw_m;
           desc.k_dim = hw_k;
           desc.n_dim = hw_n;
@@ -4624,7 +4624,7 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
           desc.zp_w = 0;
           desc.s_out = static_cast<float>(scale_d);
           desc.zp_out = 0;
-          desc.activation = OB_ACT_NONE;
+          desc.activation = FREETPU_ACT_NONE;
           desc.bias_n = nullptr;
           if (builtin_active) {
             desc.weights_nk = nullptr;
@@ -4633,11 +4633,11 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
                 ctx->freetile_enabled);
           } else {
             desc.weights_nk = b_q_tile.data();
-            const size_t packed_sz = ob_gemm_packed_weight_bytes(hw_k, hw_n);
+            const size_t packed_sz = freetpu_gemm_packed_weight_bytes(hw_k, hw_n);
             packed_tile.resize(packed_sz);
-            ob_status_t pst = ob_gemm_pack_weights_int8(
+            freetpu_status_t pst = freetpu_gemm_pack_weights_int8(
                 b_q_tile.data(), nullptr, hw_k, hw_n, packed_tile.data(), packed_tile.size());
-            if (pst != OB_OK) {
+            if (pst != FREETPU_OK) {
               pinned_w.reset();
               drain_all_cleanup();
               return pst;
@@ -4650,7 +4650,7 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
           gst = ob::acquire_tile_entry(ctx, emitter, emitter_ud, desc, &entry, &was_hit);
         }
 
-        if (gst == OB_OK) {
+        if (gst == FREETPU_OK) {
           used_emitter = true;
           if (entry && entry->emitted_by_freetile) used_freetile = true;
           if (was_hit) cache_hits += 1u;
@@ -4675,11 +4675,11 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
               !entry->parsed.output_sizes.empty()
                   ? static_cast<size_t>(entry->parsed.output_sizes[0]) : 1u);
 
-          ob_buffer* out_buf = nullptr;
-          ob_status_t bst = ob::ensure_pipeline_buf_tiered(
+          freetpu_buffer* out_buf = nullptr;
+          freetpu_status_t bst = ob::ensure_pipeline_buf_tiered(
               ctx, &ctx->gemm_out_bufs_4k[slot], &ctx->gemm_out_bufs[slot], out_alloc, &out_buf);
           uint64_t in_sync_ns = 0u;
-          if (bst == OB_OK) {
+          if (bst == FREETPU_OK) {
             // Share ONE synced input DMA-BUF across all sibling tiles sharing (k0, tk, hw_k)!
             if (!active_in_buf || active_in_buf->slab.alloc_size < in_alloc) {
               while (in_slots[active_in_slot].refcnt > 0u) {
@@ -4689,33 +4689,33 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
                   wait_and_reap_one_dq();
                 } else if (tpu_seq < sub_seq) {
                   bst = harvest_one_blocking();
-                  if (bst != OB_OK) break;
+                  if (bst != FREETPU_OK) break;
                 } else {
                   break;
                 }
               }
-              ob_buffer* in_buf = nullptr;
-              if (bst == OB_OK) {
+              freetpu_buffer* in_buf = nullptr;
+              if (bst == FREETPU_OK) {
                 bst = ob::ensure_pipeline_buf_tiered(
                     ctx, &ctx->gemm_in_bufs_4k[active_in_slot],
                     &ctx->gemm_in_bufs[active_in_slot], in_alloc, &in_buf);
               }
-              if (bst == OB_OK) {
+              if (bst == FREETPU_OK) {
                 const uint64_t td0 = prof_on ? ob::monotonic_now_ns() : 0u;
-                bst = ob_buffer_write(in_buf, in_src, in_bytes, 0u);
+                bst = freetpu_buffer_write(in_buf, in_src, in_bytes, 0u);
                 if (prof_on) {
                   in_sync_ns = ob::monotonic_now_ns() - td0;
                   ctx->prof.dma_sync_ns += in_sync_ns;
                 }
               }
-              if (bst == OB_OK) {
+              if (bst == FREETPU_OK) {
                 active_in_buf = in_buf;
               }
             }
           }
 
-          ob_exec_handle_t exec_h = 0u;
-          if (bst == OB_OK) {
+          freetpu_exec_handle_t exec_h = 0u;
+          if (bst == FREETPU_OK) {
             bst = ob::device_submit_execute_async(
                 ctx, entry,
                 &active_in_buf, 1u,
@@ -4727,7 +4727,7 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
             const uint64_t submit_total = ob::monotonic_now_ns() - ts0;
             ctx->prof.submit_ns += (submit_total > in_sync_ns) ? (submit_total - in_sync_ns) : 0u;
           }
-          if (bst != OB_OK) {
+          if (bst != FREETPU_OK) {
             ob::release_tile_entry(ctx, entry);
             pinned_w.reset();
             drain_all_cleanup();
@@ -4769,15 +4769,15 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
 
           if (hw_transport) {
             tile_handled_by_hw = true;
-            ob_status_t od_st = try_harvest_ready();
-            if (od_st != OB_OK) {
+            freetpu_status_t od_st = try_harvest_ready();
+            if (od_st != FREETPU_OK) {
               drain_all_cleanup();
               return od_st;
             }
           }
         } else {
           pinned_w.reset();
-          if (gst != OB_ERR_UNSUPPORTED) {
+          if (gst != FREETPU_ERR_UNSUPPORTED) {
             drain_all_cleanup();
             return gst;
           }
@@ -4786,15 +4786,15 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
 
       if (!tile_handled_by_hw) {
         if (skip_zero_init) {
-          ob_status_t dst = drain_all_normal();
-          if (dst != OB_OK) {
+          freetpu_status_t dst = drain_all_normal();
+          if (dst != FREETPU_OK) {
             drain_all_cleanup();
             return dst;
           }
           if (k0 == 0u) {
             for (uint32_t si = 0u; si < num_subs; ++si) {
               const ob::FusedSubSlice& sub = grp.subs[si];
-              const ob_gemm_f32_quant_job_t& job = jobs[sub.job_idx];
+              const freetpu_gemm_f32_quant_job_t& job = jobs[sub.job_idx];
               for (uint32_t mi = 0u; mi < tm; ++mi) {
                 std::memset(job.c_mn + static_cast<size_t>(m0 + mi) * job.n_dim + sub.n0, 0,
                             static_cast<size_t>(sub.tn) * sizeof(float));
@@ -4805,19 +4805,19 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
         used_cpu_fallback = true;
         for (uint32_t si = 0u; si < num_subs; ++si) {
           const ob::FusedSubSlice& sub = grp.subs[si];
-          const ob_gemm_f32_quant_job_t& job = jobs[sub.job_idx];
+          const freetpu_gemm_f32_quant_job_t& job = jobs[sub.job_idx];
           ob::quant::cpu_matmul_f32_tile(
-              static_cast<ob_quant_type_t>(job.is_q4_0),
+              static_cast<freetpu_quant_type_t>(job.is_q4_0),
               a_mk, job.b_nk, job.c_mn, k_dim, job.n_dim,
               m0, tm, k0, tk, sub.n0, sub.tn);
         }
       }
-      return OB_OK;
+      return FREETPU_OK;
     };
 
     for (const ob::ScheduledGroup& grp : groups) {
-      ob_status_t dst = dispatch_group(grp, dispatch_group);
-      if (dst != OB_OK) {
+      freetpu_status_t dst = dispatch_group(grp, dispatch_group);
+      if (dst != FREETPU_OK) {
         drain_all_cleanup();
         return dst;
       }
@@ -4825,8 +4825,8 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
   }
 
   {
-    ob_status_t dst = drain_all_normal();
-    if (dst != OB_OK) {
+    freetpu_status_t dst = drain_all_normal();
+    if (dst != FREETPU_OK) {
       drain_all_cleanup();
       return dst;
     }
@@ -4834,7 +4834,7 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
 
   const uint64_t tact0 = prof_on ? ob::monotonic_now_ns() : 0u;
   for (uint32_t j = 0; j < num_jobs; ++j) {
-    if (jobs[j].activation != OB_ACT_NONE) {
+    if (jobs[j].activation != FREETPU_ACT_NONE) {
       ob::apply_activation_inplace_parallel(
           jobs[j].c_mn, static_cast<size_t>(m_dim) * jobs[j].n_dim,
           jobs[j].activation, &ctx->worker_pool);
@@ -4854,59 +4854,59 @@ ob_status_t ob_gemm_matmul_f32_quant_batch(ob_context_t* ctx,
     out_stats->wall_time_us = wall_ns / 1000ULL;
     out_stats->tiles_dispatched = tiles_dispatched;
     out_stats->cache_hits = cache_hits;
-    if (ctx->mock_mode) out_stats->flags |= OB_STAT_FLAG_MOCK;
-    if (used_emitter) out_stats->flags |= OB_STAT_FLAG_EMITTER_USED;
-    if (used_freetile) out_stats->flags |= OB_STAT_FLAG_FREETILE;
-    if (used_cpu_fallback) out_stats->flags |= OB_STAT_FLAG_CPU_FALLBACK;
-    if (cache_hits > 0u) out_stats->flags |= OB_STAT_FLAG_CACHE_HIT;
+    if (ctx->mock_mode) out_stats->flags |= FREETPU_STAT_FLAG_MOCK;
+    if (used_emitter) out_stats->flags |= FREETPU_STAT_FLAG_EMITTER_USED;
+    if (used_freetile) out_stats->flags |= FREETPU_STAT_FLAG_FREETILE;
+    if (used_cpu_fallback) out_stats->flags |= FREETPU_STAT_FLAG_CPU_FALLBACK;
+    if (cache_hits > 0u) out_stats->flags |= FREETPU_STAT_FLAG_CACHE_HIT;
   }
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t ob_gemm_matmul_f32_q8_0(ob_context_t* ctx,
+freetpu_status_t freetpu_gemm_matmul_f32_q8_0(freetpu_context_t* ctx,
                                     const float* a_mk,
                                     const void* b_nk_q8_0,
                                     float* c_mn,
                                     uint32_t m_dim,
                                     uint32_t k_dim,
                                     uint32_t n_dim,
-                                    ob_invoke_stats_t* out_stats) {
-  ob_gemm_f32_quant_job_t job {};
+                                    freetpu_invoke_stats_t* out_stats) {
+  freetpu_gemm_f32_quant_job_t job {};
   job.b_nk = b_nk_q8_0;
   job.c_mn = c_mn;
   job.n_dim = n_dim;
-  job.activation = OB_ACT_NONE;
+  job.activation = FREETPU_ACT_NONE;
   job.is_q4_0 = 0u;
-  return ob_gemm_matmul_f32_quant_batch(ctx, a_mk, m_dim, k_dim, &job, 1u, out_stats);
+  return freetpu_gemm_matmul_f32_quant_batch(ctx, a_mk, m_dim, k_dim, &job, 1u, out_stats);
 }
 
-ob_status_t ob_gemm_prepack_quant_batch(ob_context_t*                  ctx,
+freetpu_status_t freetpu_gemm_prepack_quant_batch(freetpu_context_t*                  ctx,
                                         uint32_t                       m_hint,
                                         uint32_t                       k_dim,
-                                        const ob_gemm_f32_quant_job_t* jobs,
+                                        const freetpu_gemm_f32_quant_job_t* jobs,
                                         uint32_t                       num_jobs,
-                                        ob_prepack_stats_t*            out_stats) {
-  if (!ctx || !jobs || m_hint == 0u || k_dim == 0u || num_jobs == 0u || (k_dim % OB_QK8_0) != 0u) {
-    return OB_ERR_INVALID_ARG;
+                                        freetpu_prepack_stats_t*            out_stats) {
+  if (!ctx || !jobs || m_hint == 0u || k_dim == 0u || num_jobs == 0u || (k_dim % FREETPU_QK8_0) != 0u) {
+    return FREETPU_ERR_INVALID_ARG;
   }
   for (uint32_t j = 0u; j < num_jobs; ++j) {
     if (!jobs[j].b_nk || jobs[j].n_dim == 0u || !ob::quant::is_valid_type(jobs[j].is_q4_0)) {
-      return OB_ERR_INVALID_ARG;
+      return FREETPU_ERR_INVALID_ARG;
     }
-    const ob_quant_type_t qt = static_cast<ob_quant_type_t>(jobs[j].is_q4_0);
-    const uint32_t qk = ob_quant_block_elements(qt);
+    const freetpu_quant_type_t qt = static_cast<freetpu_quant_type_t>(jobs[j].is_q4_0);
+    const uint32_t qk = freetpu_quant_block_elements(qt);
     if (qk == 0u || (k_dim % qk) != 0u) {
-      return OB_ERR_INVALID_ARG;
+      return FREETPU_ERR_INVALID_ARG;
     }
   }
 
-  ob_prepack_stats_t local_stats{};
+  freetpu_prepack_stats_t local_stats{};
   std::lock_guard<std::mutex> lk(ctx->gemm_mu);
 
   const uint32_t max_m = ctx->tile_max_m;
-  const uint32_t max_k = std::max<uint32_t>(OB_QK8_0, (ctx->tile_max_k / OB_QK8_0) * OB_QK8_0);
+  const uint32_t max_k = std::max<uint32_t>(FREETPU_QK8_0, (ctx->tile_max_k / FREETPU_QK8_0) * FREETPU_QK8_0);
   const uint32_t max_n = ctx->tile_max_n;
-  const ob_gemm_emitter_fn emitter = ctx->gemm_emitter;
+  const freetpu_gemm_emitter_fn emitter = ctx->gemm_emitter;
   void* const emitter_ud = ctx->gemm_emitter_user_data;
   const bool builtin_active = ctx->builtin_emitter_active;
   const bool strict_hash = ctx->strict_weight_hash;
@@ -4918,7 +4918,7 @@ ob_status_t ob_gemm_prepack_quant_batch(ob_context_t*                  ctx,
   if (!builtin_active || emitter == nullptr) {
     local_stats.bytes_resident = static_cast<uint64_t>(ctx->weight_cache_bytes);
     if (out_stats) *out_stats = local_stats;
-    return OB_OK;
+    return FREETPU_OK;
   }
 
   ob::ensure_weight_cache_budget(ctx, true);
@@ -4930,11 +4930,11 @@ ob_status_t ob_gemm_prepack_quant_batch(ob_context_t*                  ctx,
     pack_pool = &local_pool;
   }
 
-  auto check_budget_no_evict = [&](size_t incoming_bytes, bool* out_cacheable) -> ob_status_t {
+  auto check_budget_no_evict = [&](size_t incoming_bytes, bool* out_cacheable) -> freetpu_status_t {
     *out_cacheable =
         !ob::weight_cache_would_exceed_locked(ctx, incoming_bytes) &&
         (ctx->weight_cache_map.size() < ctx->weight_cache_max_entries);
-    return OB_OK;
+    return FREETPU_OK;
   };
 
   std::vector<int8_t>& b_q_tile = ctx->gemm_bq_scratch;
@@ -4960,7 +4960,7 @@ ob_status_t ob_gemm_prepack_quant_batch(ob_context_t*                  ctx,
                                builtin_active, lt_enabled, blt_enabled,
                                horiz_fusion, &groups);
 
-    auto prepack_group = [&](const ob::ScheduledGroup& grp, auto& self_ref) -> ob_status_t {
+    auto prepack_group = [&](const ob::ScheduledGroup& grp, auto& self_ref) -> freetpu_status_t {
       const uint32_t hw_k = grp.hw_k;
       const uint32_t hw_n = grp.hw_n;
       const uint32_t num_subs = grp.num_subs;
@@ -4972,7 +4972,7 @@ ob_status_t ob_gemm_prepack_quant_batch(ob_context_t*                  ctx,
 
       bool grp_has_q4_k = false;
       for (uint32_t si = 0u; si < num_subs; ++si) {
-        if (jobs[grp.subs[si].job_idx].is_q4_0 == static_cast<uint8_t>(OB_QUANT_Q4_K)) {
+        if (jobs[grp.subs[si].job_idx].is_q4_0 == static_cast<uint8_t>(FREETPU_QUANT_Q4_K)) {
           grp_has_q4_k = true;
           break;
         }
@@ -4988,10 +4988,10 @@ ob_status_t ob_gemm_prepack_quant_batch(ob_context_t*                  ctx,
         std::vector<ob::ScheduledGroup> split_groups;
         ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active, &split_groups);
         for (const ob::ScheduledGroup& sg : split_groups) {
-          ob_status_t sst = self_ref(sg, self_ref);
-          if (sst != OB_OK) return sst;
+          freetpu_status_t sst = self_ref(sg, self_ref);
+          if (sst != FREETPU_OK) return sst;
         }
-        return OB_OK;
+        return FREETPU_OK;
       }
 
       uint32_t scale_d = 1u;
@@ -5004,11 +5004,11 @@ ob_status_t ob_gemm_prepack_quant_batch(ob_context_t*                  ctx,
         const uint64_t tp0 = prof_on ? ob::monotonic_now_ns() : 0u;
         bool rejected_fusion = false;
         bool skipped_budget = false;
-        ob_status_t pst = ob::pack_quant_group_tile_locked(
+        freetpu_status_t pst = ob::pack_quant_group_tile_locked(
             ctx, k_dim, jobs, grp, tile_use_w8a16, is_lt64_tile, grp_has_q4_k, wh,
             true, pack_pool, &b_q_tile, check_budget_no_evict,
             &rejected_fusion, &skipped_budget, &scale_d, &w_tile);
-        if (pst != OB_OK) return pst;
+        if (pst != FREETPU_OK) return pst;
         if (prof_on && ctx->weight_pack_count > packs_before) {
           ctx->prof.weight_pack_ns += (ob::monotonic_now_ns() - tp0);
         }
@@ -5016,42 +5016,42 @@ ob_status_t ob_gemm_prepack_quant_batch(ob_context_t*                  ctx,
           std::vector<ob::ScheduledGroup> split_groups;
           ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active, &split_groups);
           for (const ob::ScheduledGroup& sg : split_groups) {
-            ob_status_t sst = self_ref(sg, self_ref);
-            if (sst != OB_OK) return sst;
+            freetpu_status_t sst = self_ref(sg, self_ref);
+            if (sst != FREETPU_OK) return sst;
           }
-          return OB_OK;
+          return FREETPU_OK;
         }
         if (skipped_budget || !w_tile) {
           local_stats.tiles_skipped_budget += 1u;
-          return OB_OK;
+          return FREETPU_OK;
         }
         local_stats.tiles_prepacked += 1u;
       }
 
       if (!tile_use_w8a16) {
-        ob_gemm_desc_t desc {};
+        freetpu_gemm_desc_t desc {};
         desc.m_dim = hw_m;
         desc.k_dim = hw_k;
         desc.n_dim = hw_n;
         desc.s_in = 1.0f;
         desc.s_w = 1.0f;
         desc.s_out = static_cast<float>(scale_d);
-        desc.activation = OB_ACT_NONE;
+        desc.activation = FREETPU_ACT_NONE;
         desc.cache_key = ob::hash_shape_key(
             hw_m, hw_k, hw_n, 0, 0, scale_d, 0u, ctx->freetile_enabled);
         ob::CachedGraph* entry = nullptr;
         bool was_hit = false;
-        if (ob::acquire_tile_entry(ctx, emitter, emitter_ud, desc, &entry, &was_hit) == OB_OK) {
+        if (ob::acquire_tile_entry(ctx, emitter, emitter_ud, desc, &entry, &was_hit) == FREETPU_OK) {
           if (!was_hit) local_stats.graphs_precompiled += 1u;
           ob::release_tile_entry(ctx, entry);
         }
       }
-      return OB_OK;
+      return FREETPU_OK;
     };
 
     for (const ob::ScheduledGroup& grp : groups) {
-      ob_status_t pst = prepack_group(grp, prepack_group);
-      if (pst != OB_OK) {
+      freetpu_status_t pst = prepack_group(grp, prepack_group);
+      if (pst != FREETPU_OK) {
         local_stats.bytes_resident = static_cast<uint64_t>(ctx->weight_cache_bytes);
         if (out_stats) *out_stats = local_stats;
         return pst;
@@ -5061,25 +5061,25 @@ ob_status_t ob_gemm_prepack_quant_batch(ob_context_t*                  ctx,
 
   local_stats.bytes_resident = static_cast<uint64_t>(ctx->weight_cache_bytes);
   if (out_stats) *out_stats = local_stats;
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t ob_gemm_swiglu_int8(ob_context_t* ctx,
+freetpu_status_t freetpu_gemm_swiglu_int8(freetpu_context_t* ctx,
                                 const int8_t* x_mk,
-                                const ob_swiglu_int8_desc_t* desc,
+                                const freetpu_swiglu_int8_desc_t* desc,
                                 int8_t* y_mn,
-                                ob_invoke_stats_t* out_stats) {
+                                freetpu_invoke_stats_t* out_stats) {
   if (!ctx || !x_mk || !desc || !y_mn ||
       !desc->wg_hk || !desc->wu_hk || !desc->wd_nh) {
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
   if (!ob::compute_swiglu_hw_multipliers(*desc, nullptr, nullptr, nullptr, nullptr)) {
     ob::set_last_error(ctx, "All SwiGLU quantization scales, derived multipliers, and spline coefficients must be finite and strictly positive");
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
   if (!ob::is_swiglu_shape(desc->m_dim, desc->k_dim, desc->h_dim, desc->n_dim)) {
     ob::set_last_error(ctx, "Unsupported exact INT8 SwiGLU shape");
-    return OB_ERR_UNSUPPORTED;
+    return FREETPU_ERR_UNSUPPORTED;
   }
 
   const uint64_t t0_ns = ob::monotonic_now_ns();
@@ -5093,16 +5093,16 @@ ob_status_t ob_gemm_swiglu_int8(ob_context_t* ctx,
 
   // Pack ext[2] for the 3 weight matrices directly into DMA-BUF via parallel NEON packer
   const size_t ext2_sz = ob::pack_ext2_size_for_swiglu(M, K, H, N);
-  ob_buffer* wbuf = nullptr;
-  ob_status_t st = ob_buffer_alloc(
-      ctx, ext2_sz, OB_BUF_BIDIRECTIONAL | OB_BUF_NO_POOL, &wbuf);
-  if (st != OB_OK) return st;
+  freetpu_buffer* wbuf = nullptr;
+  freetpu_status_t st = freetpu_buffer_alloc(
+      ctx, ext2_sz, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_NO_POOL, &wbuf);
+  if (st != FREETPU_OK) return st;
   const uint64_t tdw0 = prof_on ? ob::monotonic_now_ns() : 0u;
   st = ob::buffer_sync_begin_write(wbuf);
-  if (st == OB_OK) {
+  if (st == FREETPU_OK) {
     const uint64_t tp_pack0 = prof_on ? ob::monotonic_now_ns() : 0u;
     ob::pack_ext2_for_swiglu_into(
-        static_cast<uint8_t*>(ob_buffer_data(wbuf)),
+        static_cast<uint8_t*>(freetpu_buffer_data(wbuf)),
         M, K, H, N,
         desc->wg_hk, desc->bg_h,
         desc->wu_hk, desc->bu_h,
@@ -5118,8 +5118,8 @@ ob_status_t ob_gemm_swiglu_int8(ob_context_t* ctx,
   } else if (prof_on) {
     ctx->prof.dma_sync_ns += (ob::monotonic_now_ns() - tdw0);
   }
-  if (st != OB_OK) {
-    ob_buffer_free(wbuf);
+  if (st != FREETPU_OK) {
+    freetpu_buffer_free(wbuf);
     return st;
   }
   ctx->weight_pack_count += 1u;
@@ -5136,7 +5136,7 @@ ob_status_t ob_gemm_swiglu_int8(ob_context_t* ctx,
   gkey = ob::fast_hash64_update(gkey, sf, sizeof(sf));
   if (gkey == 0u) gkey = 1u;
 
-  ob_swiglu_int8_desc_t graph_desc = *desc;
+  freetpu_swiglu_int8_desc_t graph_desc = *desc;
   // Pass zero weights into graph template since live weights ride in wbuf via Probe-A!
   graph_desc.wg_hk = nullptr;
   graph_desc.bg_h = nullptr;
@@ -5149,82 +5149,82 @@ ob_status_t ob_gemm_swiglu_int8(ob_context_t* ctx,
   ob::CachedGraph* entry = nullptr;
   bool was_hit = false;
   st = ob::acquire_swiglu_entry(ctx, graph_desc, gkey, &entry, &was_hit);
-  if (st != OB_OK) {
+  if (st != FREETPU_OK) {
     if (prof_on) ctx->prof.submit_ns += (ob::monotonic_now_ns() - ts0);
-    ob_buffer_free(wbuf);
+    freetpu_buffer_free(wbuf);
     return st;
   }
   const bool entry_freetile = (entry && entry->emitted_by_freetile);
 
   const size_t in_bytes = static_cast<size_t>(M) * K;
   const size_t out_bytes = static_cast<size_t>(M) * N;
-  ob_buffer* in_buf = nullptr;
-  ob_buffer* out_buf = nullptr;
+  freetpu_buffer* in_buf = nullptr;
+  freetpu_buffer* out_buf = nullptr;
   st = ob::ensure_pipeline_buf_tiered(
       ctx, &ctx->gemm_in_bufs_4k[0], &ctx->gemm_in_bufs[0], in_bytes, &in_buf);
-  if (st == OB_OK) {
+  if (st == FREETPU_OK) {
     st = ob::ensure_pipeline_buf_tiered(
         ctx, &ctx->gemm_out_bufs_4k[0], &ctx->gemm_out_bufs[0], out_bytes, &out_buf);
   }
   uint64_t in_sync_ns = 0u;
-  if (st == OB_OK) {
+  if (st == FREETPU_OK) {
     const uint64_t tdi0 = prof_on ? ob::monotonic_now_ns() : 0u;
-    st = ob_buffer_write(in_buf, x_mk, in_bytes, 0u);
+    st = freetpu_buffer_write(in_buf, x_mk, in_bytes, 0u);
     if (prof_on) {
       in_sync_ns = ob::monotonic_now_ns() - tdi0;
       ctx->prof.dma_sync_ns += in_sync_ns;
     }
   }
 
-  ob_exec_handle_t exec_h = 0u;
-  if (st == OB_OK) {
+  freetpu_exec_handle_t exec_h = 0u;
+  if (st == FREETPU_OK) {
     st = ob::device_submit_execute_async(ctx, entry, &in_buf, 1u, &out_buf, 1u, &exec_h, wbuf);
   }
   if (prof_on) {
     const uint64_t submit_total = ob::monotonic_now_ns() - ts0;
     ctx->prof.submit_ns += (submit_total > in_sync_ns) ? (submit_total - in_sync_ns) : 0u;
   }
-  if (st != OB_OK) {
+  if (st != FREETPU_OK) {
     ob::release_tile_entry(ctx, entry);
-    ob_buffer_free(wbuf);
+    freetpu_buffer_free(wbuf);
     return st;
   }
 
-  ob_invoke_stats_t istats {};
+  freetpu_invoke_stats_t istats {};
   const uint64_t tw0 = prof_on ? ob::monotonic_now_ns() : 0u;
   st = ob::device_wait_handle(ctx, exec_h, ctx->cfg.timeout_ms, &istats);
   if (prof_on) ctx->prof.wait_ns += (ob::monotonic_now_ns() - tw0);
-  if (st != OB_OK) {
+  if (st != FREETPU_OK) {
     if (ob::device_attach_inflight_buffers(ctx, exec_h, {wbuf, in_buf, out_buf})) {
       if (ctx->gemm_in_bufs_4k[0] == in_buf) {
-        ob_buffer_free(ctx->gemm_in_bufs_4k[0]);
+        freetpu_buffer_free(ctx->gemm_in_bufs_4k[0]);
         ctx->gemm_in_bufs_4k[0] = nullptr;
       }
       if (ctx->gemm_in_bufs[0] == in_buf) {
-        ob_buffer_free(ctx->gemm_in_bufs[0]);
+        freetpu_buffer_free(ctx->gemm_in_bufs[0]);
         ctx->gemm_in_bufs[0] = nullptr;
       }
       if (ctx->gemm_out_bufs_4k[0] == out_buf) {
-        ob_buffer_free(ctx->gemm_out_bufs_4k[0]);
+        freetpu_buffer_free(ctx->gemm_out_bufs_4k[0]);
         ctx->gemm_out_bufs_4k[0] = nullptr;
       }
       if (ctx->gemm_out_bufs[0] == out_buf) {
-        ob_buffer_free(ctx->gemm_out_bufs[0]);
+        freetpu_buffer_free(ctx->gemm_out_bufs[0]);
         ctx->gemm_out_bufs[0] = nullptr;
       }
     }
-    ob_buffer_free(wbuf);
+    freetpu_buffer_free(wbuf);
     return st;
   }
-  ob_buffer_free(wbuf);
+  freetpu_buffer_free(wbuf);
 
   if (ctx->mock_mode) {
     ob::simulate_swiglu_hw_exact(x_mk, *desc, y_mn);
   } else {
     const uint64_t tdo0 = prof_on ? ob::monotonic_now_ns() : 0u;
-    st = ob_buffer_read(out_buf, y_mn, out_bytes, 0u);
+    st = freetpu_buffer_read(out_buf, y_mn, out_bytes, 0u);
     if (prof_on) ctx->prof.dma_sync_ns += (ob::monotonic_now_ns() - tdo0);
-    if (st != OB_OK) return st;
+    if (st != FREETPU_OK) return st;
   }
 
   const uint64_t wall_ns = ob::monotonic_now_ns() - t0_ns;
@@ -5240,28 +5240,28 @@ ob_status_t ob_gemm_swiglu_int8(ob_context_t* ctx,
     out_stats->wall_time_us = wall_ns / 1000ULL;
     out_stats->tiles_dispatched = 1u;
     out_stats->cache_hits = was_hit ? 1u : 0u;
-    if (ctx->mock_mode) out_stats->flags |= OB_STAT_FLAG_MOCK;
-    out_stats->flags |= OB_STAT_FLAG_EMITTER_USED;
-    if (entry_freetile) out_stats->flags |= OB_STAT_FLAG_FREETILE;
-    if (was_hit) out_stats->flags |= OB_STAT_FLAG_CACHE_HIT;
+    if (ctx->mock_mode) out_stats->flags |= FREETPU_STAT_FLAG_MOCK;
+    out_stats->flags |= FREETPU_STAT_FLAG_EMITTER_USED;
+    if (entry_freetile) out_stats->flags |= FREETPU_STAT_FLAG_FREETILE;
+    if (was_hit) out_stats->flags |= FREETPU_STAT_FLAG_CACHE_HIT;
   }
-  return OB_OK;
+  return FREETPU_OK;
 }
 
 namespace {
 
 void cpu_swiglu_f32_quant_slice(const float* a_slice,
-                                const ob_gemm_swiglu_quant_desc_t* d,
+                                const freetpu_gemm_swiglu_quant_desc_t* d,
                                 uint32_t tm,
                                 float* c_slice,
                                 ob::WorkerPool* pool) {
   const uint32_t K = d->k_dim, H = d->h_dim, N = d->n_dim;
-  const ob_quant_type_t gate_qt = static_cast<ob_quant_type_t>(d->gate_is_q4_0);
-  const ob_quant_type_t up_qt   = static_cast<ob_quant_type_t>(d->up_is_q4_0);
-  const ob_quant_type_t down_qt = static_cast<ob_quant_type_t>(d->down_is_q4_0);
-  const size_t g_row_bytes = static_cast<size_t>(K / ob_quant_block_elements(gate_qt)) * ob_quant_block_bytes(gate_qt);
-  const size_t u_row_bytes = static_cast<size_t>(K / ob_quant_block_elements(up_qt))   * ob_quant_block_bytes(up_qt);
-  const size_t d_row_bytes = static_cast<size_t>(H / ob_quant_block_elements(down_qt)) * ob_quant_block_bytes(down_qt);
+  const freetpu_quant_type_t gate_qt = static_cast<freetpu_quant_type_t>(d->gate_is_q4_0);
+  const freetpu_quant_type_t up_qt   = static_cast<freetpu_quant_type_t>(d->up_is_q4_0);
+  const freetpu_quant_type_t down_qt = static_cast<freetpu_quant_type_t>(d->down_is_q4_0);
+  const size_t g_row_bytes = static_cast<size_t>(K / freetpu_quant_block_elements(gate_qt)) * freetpu_quant_block_bytes(gate_qt);
+  const size_t u_row_bytes = static_cast<size_t>(K / freetpu_quant_block_elements(up_qt))   * freetpu_quant_block_bytes(up_qt);
+  const size_t d_row_bytes = static_cast<size_t>(H / freetpu_quant_block_elements(down_qt)) * freetpu_quant_block_bytes(down_qt);
   const uint8_t* wg_bytes = static_cast<const uint8_t*>(d->w_gate_hk);
   const uint8_t* wu_bytes = static_cast<const uint8_t*>(d->w_up_hk);
   const uint8_t* wd_bytes = static_cast<const uint8_t*>(d->w_down_nh);
@@ -5296,12 +5296,12 @@ void cpu_swiglu_f32_quant_slice(const float* a_slice,
   }
 }
 
-ob_status_t run_swiglu_m7a_fallback(ob_context_t* ctx,
+freetpu_status_t run_swiglu_m7a_fallback(freetpu_context_t* ctx,
                                     const float* a_slice,
-                                    const ob_gemm_swiglu_quant_desc_t* d,
+                                    const freetpu_gemm_swiglu_quant_desc_t* d,
                                     uint32_t tm,
                                     float* c_slice,
-                                    ob_invoke_stats_t* out_stats) {
+                                    freetpu_invoke_stats_t* out_stats) {
   const uint32_t K = d->k_dim, H = d->h_dim, N = d->n_dim;
   constexpr uint32_t kMaxFallbackM = 64u;
   const uint32_t buf_m = std::min<uint32_t>(tm, kMaxFallbackM);
@@ -5318,21 +5318,21 @@ ob_status_t run_swiglu_m7a_fallback(ob_context_t* ctx,
     const float* a_sub = a_slice + static_cast<size_t>(m0) * K;
     float* c_sub = c_slice + static_cast<size_t>(m0) * N;
 
-    ob_gemm_f32_quant_job_t gu_jobs[2]{};
+    freetpu_gemm_f32_quant_job_t gu_jobs[2]{};
     gu_jobs[0].b_nk = d->w_gate_hk;
     gu_jobs[0].c_mn = gate_ptr;
     gu_jobs[0].n_dim = H;
-    gu_jobs[0].activation = OB_ACT_NONE;
+    gu_jobs[0].activation = FREETPU_ACT_NONE;
     gu_jobs[0].is_q4_0 = d->gate_is_q4_0;
     gu_jobs[1].b_nk = d->w_up_hk;
     gu_jobs[1].c_mn = up_ptr;
     gu_jobs[1].n_dim = H;
-    gu_jobs[1].activation = OB_ACT_NONE;
+    gu_jobs[1].activation = FREETPU_ACT_NONE;
     gu_jobs[1].is_q4_0 = d->up_is_q4_0;
 
-    ob_invoke_stats_t s1{};
-    ob_status_t st = ob_gemm_matmul_f32_quant_batch(ctx, a_sub, sm, K, gu_jobs, 2u, &s1);
-    if (st != OB_OK) return st;
+    freetpu_invoke_stats_t s1{};
+    freetpu_status_t st = freetpu_gemm_matmul_f32_quant_batch(ctx, a_sub, sm, K, gu_jobs, 2u, &s1);
+    if (st != FREETPU_OK) return st;
 
     // Single fused parallel NEON pass: gate[i] = silu(gate[i]) * up[i]
     const size_t cnt = static_cast<size_t>(sm) * H;
@@ -5343,16 +5343,16 @@ ob_status_t run_swiglu_m7a_fallback(ob_context_t* ctx,
       ctx->prof.dequant_ns += (ob::monotonic_now_ns() - tsm0);
     }
 
-    ob_gemm_f32_quant_job_t d_job{};
+    freetpu_gemm_f32_quant_job_t d_job{};
     d_job.b_nk = d->w_down_nh;
     d_job.c_mn = c_sub;
     d_job.n_dim = N;
-    d_job.activation = OB_ACT_NONE;
+    d_job.activation = FREETPU_ACT_NONE;
     d_job.is_q4_0 = d->down_is_q4_0;
 
-    ob_invoke_stats_t s2{};
-    st = ob_gemm_matmul_f32_quant_batch(ctx, gate_ptr, sm, H, &d_job, 1u, &s2);
-    if (st != OB_OK) return st;
+    freetpu_invoke_stats_t s2{};
+    st = freetpu_gemm_matmul_f32_quant_batch(ctx, gate_ptr, sm, H, &d_job, 1u, &s2);
+    if (st != FREETPU_OK) return st;
 
     if (out_stats) {
       out_stats->hw_execution_us += s1.hw_execution_us + s2.hw_execution_us;
@@ -5361,31 +5361,31 @@ ob_status_t run_swiglu_m7a_fallback(ob_context_t* ctx,
       out_stats->flags |= (s1.flags | s2.flags);
     }
   }
-  return OB_OK;
+  return FREETPU_OK;
 }
 
 }  // namespace
 
-ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
+freetpu_status_t freetpu_gemm_swiglu_f32_quant(freetpu_context_t* ctx,
                                      const float* a_mk,
-                                     const ob_gemm_swiglu_quant_desc_t* desc,
+                                     const freetpu_gemm_swiglu_quant_desc_t* desc,
                                      float* c_mn,
-                                     ob_invoke_stats_t* out_stats) {
+                                     freetpu_invoke_stats_t* out_stats) {
   if (!ctx || !a_mk || !desc || !c_mn ||
       !desc->w_gate_hk || !desc->w_up_hk || !desc->w_down_nh ||
       desc->m_dim == 0u || desc->k_dim == 0u || desc->h_dim == 0u || desc->n_dim == 0u ||
       !ob::quant::is_valid_type(desc->gate_is_q4_0) ||
       !ob::quant::is_valid_type(desc->up_is_q4_0) ||
       !ob::quant::is_valid_type(desc->down_is_q4_0)) {
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
-  const ob_quant_type_t gate_qt = static_cast<ob_quant_type_t>(desc->gate_is_q4_0);
-  const ob_quant_type_t up_qt   = static_cast<ob_quant_type_t>(desc->up_is_q4_0);
-  const ob_quant_type_t down_qt = static_cast<ob_quant_type_t>(desc->down_is_q4_0);
-  if ((desc->k_dim % ob_quant_block_elements(gate_qt)) != 0u ||
-      (desc->k_dim % ob_quant_block_elements(up_qt))   != 0u ||
-      (desc->h_dim % ob_quant_block_elements(down_qt)) != 0u) {
-    return OB_ERR_INVALID_ARG;
+  const freetpu_quant_type_t gate_qt = static_cast<freetpu_quant_type_t>(desc->gate_is_q4_0);
+  const freetpu_quant_type_t up_qt   = static_cast<freetpu_quant_type_t>(desc->up_is_q4_0);
+  const freetpu_quant_type_t down_qt = static_cast<freetpu_quant_type_t>(desc->down_is_q4_0);
+  if ((desc->k_dim % freetpu_quant_block_elements(gate_qt)) != 0u ||
+      (desc->k_dim % freetpu_quant_block_elements(up_qt))   != 0u ||
+      (desc->h_dim % freetpu_quant_block_elements(down_qt)) != 0u) {
+    return FREETPU_ERR_INVALID_ARG;
   }
 
   const uint64_t t0_ns = ob::monotonic_now_ns();
@@ -5412,21 +5412,21 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
     fast_chain_on = ctx->swiglu_fast_chain_enabled;
     prefill_chain_on = ctx->swiglu_prefill_enabled && ctx->batched_large_tiles_enabled;
     param_swap_slots = ctx->param_swap_slots;
-    ring_depth = std::max<uint32_t>(1u, std::min<uint32_t>(ctx->credit_size, OB_MAX_CREDITS));
+    ring_depth = std::max<uint32_t>(1u, std::min<uint32_t>(ctx->credit_size, FREETPU_MAX_CREDITS));
     can_chain_shape = ctx->swiglu_chain_enabled && builtin_active &&
                       ((K == 576u && N == 576u) || (K == 1536u && N == 1536u));
   }
 
   // Default: chain M==1 decode; route tiny prompts (2<=M<=8) to exact NEON FP32 CPU (preserves
   // exact BOS/attention-sink KV cache precision with 0 B weight-cache allocation!); keep M>8
-  // prefill on faster lt_64x* GEMM unless opt-in OPENBUENOS_SWIGLU_PREFILL=1 is enabled.
+  // prefill on faster lt_64x* GEMM unless opt-in FREETPU_SWIGLU_PREFILL=1 is enabled.
   if (!can_chain_shape || (M > 8u && !prefill_chain_on)) {
-    ob_invoke_stats_t fb{};
-    ob_status_t st = run_swiglu_m7a_fallback(ctx, a_mk, desc, M, c_mn, &fb);
-    if (st == OB_OK) {
+    freetpu_invoke_stats_t fb{};
+    freetpu_status_t st = run_swiglu_m7a_fallback(ctx, a_mk, desc, M, c_mn, &fb);
+    if (st == FREETPU_OK) {
       std::lock_guard<std::mutex> lk(ctx->gemm_mu);
       ctx->prof.swiglu_calls += 1u;
-      if ((fb.flags & OB_STAT_FLAG_EMITTER_USED) != 0u) {
+      if ((fb.flags & FREETPU_STAT_FLAG_EMITTER_USED) != 0u) {
         ctx->prof.swiglu_fallbacks += 1u;
       }
     }
@@ -5448,10 +5448,10 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
     if (out_stats) {
       std::memset(out_stats, 0, sizeof(*out_stats));
       out_stats->wall_time_us = wall_ns / 1000ULL;
-      out_stats->flags = OB_STAT_FLAG_CPU_FALLBACK;
-      if (ctx->mock_mode) out_stats->flags |= OB_STAT_FLAG_MOCK;
+      out_stats->flags = FREETPU_STAT_FLAG_CPU_FALLBACK;
+      if (ctx->mock_mode) out_stats->flags |= FREETPU_STAT_FLAG_MOCK;
     }
-    return OB_OK;
+    return FREETPU_OK;
   }
 
   // Partition M into supported chained slices:
@@ -5486,14 +5486,14 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
   uint32_t total_hits = 0u;
   uint64_t chained_chunks = 0u;
   uint64_t fb_slices = 0u;
-  uint16_t agg_flags = ctx->mock_mode ? static_cast<uint16_t>(OB_STAT_FLAG_MOCK) : static_cast<uint16_t>(0u);
+  uint16_t agg_flags = ctx->mock_mode ? static_cast<uint16_t>(FREETPU_STAT_FLAG_MOCK) : static_cast<uint16_t>(0u);
 
-  const uint32_t d_qk = ob_quant_block_elements(down_qt);
-  const size_t d_blk_sz = ob_quant_block_bytes(down_qt);
-  const size_t g_row_bytes = static_cast<size_t>(K / ob_quant_block_elements(gate_qt)) *
-                             ob_quant_block_bytes(gate_qt);
-  const size_t u_row_bytes = static_cast<size_t>(K / ob_quant_block_elements(up_qt)) *
-                             ob_quant_block_bytes(up_qt);
+  const uint32_t d_qk = freetpu_quant_block_elements(down_qt);
+  const size_t d_blk_sz = freetpu_quant_block_bytes(down_qt);
+  const size_t g_row_bytes = static_cast<size_t>(K / freetpu_quant_block_elements(gate_qt)) *
+                             freetpu_quant_block_bytes(gate_qt);
+  const size_t u_row_bytes = static_cast<size_t>(K / freetpu_quant_block_elements(up_qt)) *
+                             freetpu_quant_block_bytes(up_qt);
   const size_t d_row_bytes = static_cast<size_t>(H / d_qk) * d_blk_sz;
 
   for (const SwigluMSlice& ms : m_slices) {
@@ -5573,20 +5573,20 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
         // allocate 41 MiB of duplicate M7A ext[2] tiles into weight_cache (prevents Qwen2.5
         // LRU thrashing while delivering 0-error FP32 precision on sink tokens!).
         cpu_swiglu_f32_quant_slice(a_slice, desc, 1u, c_slice, &ctx->worker_pool);
-        agg_flags |= OB_STAT_FLAG_CPU_FALLBACK;
+        agg_flags |= FREETPU_STAT_FLAG_CPU_FALLBACK;
         ran_cpu_fb_slice = true;
         continue;
       }
-      ob_invoke_stats_t fb{};
+      freetpu_invoke_stats_t fb{};
       const uint64_t fbt0 = ob::monotonic_now_ns();
-      ob_status_t st = run_swiglu_m7a_fallback(ctx, a_slice, desc, ms.tm, c_slice, &fb);
+      freetpu_status_t st = run_swiglu_m7a_fallback(ctx, a_slice, desc, ms.tm, c_slice, &fb);
       fb_wall_ns += (ob::monotonic_now_ns() - fbt0);
-      if (st != OB_OK) return st;
+      if (st != FREETPU_OK) return st;
       total_hw_us += fb.hw_execution_us;
       total_tiles += fb.tiles_dispatched;
       total_hits += fb.cache_hits;
       agg_flags |= fb.flags;
-      if ((fb.flags & OB_STAT_FLAG_EMITTER_USED) != 0u) {
+      if ((fb.flags & FREETPU_STAT_FLAG_EMITTER_USED) != 0u) {
         fb_slices += 1u;
       }
       continue;
@@ -5672,49 +5672,49 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
       if (prof_on) ctx->prof.quant_ns += (ob::monotonic_now_ns() - tq0);
 
       // Upload shared input DMA-BUF ONCE for all H-chunks in this M-slice!
-      ob_buffer* shared_in_buf = nullptr;
-      ob_status_t st = ob::ensure_pipeline_buf_tiered(
+      freetpu_buffer* shared_in_buf = nullptr;
+      freetpu_status_t st = ob::ensure_pipeline_buf_tiered(
           ctx, &ctx->gemm_in_bufs_4k[0], &ctx->gemm_in_bufs[0], a_q.size(), &shared_in_buf);
-      if (st != OB_OK) return st;
+      if (st != FREETPU_OK) return st;
       ob::ScopedBufferRef shared_in_guard(shared_in_buf);
       {
         const uint64_t td0 = prof_on ? ob::monotonic_now_ns() : 0u;
-        st = ob_buffer_write(shared_in_buf, a_q.data(), a_q.size(), 0u);
+        st = freetpu_buffer_write(shared_in_buf, a_q.data(), a_q.size(), 0u);
         if (prof_on) ctx->prof.dma_sync_ns += (ob::monotonic_now_ns() - td0);
-        if (st != OB_OK) return st;
+        if (st != FREETPU_OK) return st;
       }
 
       struct PendingSwigluChunk {
-        ob_exec_handle_t handle = 0u;
+        freetpu_exec_handle_t handle = 0u;
         ob::CachedWeightTile* w_tile = nullptr;
-        ob_buffer* in_buf = nullptr;
-        ob_buffer* out_buf = nullptr;
+        freetpu_buffer* in_buf = nullptr;
+        freetpu_buffer* out_buf = nullptr;
         uint32_t slot = 0u;
         uint32_t hw_h = 0u;
         uint32_t d_gate = 0u, d_up = 0u, d_mul = 0u, d_down = 0u;
         float s_gate = 0.0f;
         bool is_first_chunk = false;
       };
-      std::array<PendingSwigluChunk, OB_MAX_CREDITS> ring{};
+      std::array<PendingSwigluChunk, FREETPU_MAX_CREDITS> ring{};
       uint32_t ring_head = 0u;
       uint32_t ring_count = 0u;
 
       auto drain_all_cleanup = [&]() {
         while (ring_count > 0u) {
           PendingSwigluChunk& p = ring[ring_head];
-          ob_status_t wst = ob::device_wait_handle(ctx, p.handle, ctx->cfg.timeout_ms, nullptr);
-          if (wst != OB_OK) {
+          freetpu_status_t wst = ob::device_wait_handle(ctx, p.handle, ctx->cfg.timeout_ms, nullptr);
+          if (wst != FREETPU_OK) {
             ob::detach_timed_out_buffers_locked(ctx, p.handle, p.w_tile, p.in_buf, p.out_buf);
           }
           if (p.w_tile) {
             if (p.w_tile->in_use > 0u) p.w_tile->in_use -= 1u;
             if (!p.w_tile->in_cache && p.w_tile->in_use == 0u) {
-              if (p.w_tile->ext2_buf) ob_buffer_free(p.w_tile->ext2_buf);
+              if (p.w_tile->ext2_buf) freetpu_buffer_free(p.w_tile->ext2_buf);
               delete p.w_tile;
             }
           }
-          if (p.in_buf) ob_buffer_free(p.in_buf);
-          if (p.out_buf) ob_buffer_free(p.out_buf);
+          if (p.in_buf) freetpu_buffer_free(p.in_buf);
+          if (p.out_buf) freetpu_buffer_free(p.out_buf);
           p = PendingSwigluChunk{};
           ring_head = (ring_head + 1u) % ring_depth;
           ring_count -= 1u;
@@ -5723,7 +5723,7 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
 
       auto make_graph_desc = [&](uint32_t hw_h, uint32_t d_gate, uint32_t d_up,
                                  uint32_t d_mul, uint32_t d_down, float s_gate) {
-        ob_swiglu_int8_desc_t gd{};
+        freetpu_swiglu_int8_desc_t gd{};
         gd.m_dim = ms.hw_m;
         gd.k_dim = K;
         gd.h_dim = hw_h;
@@ -5740,10 +5740,10 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
         return gd;
       };
 
-      auto drain_one_harvested = [&](ob_status_t wst, const ob_invoke_stats_t& istats) -> ob_status_t {
+      auto drain_one_harvested = [&](freetpu_status_t wst, const freetpu_invoke_stats_t& istats) -> freetpu_status_t {
         PendingSwigluChunk& p = ring[ring_head];
-        ob_status_t rst = OB_OK;
-        if (wst == OB_OK) {
+        freetpu_status_t rst = FREETPU_OK;
+        if (wst == FREETPU_OK) {
           total_hw_us += istats.hw_execution_us;
           chained_hw_us += istats.hw_execution_us;
           if (!ctx->mock_mode) {
@@ -5751,8 +5751,8 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
             const uint64_t td0 = prof_on ? ob::monotonic_now_ns() : 0u;
             rst = ob::buffer_sync_begin_read(p.out_buf);
             if (prof_on) ctx->prof.dma_sync_ns += (ob::monotonic_now_ns() - td0);
-            if (rst == OB_OK) {
-              const int8_t* raw_out = static_cast<const int8_t*>(ob_buffer_data(p.out_buf));
+            if (rst == FREETPU_OK) {
+              const int8_t* raw_out = static_cast<const int8_t*>(freetpu_buffer_data(p.out_buf));
               bool read_active = true;
               for (uint32_t retry = 0u; retry < 4u && eff_d_down < (1u << 23); ++retry) {
                 const uint64_t tsat0 = prof_on ? ob::monotonic_now_ns() : 0u;
@@ -5764,37 +5764,37 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
                 rst = ob::buffer_sync_end_read(p.out_buf);
                 if (prof_on) ctx->prof.dma_sync_ns += (ob::monotonic_now_ns() - tde0);
                 read_active = false;
-                if (rst != OB_OK) break;
+                if (rst != FREETPU_OK) break;
 
                 ctx->prof.sat_retries += 1u;
                 eff_d_down <<= 1u;
                 const uint64_t rkey = ob::hash_swiglu_graph_key(
                     ms.hw_m, K, p.hw_h, N, p.d_gate, p.d_up, p.d_mul, eff_d_down,
                     p.s_gate, p.slot % param_swap_slots, ctx->freetile_enabled);
-                ob_swiglu_int8_desc_t rdesc =
+                freetpu_swiglu_int8_desc_t rdesc =
                     make_graph_desc(p.hw_h, p.d_gate, p.d_up, p.d_mul, eff_d_down, p.s_gate);
                 const uint64_t trs0 = prof_on ? ob::monotonic_now_ns() : 0u;
                 ob::CachedGraph* rentry = nullptr;
                 bool rhit = false;
                 rst = ob::acquire_swiglu_entry(ctx, rdesc, rkey, &rentry, &rhit);
-                if (rst != OB_OK) break;
-                if (rentry && rentry->emitted_by_freetile) agg_flags |= OB_STAT_FLAG_FREETILE;
+                if (rst != FREETPU_OK) break;
+                if (rentry && rentry->emitted_by_freetile) agg_flags |= FREETPU_STAT_FLAG_FREETILE;
                 if (rhit) total_hits += 1u;
-                ob_exec_handle_t rh = 0u;
+                freetpu_exec_handle_t rh = 0u;
                 rst = ob::device_submit_execute_async(
                     ctx, rentry, &p.in_buf, 1u, &p.out_buf, 1u, &rh, p.w_tile->ext2_buf);
                 if (prof_on) ctx->prof.submit_ns += (ob::monotonic_now_ns() - trs0);
-                if (rst != OB_OK) {
+                if (rst != FREETPU_OK) {
                   ob::release_tile_entry(ctx, rentry);
                   break;
                 }
                 total_tiles += 1u;
                 chained_chunks += 1u;
-                ob_invoke_stats_t rstats{};
+                freetpu_invoke_stats_t rstats{};
                 const uint64_t trw0 = prof_on ? ob::monotonic_now_ns() : 0u;
                 rst = ob::device_wait_handle(ctx, rh, ctx->cfg.timeout_ms, &rstats);
                 if (prof_on) ctx->prof.wait_ns += (ob::monotonic_now_ns() - trw0);
-                if (rst != OB_OK) {
+                if (rst != FREETPU_OK) {
                   ob::detach_timed_out_buffers_locked(ctx, rh, p.w_tile, p.in_buf, p.out_buf);
                   break;
                 }
@@ -5804,11 +5804,11 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
                 const uint64_t tdr0 = prof_on ? ob::monotonic_now_ns() : 0u;
                 rst = ob::buffer_sync_begin_read(p.out_buf);
                 if (prof_on) ctx->prof.dma_sync_ns += (ob::monotonic_now_ns() - tdr0);
-                if (rst != OB_OK) break;
-                raw_out = static_cast<const int8_t*>(ob_buffer_data(p.out_buf));
+                if (rst != FREETPU_OK) break;
+                raw_out = static_cast<const int8_t*>(freetpu_buffer_data(p.out_buf));
                 read_active = true;
               }
-              if (rst == OB_OK && read_active) {
+              if (rst == FREETPU_OK && read_active) {
                 const uint64_t tsatf0 = prof_on ? ob::monotonic_now_ns() : 0u;
                 const bool still_sat = ob::tile_output_is_saturated_impl(raw_out, ms.tm, N, N);
                 if (prof_on) ctx->prof.dequant_ns += (ob::monotonic_now_ns() - tsatf0);
@@ -5844,9 +5844,9 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
               }
               if (read_active) {
                 const uint64_t td1 = prof_on ? ob::monotonic_now_ns() : 0u;
-                ob_status_t est = ob::buffer_sync_end_read(p.out_buf);
+                freetpu_status_t est = ob::buffer_sync_end_read(p.out_buf);
                 if (prof_on) ctx->prof.dma_sync_ns += (ob::monotonic_now_ns() - td1);
-                if (rst == OB_OK) rst = est;
+                if (rst == FREETPU_OK) rst = est;
               }
             }
           }
@@ -5856,38 +5856,38 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
         if (p.w_tile) {
           if (p.w_tile->in_use > 0u) p.w_tile->in_use -= 1u;
           if (!p.w_tile->in_cache && p.w_tile->in_use == 0u) {
-            if (p.w_tile->ext2_buf) ob_buffer_free(p.w_tile->ext2_buf);
+            if (p.w_tile->ext2_buf) freetpu_buffer_free(p.w_tile->ext2_buf);
             delete p.w_tile;
           }
         }
-        if (p.in_buf) ob_buffer_free(p.in_buf);
-        if (p.out_buf) ob_buffer_free(p.out_buf);
+        if (p.in_buf) freetpu_buffer_free(p.in_buf);
+        if (p.out_buf) freetpu_buffer_free(p.out_buf);
         p = PendingSwigluChunk{};
         ring_head = (ring_head + 1u) % ring_depth;
         ring_count -= 1u;
-        return (wst != OB_OK) ? wst : rst;
+        return (wst != FREETPU_OK) ? wst : rst;
       };
 
-      auto drain_one = [&]() -> ob_status_t {
+      auto drain_one = [&]() -> freetpu_status_t {
         PendingSwigluChunk& p = ring[ring_head];
-        ob_invoke_stats_t istats{};
+        freetpu_invoke_stats_t istats{};
         const uint64_t tw0 = prof_on ? ob::monotonic_now_ns() : 0u;
-        ob_status_t wst = ob::device_wait_handle(ctx, p.handle, ctx->cfg.timeout_ms, &istats);
+        freetpu_status_t wst = ob::device_wait_handle(ctx, p.handle, ctx->cfg.timeout_ms, &istats);
         if (prof_on) ctx->prof.wait_ns += (ob::monotonic_now_ns() - tw0);
         return drain_one_harvested(wst, istats);
       };
 
-      auto try_drain_ready = [&]() -> ob_status_t {
+      auto try_drain_ready = [&]() -> freetpu_status_t {
         while (ring_count >= 2u) {
-          ob_status_t wst = OB_OK;
-          ob_invoke_stats_t istats{};
+          freetpu_status_t wst = FREETPU_OK;
+          freetpu_invoke_stats_t istats{};
           if (!ob::device_try_wait_handle(ctx, ring[ring_head].handle, &wst, &istats)) {
             break;
           }
-          ob_status_t dst = drain_one_harvested(wst, istats);
-          if (dst != OB_OK) return dst;
+          freetpu_status_t dst = drain_one_harvested(wst, istats);
+          if (dst != FREETPU_OK) return dst;
         }
-        return OB_OK;
+        return FREETPU_OK;
       };
 
       const float slice_rms_aq = static_cast<float>(max_row_rms / static_cast<double>(s_a));
@@ -6121,7 +6121,7 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
               sum_row_max_wg / static_cast<double>(std::max<uint32_t>(1u, th));
           if (max_wg > 0.0f && static_cast<double>(max_wg) > 16.0 * std::max(mean_row_max_wg, 1e-12)) {
             bool sentinel_ok = false;
-            if (ob::weight_cache_prepare_space_locked(ctx, 0u, ring_count, drain_one, &sentinel_ok) == OB_OK &&
+            if (ob::weight_cache_prepare_space_locked(ctx, 0u, ring_count, drain_one, &sentinel_ok) == FREETPU_OK &&
                 sentinel_ok) {
               ob::CachedWeightTile* sentinel = new (std::nothrow) ob::CachedWeightTile();
               if (sentinel) {
@@ -6184,9 +6184,9 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
           // correlated inputs route cleanly to M7A fallback with exact per-row algebraic centering.
           if ((l2_g_max > 0.0f && dc_g_max > 5.5f * l2_g_max) ||
               (l2_u_max > 0.0f && dc_u_max > 5.5f * l2_u_max) ||
-              (down_qt == OB_QUANT_Q4_K && l2_d_max > 0.0f && dc_d_max > 5.5f * l2_d_max)) {
+              (down_qt == FREETPU_QUANT_Q4_K && l2_d_max > 0.0f && dc_d_max > 5.5f * l2_d_max)) {
             bool sentinel_ok = false;
-            if (ob::weight_cache_prepare_space_locked(ctx, 0u, ring_count, drain_one, &sentinel_ok) == OB_OK &&
+            if (ob::weight_cache_prepare_space_locked(ctx, 0u, ring_count, drain_one, &sentinel_ok) == FREETPU_OK &&
                 sentinel_ok) {
               ob::CachedWeightTile* sentinel = new (std::nothrow) ob::CachedWeightTile();
               if (sentinel) {
@@ -6213,7 +6213,7 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
                   dc_g_max, dc_u_max, l1_g_max, linf_g_max, l1_u_max, linf_u_max,
                   &d_gate, &d_up, &d_mul, &d_down, &s_gate_cand)) {
             bool norms_ok = false;
-            if (ob::weight_cache_prepare_space_locked(ctx, 0u, ring_count, drain_one, &norms_ok) == OB_OK &&
+            if (ob::weight_cache_prepare_space_locked(ctx, 0u, ring_count, drain_one, &norms_ok) == FREETPU_OK &&
                 norms_ok) {
               ob::CachedWeightTile* norms_tile = new (std::nothrow) ob::CachedWeightTile();
               if (norms_tile) {
@@ -6249,9 +6249,9 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
           const size_t ext2_sz = ob::pack_ext2_size_for_swiglu(ms.hw_m, K, hw_h, N);
           bool cacheable = false;
           const size_t ext2_slab_bytes = ob::buffer_slab_size(ext2_sz);
-          ob_status_t pst = ob::weight_cache_prepare_space_locked(
+          freetpu_status_t pst = ob::weight_cache_prepare_space_locked(
               ctx, ext2_slab_bytes, ring_count, drain_one, &cacheable);
-          if (pst != OB_OK) {
+          if (pst != FREETPU_OK) {
             drain_all_cleanup();
             return pst;
           }
@@ -6260,14 +6260,14 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
             break;
           }
 
-          ob_buffer* wbuf = nullptr;
-          ob_status_t wst = ob_buffer_alloc(
-              ctx, ext2_sz, OB_BUF_BIDIRECTIONAL | OB_BUF_NO_POOL, &wbuf);
-          if (wst == OB_OK) {
+          freetpu_buffer* wbuf = nullptr;
+          freetpu_status_t wst = freetpu_buffer_alloc(
+              ctx, ext2_sz, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_NO_POOL, &wbuf);
+          if (wst == FREETPU_OK) {
             wst = ob::buffer_sync_begin_write(wbuf);
-            if (wst == OB_OK) {
+            if (wst == FREETPU_OK) {
               ob::pack_ext2_for_swiglu_into(
-                  static_cast<uint8_t*>(ob_buffer_data(wbuf)),
+                  static_cast<uint8_t*>(freetpu_buffer_data(wbuf)),
                   ms.hw_m, K, hw_h, N,
                   wg_q.data(), nullptr,
                   wu_q.data(), nullptr,
@@ -6277,17 +6277,17 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
             }
           }
           if (prof_on) ctx->prof.weight_pack_ns += (ob::monotonic_now_ns() - tp0);
-          if (wst != OB_OK) {
-            if (wbuf) ob_buffer_free(wbuf);
+          if (wst != FREETPU_OK) {
+            if (wbuf) freetpu_buffer_free(wbuf);
             drain_all_cleanup();
             return wst;
           }
           ctx->weight_pack_count += 1u;
           w_tile = new (std::nothrow) ob::CachedWeightTile();
           if (!w_tile) {
-            ob_buffer_free(wbuf);
+            freetpu_buffer_free(wbuf);
             drain_all_cleanup();
-            return OB_ERR_NO_MEMORY;
+            return FREETPU_ERR_NO_MEMORY;
           }
           w_tile->key = wh;
           w_tile->hw_k = K;
@@ -6333,8 +6333,8 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
         }
 
         if (ring_count >= ring_depth) {
-          ob_status_t dst = drain_one();
-          if (dst != OB_OK) {
+          freetpu_status_t dst = drain_one();
+          if (dst != FREETPU_OK) {
             pinned_w.reset();
             drain_all_cleanup();
             return dst;
@@ -6350,32 +6350,32 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
         const uint64_t gkey = ob::hash_swiglu_graph_key(
             ms.hw_m, K, hw_h, N, d_gate, d_up, d_mul, d_down,
             s_gate, slot % param_swap_slots, ctx->freetile_enabled);
-        ob_swiglu_int8_desc_t gd = make_graph_desc(hw_h, d_gate, d_up, d_mul, d_down, s_gate);
+        freetpu_swiglu_int8_desc_t gd = make_graph_desc(hw_h, d_gate, d_up, d_mul, d_down, s_gate);
 
         const uint64_t ts0 = prof_on ? ob::monotonic_now_ns() : 0u;
         ob::CachedGraph* entry = nullptr;
         bool was_hit = false;
-        ob_status_t gst = ob::acquire_swiglu_entry(ctx, gd, gkey, &entry, &was_hit);
-        if (gst != OB_OK) {
+        freetpu_status_t gst = ob::acquire_swiglu_entry(ctx, gd, gkey, &entry, &was_hit);
+        if (gst != FREETPU_OK) {
           pinned_w.reset();
           drain_all_cleanup();
           return gst;
         }
-        agg_flags |= OB_STAT_FLAG_EMITTER_USED;
-        if (entry && entry->emitted_by_freetile) agg_flags |= OB_STAT_FLAG_FREETILE;
+        agg_flags |= FREETPU_STAT_FLAG_EMITTER_USED;
+        if (entry && entry->emitted_by_freetile) agg_flags |= FREETPU_STAT_FLAG_FREETILE;
         if (was_hit) total_hits += 1u;
 
-        ob_buffer* out_buf = nullptr;
+        freetpu_buffer* out_buf = nullptr;
         const size_t out_alloc = static_cast<size_t>(ms.hw_m) * N;
-        ob_status_t bst = ob::ensure_pipeline_buf_tiered(
+        freetpu_status_t bst = ob::ensure_pipeline_buf_tiered(
             ctx, &ctx->gemm_out_bufs_4k[slot], &ctx->gemm_out_bufs[slot], out_alloc, &out_buf);
-        ob_exec_handle_t exec_h = 0u;
-        if (bst == OB_OK) {
+        freetpu_exec_handle_t exec_h = 0u;
+        if (bst == FREETPU_OK) {
           bst = ob::device_submit_execute_async(
               ctx, entry, &shared_in_buf, 1u, &out_buf, 1u, &exec_h, w_tile->ext2_buf);
         }
         if (prof_on) ctx->prof.submit_ns += (ob::monotonic_now_ns() - ts0);
-        if (bst != OB_OK) {
+        if (bst != FREETPU_OK) {
           ob::release_tile_entry(ctx, entry);
           pinned_w.reset();
           drain_all_cleanup();
@@ -6402,8 +6402,8 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
         ring_count += 1u;
 
         if (!ctx->mock_mode) {
-          ob_status_t od_st = try_drain_ready();
-          if (od_st != OB_OK) {
+          freetpu_status_t od_st = try_drain_ready();
+          if (od_st != FREETPU_OK) {
             drain_all_cleanup();
             return od_st;
           }
@@ -6414,8 +6414,8 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
         drain_all_cleanup();
       } else {
         while (ring_count > 0u) {
-          ob_status_t dst = drain_one();
-          if (dst != OB_OK) {
+          freetpu_status_t dst = drain_one();
+          if (dst != FREETPU_OK) {
             drain_all_cleanup();
             return dst;
           }
@@ -6431,16 +6431,16 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
     }
 
     if (slice_rejected) {
-      ob_invoke_stats_t fb{};
+      freetpu_invoke_stats_t fb{};
       const uint64_t fbt0 = ob::monotonic_now_ns();
-      ob_status_t st = run_swiglu_m7a_fallback(ctx, a_slice, desc, ms.tm, c_slice, &fb);
+      freetpu_status_t st = run_swiglu_m7a_fallback(ctx, a_slice, desc, ms.tm, c_slice, &fb);
       fb_wall_ns += (ob::monotonic_now_ns() - fbt0);
-      if (st != OB_OK) return st;
+      if (st != FREETPU_OK) return st;
       total_hw_us += fb.hw_execution_us;
       total_tiles += fb.tiles_dispatched;
       total_hits += fb.cache_hits;
       agg_flags |= fb.flags;
-      if ((fb.flags & OB_STAT_FLAG_EMITTER_USED) != 0u) {
+      if ((fb.flags & FREETPU_STAT_FLAG_EMITTER_USED) != 0u) {
         fb_slices += 1u;
       }
     }
@@ -6470,12 +6470,12 @@ ob_status_t ob_gemm_swiglu_f32_quant(ob_context_t* ctx,
     out_stats->tiles_dispatched = total_tiles;
     out_stats->cache_hits = total_hits;
     out_stats->flags = agg_flags;
-    if (total_hits > 0u) out_stats->flags |= OB_STAT_FLAG_CACHE_HIT;
+    if (total_hits > 0u) out_stats->flags |= FREETPU_STAT_FLAG_CACHE_HIT;
   }
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-static ob_status_t acquire_w8a16_pt_weight_tile_locked(ob_context* ctx,
+static freetpu_status_t acquire_w8a16_pt_weight_tile_locked(freetpu_context* ctx,
                                                        const int8_t* w_nk,
                                                        uint32_t k_dim,
                                                        uint32_t n_dim,
@@ -6492,39 +6492,39 @@ static ob_status_t acquire_w8a16_pt_weight_tile_locked(ob_context* ctx,
   ob::CachedWeightTile* w_tile = ob::weight_cache_find_locked(ctx, wh);
   if (w_tile) {
     *out_tile = w_tile;
-    return OB_OK;
+    return FREETPU_OK;
   }
 
   const size_t ext2_sz = ob::pack_w8a16_ext2_size(n_dim, k_dim);
   bool cacheable = false;
   uint32_t zero_inflight = 0u;
-  auto noop_drain = [&]() -> ob_status_t { return OB_OK; };
-  ob_status_t st = ob::weight_cache_prepare_space_locked(
+  auto noop_drain = [&]() -> freetpu_status_t { return FREETPU_OK; };
+  freetpu_status_t st = ob::weight_cache_prepare_space_locked(
       ctx, ob::buffer_slab_size(ext2_sz), zero_inflight, noop_drain, &cacheable);
-  if (st != OB_OK) {
+  if (st != FREETPU_OK) {
     return st;
   }
   const bool prof_on = ctx->profile_enabled;
   const uint64_t tp0 = prof_on ? ob::monotonic_now_ns() : 0u;
-  ob_buffer* wbuf = nullptr;
-  st = ob_buffer_alloc(ctx, ext2_sz, OB_BUF_BIDIRECTIONAL | OB_BUF_NO_POOL, &wbuf);
-  if (st == OB_OK) {
+  freetpu_buffer* wbuf = nullptr;
+  st = freetpu_buffer_alloc(ctx, ext2_sz, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_NO_POOL, &wbuf);
+  if (st == FREETPU_OK) {
     st = ob::buffer_sync_begin_write(wbuf);
-    if (st == OB_OK) {
-      ob::pack_w8a16_ext2_into(static_cast<uint8_t*>(ob_buffer_data(wbuf)), n_dim, k_dim, w_nk);
+    if (st == FREETPU_OK) {
+      ob::pack_w8a16_ext2_into(static_cast<uint8_t*>(freetpu_buffer_data(wbuf)), n_dim, k_dim, w_nk);
       st = ob::buffer_sync_end_write(wbuf);
     }
   }
-  if (st != OB_OK) {
-    if (wbuf) ob_buffer_free(wbuf);
+  if (st != FREETPU_OK) {
+    if (wbuf) freetpu_buffer_free(wbuf);
     return st;
   }
   if (prof_on) ctx->prof.weight_pack_ns += (ob::monotonic_now_ns() - tp0);
   ctx->weight_pack_count += 1u;
   w_tile = new (std::nothrow) ob::CachedWeightTile();
   if (!w_tile) {
-    ob_buffer_free(wbuf);
-    return OB_ERR_NO_MEMORY;
+    freetpu_buffer_free(wbuf);
+    return FREETPU_ERR_NO_MEMORY;
   }
   w_tile->key = wh;
   w_tile->scale_d = 1u;
@@ -6538,22 +6538,22 @@ static ob_status_t acquire_w8a16_pt_weight_tile_locked(ob_context* ctx,
     w_tile->in_cache = false;
   }
   *out_tile = w_tile;
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t ob_gemm_matmul_f32_w8a16_tile(ob_context_t* ctx,
+freetpu_status_t freetpu_gemm_matmul_f32_w8a16_tile(freetpu_context_t* ctx,
                                           const float* a_k,
                                           const int8_t* w_nk,
                                           const float* sb_n,
                                           uint32_t k_dim,
                                           uint32_t n_dim,
                                           float* c_n,
-                                          ob_invoke_stats_t* out_stats) {
+                                          freetpu_invoke_stats_t* out_stats) {
   if (!ctx || !a_k || !w_nk || !sb_n || !c_n) {
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
   if (!ob::is_w8a16_pt_1x_shape(1u, k_dim, n_dim)) {
-    return OB_ERR_UNSUPPORTED;
+    return FREETPU_ERR_UNSUPPORTED;
   }
 
   const uint64_t t0_ns = ob::monotonic_now_ns();
@@ -6587,79 +6587,79 @@ ob_status_t ob_gemm_matmul_f32_w8a16_tile(ob_context_t* ctx,
       std::memset(out_stats, 0, sizeof(*out_stats));
       out_stats->wall_time_us = (ob::monotonic_now_ns() - t0_ns) / 1000ULL;
       out_stats->tiles_dispatched = 0u;
-      if (ctx->mock_mode) out_stats->flags |= OB_STAT_FLAG_MOCK;
-      out_stats->flags |= OB_STAT_FLAG_CPU_FALLBACK;
+      if (ctx->mock_mode) out_stats->flags |= FREETPU_STAT_FLAG_MOCK;
+      out_stats->flags |= FREETPU_STAT_FLAG_CPU_FALLBACK;
     }
-    return OB_OK;
+    return FREETPU_OK;
   }
 
   // Acquire cached Probe-A weight-agnostic 7-chunk PT W8A16(FP16) (scale=1.0f) graph
   ob::CachedGraph* entry = nullptr;
   bool was_hit = false;
-  ob_status_t st = ob::acquire_w8a16_pt_1x_entry(ctx, k_dim, n_dim, 1.0f, 0u, &entry, &was_hit);
-  if (st != OB_OK) return st;
+  freetpu_status_t st = ob::acquire_w8a16_pt_1x_entry(ctx, k_dim, n_dim, 1.0f, 0u, &entry, &was_hit);
+  if (st != FREETPU_OK) return st;
   const bool entry_freetile = (entry && entry->emitted_by_freetile);
 
   ob::CachedWeightTile* w_tile = nullptr;
   st = acquire_w8a16_pt_weight_tile_locked(ctx, w_nk, k_dim, n_dim, &w_tile);
-  if (st != OB_OK) {
+  if (st != FREETPU_OK) {
     ob::release_tile_entry(ctx, entry);
     return st;
   }
 
   ob::PinnedWeightTile pinned_w(w_tile);
-  ob_buffer* in_buf = nullptr;
-  ob_buffer* out_buf = nullptr;
+  freetpu_buffer* in_buf = nullptr;
+  freetpu_buffer* out_buf = nullptr;
   st = ob::ensure_pipeline_buf_tiered(
       ctx, &ctx->gemm_in_bufs_4k[0], &ctx->gemm_in_bufs[0],
       static_cast<size_t>(k_dim) * sizeof(float), &in_buf);
-  if (st == OB_OK) {
+  if (st == FREETPU_OK) {
     st = ob::ensure_pipeline_buf_tiered(
         ctx, &ctx->gemm_out_bufs_4k[0], &ctx->gemm_out_bufs[0],
         static_cast<size_t>(n_dim) * sizeof(float), &out_buf);
   }
-  if (st == OB_OK) {
-    st = ob_buffer_write(in_buf, in_f32.data(), static_cast<size_t>(k_dim) * sizeof(float), 0u);
+  if (st == FREETPU_OK) {
+    st = freetpu_buffer_write(in_buf, in_f32.data(), static_cast<size_t>(k_dim) * sizeof(float), 0u);
   }
-  ob_exec_handle_t exec_h = 0u;
-  if (st == OB_OK) {
+  freetpu_exec_handle_t exec_h = 0u;
+  if (st == FREETPU_OK) {
     st = ob::device_submit_execute_async(
         ctx, entry, &in_buf, 1u, &out_buf, 1u, &exec_h, w_tile->ext2_buf);
   }
-  if (st != OB_OK) {
+  if (st != FREETPU_OK) {
     ob::release_tile_entry(ctx, entry);
     return st;
   }
 
   ob::buffer_retain(in_buf);
   ob::buffer_retain(out_buf);
-  ob_invoke_stats_t istats {};
+  freetpu_invoke_stats_t istats {};
   st = ob::device_wait_handle(ctx, exec_h, ctx->cfg.timeout_ms, &istats);
-  if (st != OB_OK) {
+  if (st != FREETPU_OK) {
     ob::detach_timed_out_buffers_locked(ctx, exec_h, w_tile, in_buf, out_buf);
   } else {
     st = ob::buffer_sync_begin_read(out_buf);
-    if (st == OB_OK) {
-      const float* y_raw = static_cast<const float*>(ob_buffer_data(out_buf));
+    if (st == FREETPU_OK) {
+      const float* y_raw = static_cast<const float*>(freetpu_buffer_data(out_buf));
       ob::w8a16_pt_epilogue_f32(c_n, y_raw, sb_n, n_dim, prescale_inv, true);
       st = ob::buffer_sync_end_read(out_buf);
     }
   }
-  ob_buffer_free(in_buf);
-  ob_buffer_free(out_buf);
-  if (st == OB_OK && out_stats) {
+  freetpu_buffer_free(in_buf);
+  freetpu_buffer_free(out_buf);
+  if (st == FREETPU_OK && out_stats) {
     *out_stats = istats;
     out_stats->wall_time_us = (ob::monotonic_now_ns() - t0_ns) / 1000ULL;
     out_stats->tiles_dispatched = 1u;
     out_stats->cache_hits = was_hit ? 1u : 0u;
-    out_stats->flags |= OB_STAT_FLAG_EMITTER_USED;
-    if (entry_freetile) out_stats->flags |= OB_STAT_FLAG_FREETILE;
-    if (was_hit) out_stats->flags |= OB_STAT_FLAG_CACHE_HIT;
+    out_stats->flags |= FREETPU_STAT_FLAG_EMITTER_USED;
+    if (entry_freetile) out_stats->flags |= FREETPU_STAT_FLAG_FREETILE;
+    if (was_hit) out_stats->flags |= FREETPU_STAT_FLAG_CACHE_HIT;
   }
   return st;
 }
 
-ob_status_t ob_gemm_matmul_f32_w8a16_dmabuf(ob_context_t* ctx,
+freetpu_status_t freetpu_gemm_matmul_f32_w8a16_dmabuf(freetpu_context_t* ctx,
                                             uint64_t in_iova,
                                             size_t in_bytes,
                                             const int8_t* w_nk,
@@ -6667,33 +6667,33 @@ ob_status_t ob_gemm_matmul_f32_w8a16_dmabuf(ob_context_t* ctx,
                                             uint32_t n_dim,
                                             uint64_t out_iova,
                                             size_t out_bytes,
-                                            ob_invoke_stats_t* out_stats) {
+                                            freetpu_invoke_stats_t* out_stats) {
   if (!ctx || !w_nk || in_iova == 0u || out_iova == 0u || in_iova == out_iova) {
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
   if (!ob::is_w8a16_pt_1x_shape(1u, k_dim, n_dim)) {
-    return OB_ERR_UNSUPPORTED;
+    return FREETPU_ERR_UNSUPPORTED;
   }
   const size_t min_in_bytes = static_cast<size_t>(k_dim) * sizeof(float);
   const size_t min_out_bytes = static_cast<size_t>(n_dim) * sizeof(float);
   if (in_bytes < min_in_bytes || out_bytes < min_out_bytes) {
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
 
-  ob_buffer* in_buf = nullptr;
-  ob_buffer* out_buf = nullptr;
+  freetpu_buffer* in_buf = nullptr;
+  freetpu_buffer* out_buf = nullptr;
   {
     std::lock_guard<std::mutex> plk(ctx->pool_mu);
     auto it_in = ctx->ext_dmabuf_maps.find(in_iova);
     auto it_out = ctx->ext_dmabuf_maps.find(out_iova);
     if (it_in == ctx->ext_dmabuf_maps.end() || it_out == ctx->ext_dmabuf_maps.end() ||
         !it_in->second.buf || !it_out->second.buf) {
-      ob::set_last_error(ctx, "ob_gemm_matmul_f32_w8a16_dmabuf: IOVA not mapped via ob_dmabuf_map");
-      return OB_ERR_NOT_FOUND;
+      ob::set_last_error(ctx, "freetpu_gemm_matmul_f32_w8a16_dmabuf: IOVA not mapped via freetpu_dmabuf_map");
+      return FREETPU_ERR_NOT_FOUND;
     }
     if (in_bytes > it_in->second.size || out_bytes > it_out->second.size) {
-      ob::set_last_error(ctx, "ob_gemm_matmul_f32_w8a16_dmabuf: tensor bytes exceed mapped DMA-BUF");
-      return OB_ERR_INVALID_ARG;
+      ob::set_last_error(ctx, "freetpu_gemm_matmul_f32_w8a16_dmabuf: tensor bytes exceed mapped DMA-BUF");
+      return FREETPU_ERR_INVALID_ARG;
     }
     in_buf = it_in->second.buf;
     out_buf = it_out->second.buf;
@@ -6705,63 +6705,63 @@ ob_status_t ob_gemm_matmul_f32_w8a16_dmabuf(ob_context_t* ctx,
   std::lock_guard<std::mutex> lk(ctx->gemm_mu);
 
   if (ctx->mock_mode || !ctx->builtin_emitter_active || ctx->builtin_dive_interp.empty()) {
-    ob_buffer_free(in_buf);
-    ob_buffer_free(out_buf);
+    freetpu_buffer_free(in_buf);
+    freetpu_buffer_free(out_buf);
     if (out_stats) {
       std::memset(out_stats, 0, sizeof(*out_stats));
       out_stats->wall_time_us = (ob::monotonic_now_ns() - t0_ns) / 1000ULL;
       out_stats->tiles_dispatched = 0u;
-      if (ctx->mock_mode) out_stats->flags |= OB_STAT_FLAG_MOCK;
-      out_stats->flags |= OB_STAT_FLAG_CPU_FALLBACK;
+      if (ctx->mock_mode) out_stats->flags |= FREETPU_STAT_FLAG_MOCK;
+      out_stats->flags |= FREETPU_STAT_FLAG_CPU_FALLBACK;
     }
-    return OB_OK;
+    return FREETPU_OK;
   }
 
   ob::CachedGraph* entry = nullptr;
   bool was_hit = false;
-  ob_status_t st = ob::acquire_w8a16_pt_1x_entry(ctx, k_dim, n_dim, 1.0f, 0u, &entry, &was_hit);
-  if (st != OB_OK) {
-    ob_buffer_free(in_buf);
-    ob_buffer_free(out_buf);
+  freetpu_status_t st = ob::acquire_w8a16_pt_1x_entry(ctx, k_dim, n_dim, 1.0f, 0u, &entry, &was_hit);
+  if (st != FREETPU_OK) {
+    freetpu_buffer_free(in_buf);
+    freetpu_buffer_free(out_buf);
     return st;
   }
   const bool entry_freetile = (entry && entry->emitted_by_freetile);
 
   ob::CachedWeightTile* w_tile = nullptr;
   st = acquire_w8a16_pt_weight_tile_locked(ctx, w_nk, k_dim, n_dim, &w_tile);
-  if (st != OB_OK) {
+  if (st != FREETPU_OK) {
     ob::release_tile_entry(ctx, entry);
-    ob_buffer_free(in_buf);
-    ob_buffer_free(out_buf);
+    freetpu_buffer_free(in_buf);
+    freetpu_buffer_free(out_buf);
     return st;
   }
 
   ob::PinnedWeightTile pinned_w(w_tile);
-  ob_exec_handle_t exec_h = 0u;
+  freetpu_exec_handle_t exec_h = 0u;
   st = ob::device_submit_execute_async(
       ctx, entry, &in_buf, 1u, &out_buf, 1u, &exec_h, w_tile->ext2_buf);
-  if (st != OB_OK) {
+  if (st != FREETPU_OK) {
     ob::release_tile_entry(ctx, entry);
-    ob_buffer_free(in_buf);
-    ob_buffer_free(out_buf);
+    freetpu_buffer_free(in_buf);
+    freetpu_buffer_free(out_buf);
     return st;
   }
 
-  ob_invoke_stats_t istats {};
+  freetpu_invoke_stats_t istats {};
   st = ob::device_wait_handle(ctx, exec_h, ctx->cfg.timeout_ms, &istats);
-  if (st != OB_OK) {
+  if (st != FREETPU_OK) {
     ob::detach_timed_out_buffers_locked(ctx, exec_h, w_tile, in_buf, out_buf);
   }
-  ob_buffer_free(in_buf);
-  ob_buffer_free(out_buf);
-  if (st == OB_OK && out_stats) {
+  freetpu_buffer_free(in_buf);
+  freetpu_buffer_free(out_buf);
+  if (st == FREETPU_OK && out_stats) {
     *out_stats = istats;
     out_stats->wall_time_us = (ob::monotonic_now_ns() - t0_ns) / 1000ULL;
     out_stats->tiles_dispatched = 1u;
     out_stats->cache_hits = was_hit ? 1u : 0u;
-    out_stats->flags |= OB_STAT_FLAG_EMITTER_USED;
-    if (entry_freetile) out_stats->flags |= OB_STAT_FLAG_FREETILE;
-    if (was_hit) out_stats->flags |= OB_STAT_FLAG_CACHE_HIT;
+    out_stats->flags |= FREETPU_STAT_FLAG_EMITTER_USED;
+    if (entry_freetile) out_stats->flags |= FREETPU_STAT_FLAG_FREETILE;
+    if (was_hit) out_stats->flags |= FREETPU_STAT_FLAG_CACHE_HIT;
   }
   return st;
 }

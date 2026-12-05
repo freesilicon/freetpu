@@ -128,5 +128,5 @@ Outputs in `--out-dir`:
   - Hosting public or multi-tenant production inference APIs on ephemeral Colab runtimes.
 - **When to Graduate to Track C (GCP Cloud TPU VMs / TRC)**:
   - Multi-chip TPU pod slices and `400+ GB/s` ICI collective networking.
-  - Uncontainerized kernel / `/dev/vfio/*` bare-metal driver work (`libopenbuenos` datacenter backend).
+  - Uncontainerized kernel / `/dev/vfio/*` bare-metal driver work (`libfreetpu` datacenter backend).
   - Persistent or public serving workloads.

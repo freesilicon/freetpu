@@ -22,7 +22,7 @@ overlay_backend() {
 
     mkdir -p "$SRC/ggml/src/ggml-edgetpu"
     cp "$ROOT/ggml-edgetpu.h" "$SRC/ggml/include/ggml-edgetpu.h"
-    cp "$ROOT/ggml-edgetpu.cpp" "$ROOT/openbuenos_shim.c" "$ROOT/CMakeLists.txt" "$SRC/ggml/src/ggml-edgetpu/"
+    cp "$ROOT/ggml-edgetpu.cpp" "$ROOT/freetpu_shim.c" "$ROOT/CMakeLists.txt" "$SRC/ggml/src/ggml-edgetpu/"
 
     if ! grep -q "GGML_EDGETPU" "$SRC/ggml/CMakeLists.txt"; then
         git -C "$SRC" apply "$ROOT/patches/llama-cpp-b12608-edgetpu.patch" || \
@@ -97,27 +97,27 @@ build_android() {
 
 build_linux_arm64() {
     local is_static="${STATIC_LINUX:-0}"
-    local ob_build="$OB/build/linux-arm64"
+    local freetpu_build="$OB/build/linux-arm64"
     local llama_build="$ROOT/build-linux-arm64"
     local openmp_opt="ON"
     local -a static_flags=()
     if [[ "$is_static" == "1" ]]; then
-        ob_build="$OB/build/linux-arm64-static"
+        freetpu_build="$OB/build/linux-arm64-static"
         llama_build="$ROOT/build-linux-arm64-static"
         openmp_opt="OFF"
         static_flags=(-DCMAKE_EXE_LINKER_FLAGS="-static")
         mkdir -p "$OB/build/linux-arm64"
     fi
 
-    echo "=== Building libfreetpu (${ob_build#$OB/}) ==="
-    "$CMAKE" -S "$OB" -B "$ob_build" -G Ninja \
+    echo "=== Building libfreetpu (${freetpu_build#$OB/}) ==="
+    "$CMAKE" -S "$OB" -B "$freetpu_build" -G Ninja \
         -DCMAKE_MAKE_PROGRAM="$NINJA" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
         ${static_flags[@]+"${static_flags[@]}"}
-    "$CMAKE" --build "$ob_build" -j"$JOBS"
+    "$CMAKE" --build "$freetpu_build" -j"$JOBS"
     if [[ "$is_static" == "1" ]]; then
-        cp "$ob_build/libfreetpu.a" "$OB/build/linux-arm64/libfreetpu.a"
+        cp "$freetpu_build/libfreetpu.a" "$OB/build/linux-arm64/libfreetpu.a"
     fi
 
     overlay_backend

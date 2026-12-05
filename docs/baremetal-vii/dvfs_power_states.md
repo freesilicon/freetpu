@@ -152,9 +152,9 @@ Lower values represent higher firmware scheduling priority (live `rango` test: `
 
 ---
 
-## 6. Clean-Room C++17 Wire Preset Table for `libopenbuenos` (`ob_device.cpp`)
+## 6. Clean-Room C++17 Wire Preset Table for `libfreetpu` (`freetpu_device.cpp`)
 
-Drop-in mapping for `OPENBUENOS_PERF_MODE` (`0..5`, **default `5`**) using the corrected `+0x1c..+0x20` layout (implemented in [`libopenbuenos/src/ob_device.cpp`](../../libopenbuenos/src/ob_device.cpp)):
+Drop-in mapping for `FREETPU_PERF_MODE` (`0..5`, **default `5`**) using the corrected `+0x1c..+0x20` layout (implemented in [`libfreetpu/src/freetpu_device.cpp`](../../libfreetpu/src/freetpu_device.cpp)):
 
 ```cpp
 struct ObPowerProfile {

@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-// Pixel Tensor G5 (buenos_a0) bare-metal EdgeTPU backend powered by libopenbuenos.
+// Pixel Tensor G5 (buenos_a0) bare-metal EdgeTPU backend powered by libfreetpu.
 
 GGML_BACKEND_API ggml_backend_t ggml_backend_edgetpu_init(void);
 
