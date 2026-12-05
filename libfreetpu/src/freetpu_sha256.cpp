@@ -1,4 +1,4 @@
-#include "ob_internal.h"
+#include "freetpu_internal.h"
 
 #include <cstring>
 #include <ctime>
@@ -12,7 +12,7 @@ uint64_t monotonic_now_ns() {
          static_cast<uint64_t>(ts.tv_nsec);
 }
 
-void set_last_error(ob_context* ctx, const std::string& msg) {
+void set_last_error(freetpu_context* ctx, const std::string& msg) {
   if (!ctx) return;
   std::lock_guard<std::mutex> lk(ctx->err_mu);
   ctx->last_error = msg;

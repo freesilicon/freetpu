@@ -221,58 +221,58 @@ bool run_uapi_probe(const char* dev_path, const char* dma_heap_path) {
 }
 #endif
 
-bool run_libopenbuenos_gemm(const char* dev_path,
+bool run_libfreetpu_gemm(const char* dev_path,
                             const char* dma_heap_path,
                             const char* dive_interp_path,
                             int perf_mode,
                             bool mock,
                             bool require_tpu_gemm) {
-  ob_config_t cfg = ob_config_default();
+  freetpu_config_t cfg = freetpu_config_default();
   cfg.mock_mode = mock ? 1 : 0;
   cfg.device_path = dev_path;
   cfg.dma_heap_path = dma_heap_path;
   cfg.max_inflight = 16u;
   if (perf_mode >= 0) cfg.perf_mode = static_cast<uint8_t>(perf_mode);
 
-  ob_context_t* ctx = nullptr;
-  ob_status_t st = ob_context_create(&cfg, &ctx);
-  if (st != OB_OK || !ctx) {
-    std::fprintf(stderr, "libopenbuenos: ob_context_create failed: %s\n",
-                 ob_status_string(st));
+  freetpu_context_t* ctx = nullptr;
+  freetpu_status_t st = freetpu_context_create(&cfg, &ctx);
+  if (st != FREETPU_OK || !ctx) {
+    std::fprintf(stderr, "libfreetpu: freetpu_context_create failed: %s\n",
+                 freetpu_status_string(st));
     return false;
   }
 
-  ob_buffer_t* buf = nullptr;
-  st = ob_buffer_alloc(ctx, 4096u, OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, &buf);
-  if (st != OB_OK || !buf) {
-    std::fprintf(stderr, "libopenbuenos: ob_buffer_alloc failed: %s (%s)\n",
-                 ob_status_string(st), ob_context_last_error(ctx));
-    ob_context_destroy(ctx);
+  freetpu_buffer_t* buf = nullptr;
+  st = freetpu_buffer_alloc(ctx, 4096u, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_ZERO_INIT, &buf);
+  if (st != FREETPU_OK || !buf) {
+    std::fprintf(stderr, "libfreetpu: freetpu_buffer_alloc failed: %s (%s)\n",
+                 freetpu_status_string(st), freetpu_context_last_error(ctx));
+    freetpu_context_destroy(ctx);
     return false;
   }
 
   const uint32_t tx_pat[4] = {0x11223344u, 0x55667788u, 0xCAFEBABEu, 0x0BADF00Du};
   uint32_t rx_pat[4] = {};
-  if (ob_buffer_write(buf, tx_pat, sizeof(tx_pat), 0u) != OB_OK ||
-      ob_buffer_read(buf, rx_pat, sizeof(rx_pat), 0u) != OB_OK ||
+  if (freetpu_buffer_write(buf, tx_pat, sizeof(tx_pat), 0u) != FREETPU_OK ||
+      freetpu_buffer_read(buf, rx_pat, sizeof(rx_pat), 0u) != FREETPU_OK ||
       std::memcmp(tx_pat, rx_pat, sizeof(tx_pat)) != 0) {
-    std::fprintf(stderr, "libopenbuenos: buffer write/read mismatch: %s\n",
-                 ob_context_last_error(ctx));
-    ob_buffer_free(buf);
-    ob_context_destroy(ctx);
+    std::fprintf(stderr, "libfreetpu: buffer write/read mismatch: %s\n",
+                 freetpu_context_last_error(ctx));
+    freetpu_buffer_free(buf);
+    freetpu_context_destroy(ctx);
     return false;
   }
-  const uint64_t buf_iova = ob_buffer_iova(buf);
-  ob_buffer_free(buf);
+  const uint64_t buf_iova = freetpu_buffer_iova(buf);
+  freetpu_buffer_free(buf);
 
   bool emitter_attached = false;
-  st = ob_gemm_register_builtin_emitter(ctx, dive_interp_path);
-  if (st == OB_OK) {
+  st = freetpu_gemm_register_builtin_emitter(ctx, dive_interp_path);
+  if (st == FREETPU_OK) {
     emitter_attached = true;
   } else if (require_tpu_gemm) {
-    std::fprintf(stderr, "libopenbuenos: builtin emitter required but unavailable: %s (%s)\n",
-                 ob_status_string(st), ob_context_last_error(ctx));
-    ob_context_destroy(ctx);
+    std::fprintf(stderr, "libfreetpu: builtin emitter required but unavailable: %s (%s)\n",
+                 freetpu_status_string(st), freetpu_context_last_error(ctx));
+    freetpu_context_destroy(ctx);
     return false;
   }
 
@@ -301,13 +301,13 @@ bool run_libopenbuenos_gemm(const char* dev_path,
     c_ref[n] = acc;
   }
 
-  ob_invoke_stats_t stats {};
-  st = ob_gemm_matmul_int8(ctx, a_mk.data(), b_nk.data(), bias_n.data(), c_out.data(),
+  freetpu_invoke_stats_t stats {};
+  st = freetpu_gemm_matmul_int8(ctx, a_mk.data(), b_nk.data(), bias_n.data(), c_out.data(),
                            M, K, N, 0, 0, &stats);
-  if (st != OB_OK) {
-    std::fprintf(stderr, "libopenbuenos: ob_gemm_matmul_int8 failed: %s (%s)\n",
-                 ob_status_string(st), ob_context_last_error(ctx));
-    ob_context_destroy(ctx);
+  if (st != FREETPU_OK) {
+    std::fprintf(stderr, "libfreetpu: freetpu_gemm_matmul_int8 failed: %s (%s)\n",
+                 freetpu_status_string(st), freetpu_context_last_error(ctx));
+    freetpu_context_destroy(ctx);
     return false;
   }
 
@@ -318,35 +318,35 @@ bool run_libopenbuenos_gemm(const char* dev_path,
     worst_err = std::max(worst_err, d);
   }
   if (worst_err != 0) {
-    std::fprintf(stderr, "libopenbuenos: GEMM mismatch worst_err=%lld\n",
+    std::fprintf(stderr, "libfreetpu: GEMM mismatch worst_err=%lld\n",
                  static_cast<long long>(worst_err));
-    ob_context_destroy(ctx);
+    freetpu_context_destroy(ctx);
     return false;
   }
 
-  const bool emitter_used = (stats.flags & OB_STAT_FLAG_EMITTER_USED) != 0u;
-  const bool freetile_used = (stats.flags & OB_STAT_FLAG_FREETILE) != 0u;
+  const bool emitter_used = (stats.flags & FREETPU_STAT_FLAG_EMITTER_USED) != 0u;
+  const bool freetile_used = (stats.flags & FREETPU_STAT_FLAG_FREETILE) != 0u;
   if (require_tpu_gemm && (!emitter_used || (!mock && stats.hw_execution_us == 0u))) {
-    std::fprintf(stderr, "libopenbuenos: TPU GEMM check failed (emitter_used=%d hw_us=%llu)\n",
+    std::fprintf(stderr, "libfreetpu: TPU GEMM check failed (emitter_used=%d hw_us=%llu)\n",
                  emitter_used ? 1 : 0,
                  static_cast<unsigned long long>(stats.hw_execution_us));
-    ob_context_destroy(ctx);
+    freetpu_context_destroy(ctx);
     return false;
   }
 
   std::printf("gemm_probe: PASS shape=1x64x64 mock=%d credits=%u buf_iova=0x%llx "
               "emitter=%s freetile=%d flags=0x%x hw_us=%llu wall_us=%llu worst_err=%lld\n",
-              ob_context_is_mock(ctx),
-              static_cast<unsigned>(ob_context_credit_size(ctx)),
+              freetpu_context_is_mock(ctx),
+              static_cast<unsigned>(freetpu_context_credit_size(ctx)),
               static_cast<unsigned long long>(buf_iova),
               emitter_attached ? (emitter_used ? "attached+used" : "attached") : "none(cpu_fallback)",
-              (ob_context_get_freetile(ctx) || freetile_used) ? 1 : 0,
+              (freetpu_context_get_freetile(ctx) || freetile_used) ? 1 : 0,
               static_cast<unsigned>(stats.flags),
               static_cast<unsigned long long>(stats.hw_execution_us),
               static_cast<unsigned long long>(stats.wall_time_us),
               static_cast<long long>(worst_err));
 
-  ob_context_destroy(ctx);
+  freetpu_context_destroy(ctx);
   return true;
 }
 
@@ -405,7 +405,7 @@ int main(int argc, char** argv) {
   }
 
   if (run_gemm) {
-    if (!run_libopenbuenos_gemm(dev_path, dma_heap_path, dive_interp_path,
+    if (!run_libfreetpu_gemm(dev_path, dma_heap_path, dive_interp_path,
                                 perf_mode, mock, require_tpu_gemm)) {
       return 1;
     }

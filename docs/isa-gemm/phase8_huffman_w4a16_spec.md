@@ -218,12 +218,12 @@ Verified **100% byte-exact** across all 6 compiled `W8A16` `.dgc0`s (`M ∈ {1, 
 
 ## 6. C++17 Integration Blueprint for Milestone 8B
 
-### 6.1 Recommended Architecture for `libopenbuenos` Milestone 8B
+### 6.1 Recommended Architecture for `libfreetpu` Milestone 8B
 
 1. **Do NOT implement Huffman or `W4A16` on `buenos_a0`:** Both are causally ruled out on shipping Pixel 10 silicon.
 2. **Keep Overlapped Multi-Threaded NEON `W8A8` as the Default Decode (`M=1`) Engine:** At `1x2048x2048`, `W8A8` achieves `163–168 us` (`25.0–25.8 GB/s` single-tile, `27.96 GB/s` ring-pipelined) vs `W8A16`'s `233 us` (`18.07 GB/s`, ~`1.40×` slower).
 3. **Add Optional 7-Chunk Per-Tensor `W8A16(FP16)` (`scale = 1.0`) + NEON Per-Channel Scale Epilogue** for two high-value workloads:
-   - **Outlier-Heavy Layers (`down_proj`, `lm_head`, Layer 0–1):** Eliminates **100% of CPU activation quantization, `uniq_k` outlier detection, outlier-column cache (`OPENBUENOS_MAX_OUTLIER_COLS`), and outlier FMA peeling** while upgrading precision from `~3e-3` INT8 to **`1.88e-4`** (`FP16` inputs + `FP32` accumulator) — with **zero `FP16` intermediate overflow risk** because the 7-chunk PT graph outputs `FP32` directly!
+   - **Outlier-Heavy Layers (`down_proj`, `lm_head`, Layer 0–1):** Eliminates **100% of CPU activation quantization, `uniq_k` outlier detection, outlier-column cache (`FREETPU_MAX_OUTLIER_COLS`), and outlier FMA peeling** while upgrading precision from `~3e-3` INT8 to **`1.88e-4`** (`FP16` inputs + `FP32` accumulator) — with **zero `FP16` intermediate overflow risk** because the 7-chunk PT graph outputs `FP32` directly!
    - **High-Accuracy `M=64` Prefill (`pp512`):** Single `64x1536x1536` tile runs at **`589 us` (`512.7 GOPS`, `relL2 = 2.78e-4`)** with raw `FP32` I/O — zero CPU quantization overhead, zero `M=64` saturation retries (`sat_retries = 0` by construction!).
 
 ### 6.2 Drop-In C++17 / ARM64 NEON Weight Packer (`[N/32, K/2, 32, 2]`)
@@ -236,7 +236,7 @@ Packs row-major `int8_t W_nk[N][K]` directly into a zero-copy DMA-BUF (`ext[2]`)
 #include <cstddef>
 
 // Pack W_nk (row-major [N, K] int8) -> buenos_a0 W8A16 ext[2] layout [N/32, K/2, 32, 2] of (w ^ 0x80).
-// Parallelizable trivially across n_blk = 0 .. (N/32 - 1) on ob_worker_pool!
+// Parallelizable trivially across n_blk = 0 .. (N/32 - 1) on freetpu_worker_pool!
 void pack_w8a16_ext2_nblk_neon(
     const int8_t* __restrict__ w_nk,
     uint8_t* __restrict__ dst_ext2,
@@ -326,7 +326,7 @@ void w8a16_pt_epilogue_neon(
 
 1. **Input Dynamic Range Check (`FP16`):** Hardware converts input `FP32 -> FP16` (`max = 65,504`, `min_normal = 6.1e-5`). Clamp or prescale any activation row with `max(|x|) > 32768.0f` by a power-of-two `row_scale` (folded into `scales_n` on CPU) — zero extra cost and prevents `FP16` input saturation.
 2. **Block-Quantized `Q8_0`/`Q4_0` Scale Granularity:** For `ggml` `Q8_0` (`block_size = 32` along `K`), `W8A16` requires a single scale per `(n, K_tile)` (or per-channel across `K_tile`). Rescale each `Q8_0` block inside a `K_tile` onto a common per-channel `s_max[n, kt]` (identical to existing `pack_ext2` per-channel re-quantization for `W8A8`, with `Q8_0` blocks within a `K_tile` already sharing tight dynamic ranges), OR group `K_tile = 256..512` to minimize re-quantization loss while keeping `ext[2]` bandwidth high.
-3. **Clean-Room `W8A16` Tile Emitter:** `w8a16_deq_i8_pt_1x1536x1536.dgc0` (7 chunks, `16,224 B` `ext[0]`) and `w8a16_deq_i8_64x1536x1536.dgc0` (`589 us` / `512.7 GOPS`) serve as exact reference oracles for adding a clean-room `ob_w8a16_emitter` alongside `ob_gemm_emitter` in `libopenbuenos` (no `libedgetpu_tflite_compiler.so` runtime dependency, keeping `NEEDED = [libdl.so, libm.so, libc.so]`).
+3. **Clean-Room `W8A16` Tile Emitter:** `w8a16_deq_i8_pt_1x1536x1536.dgc0` (7 chunks, `16,224 B` `ext[0]`) and `w8a16_deq_i8_64x1536x1536.dgc0` (`589 us` / `512.7 GOPS`) serve as exact reference oracles for adding a clean-room `freetpu_w8a16_emitter` alongside `freetpu_gemm_emitter` in `libfreetpu` (no `libedgetpu_tflite_compiler.so` runtime dependency, keeping `NEEDED = [libdl.so, libm.so, libc.so]`).
 
 ---
 

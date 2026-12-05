@@ -1,9 +1,9 @@
-// Adversarial hardening tests for libopenbuenos weight-cache cap path.
+// Adversarial hardening tests for libfreetpu weight-cache cap path.
 // Covers: extreme env vars, cap values, churn, shrink, concurrent access,
 // oversized tiles, SIZE_MAX/overflow guards. Built standalone with
 // ASan+UBSan (and TSan for the concurrency suite) against the host sources.
 #include "freetpu.h"
-#include "ob_internal.h"
+#include "freetpu_internal.h"
 #include "litebuf_vii_wire.h"
 
 #include <atomic>
@@ -49,17 +49,17 @@ bool probe_fn(size_t* out, void* user) {
 }
 
 struct CtxGuard {
-  ob_context_t* ctx = nullptr;
+  freetpu_context_t* ctx = nullptr;
   ~CtxGuard() {
-    if (ctx) ob_context_destroy(ctx);
+    if (ctx) freetpu_context_destroy(ctx);
   }
 };
 
 CtxGuard make_ctx(FixedProbe* mem) {
-  ob_config_t cfg = ob_config_default();
+  freetpu_config_t cfg = freetpu_config_default();
   cfg.mock_mode = 1;
-  ob_context_t* raw = nullptr;
-  if (ob_context_create(&cfg, &raw) != OB_OK) return CtxGuard{};
+  freetpu_context_t* raw = nullptr;
+  if (freetpu_context_create(&cfg, &raw) != FREETPU_OK) return CtxGuard{};
   if (mem) {
     raw->mem_probe.fn = probe_fn;
     raw->mem_probe.user = mem;
@@ -68,9 +68,9 @@ CtxGuard make_ctx(FixedProbe* mem) {
 }
 
 void unset_cache_env() {
-  ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
-  ::unsetenv("OPENBUENOS_CACHE_CAP");
-  ::unsetenv("OPENBUENOS_WEIGHT_CACHE_ENTRIES");
+  ::unsetenv("FREETPU_WEIGHT_CACHE_MB");
+  ::unsetenv("FREETPU_CACHE_CAP");
+  ::unsetenv("FREETPU_WEIGHT_CACHE_ENTRIES");
 }
 
 void test_env_extremes() {
@@ -80,80 +80,80 @@ void test_env_extremes() {
   auto g = make_ctx(&mem);
   CHECK(g.ctx != nullptr);
 
-  // OPENBUENOS_WEIGHT_CACHE_MB hostile values.
+  // FREETPU_WEIGHT_CACHE_MB hostile values.
   const char* bad_mb[] = {"", "abc", "-16", "-8192", "0", "16.5", "100abc",
                           "0x40", "1e3", "  -5", "\n-16", "\v-16", "+", "++16", "+ 16", "+-16"};
   for (const char* v : bad_mb) {
-    ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", v, 1);
+    ::setenv("FREETPU_WEIGHT_CACHE_MB", v, 1);
     // All must be ignored -> auto 1536 MiB at >= 4 GiB / 3.5 GiB.
     CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1536ull * kMiB);
   }
-  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "1", 1);
+  ::setenv("FREETPU_WEIGHT_CACHE_MB", "1", 1);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 16ull * kMiB);
-  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "15", 1);
+  ::setenv("FREETPU_WEIGHT_CACHE_MB", "15", 1);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 16ull * kMiB);
-  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "+64", 1);
+  ::setenv("FREETPU_WEIGHT_CACHE_MB", "+64", 1);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 64ull * kMiB);
   if (sizeof(size_t) >= 8u) {
-    ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "8193", 1);
+    ::setenv("FREETPU_WEIGHT_CACHE_MB", "8193", 1);
     CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 8192ull * kMiB);
-    ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "99999999999999999999999999", 1);
+    ::setenv("FREETPU_WEIGHT_CACHE_MB", "99999999999999999999999999", 1);
     CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 8192ull * kMiB);
   }
-  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "  100  ", 1);
+  ::setenv("FREETPU_WEIGHT_CACHE_MB", "  100  ", 1);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 100ull * kMiB);
-  ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
+  ::unsetenv("FREETPU_WEIGHT_CACHE_MB");
 
-  // OPENBUENOS_CACHE_CAP hostile & signed-positive values.
+  // FREETPU_CACHE_CAP hostile & signed-positive values.
   const char* small_cap[] = {"0", "1", "1048576", "+64", "-5", "-1048577", "\n-2000000", "nope", ""};
   for (const char* v : small_cap) {
-    ::setenv("OPENBUENOS_CACHE_CAP", v, 1);
+    ::setenv("FREETPU_CACHE_CAP", v, 1);
     CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1536ull * kMiB);
   }
-  ::setenv("OPENBUENOS_CACHE_CAP", "1048577", 1);
+  ::setenv("FREETPU_CACHE_CAP", "1048577", 1);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1048577ull);
-  ::setenv("OPENBUENOS_CACHE_CAP", "+2147483648", 1);
+  ::setenv("FREETPU_CACHE_CAP", "+2147483648", 1);
   if (sizeof(size_t) >= 8u) {
     CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 2ull * kGiB);
   } else {
     CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 2048ull * kMiB);
   }
-  ::setenv("OPENBUENOS_WEIGHT_CACHE_ENTRIES", "+64", 1);
+  ::setenv("FREETPU_WEIGHT_CACHE_ENTRIES", "+64", 1);
   g.ctx->weight_cache_max_entries = 0u;
   (void)ob::weight_cache_sim_access(g.ctx, 9999u, 1ull * kMiB, nullptr);
   CHECK(g.ctx->weight_cache_max_entries == 64u);
-  ::unsetenv("OPENBUENOS_WEIGHT_CACHE_ENTRIES");
+  ::unsetenv("FREETPU_WEIGHT_CACHE_ENTRIES");
   if (sizeof(size_t) >= 8u) {
-    ::setenv("OPENBUENOS_CACHE_CAP", "9223372036854775807", 1);
+    ::setenv("FREETPU_CACHE_CAP", "9223372036854775807", 1);
     CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 8192ull * kMiB);
-    ::setenv("OPENBUENOS_CACHE_CAP", "18446744073709551615", 1);
+    ::setenv("FREETPU_CACHE_CAP", "18446744073709551615", 1);
     CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 8192ull * kMiB);
   }
-  ::setenv("OPENBUENOS_CACHE_CAP", "1610612736", 1);
+  ::setenv("FREETPU_CACHE_CAP", "1610612736", 1);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1536ull * kMiB);
-  ::unsetenv("OPENBUENOS_CACHE_CAP");
+  ::unsetenv("FREETPU_CACHE_CAP");
 
   // Precedence: MB env beats CACHE_CAP env beats API cap.
-  ::setenv("OPENBUENOS_CACHE_CAP", "2147483648", 1);
-  CHECK(ob_context_set_weight_cache_cap(g.ctx, 1024ull * kMiB) == OB_OK);
+  ::setenv("FREETPU_CACHE_CAP", "2147483648", 1);
+  CHECK(freetpu_context_set_weight_cache_cap(g.ctx, 1024ull * kMiB) == FREETPU_OK);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 2ull * kGiB);
-  ::setenv("OPENBUENOS_WEIGHT_CACHE_MB", "1600", 1);
+  ::setenv("FREETPU_WEIGHT_CACHE_MB", "1600", 1);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1600ull * kMiB);
-  ::unsetenv("OPENBUENOS_WEIGHT_CACHE_MB");
-  ::unsetenv("OPENBUENOS_CACHE_CAP");
+  ::unsetenv("FREETPU_WEIGHT_CACHE_MB");
+  ::unsetenv("FREETPU_CACHE_CAP");
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1024ull * kMiB);
   // API caps 0 / 1 / UINT64_MAX.
-  CHECK(ob_context_set_weight_cache_cap(g.ctx, 0u) == OB_OK);
+  CHECK(freetpu_context_set_weight_cache_cap(g.ctx, 0u) == FREETPU_OK);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1536ull * kMiB);
-  CHECK(ob_context_set_weight_cache_cap(g.ctx, 1u) == OB_OK);
+  CHECK(freetpu_context_set_weight_cache_cap(g.ctx, 1u) == FREETPU_OK);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1ull * kMiB);
 #if UINTPTR_MAX == UINT64_MAX
-  CHECK(ob_context_set_weight_cache_cap(g.ctx,
-                                        std::numeric_limits<uint64_t>::max()) == OB_OK);
+  CHECK(freetpu_context_set_weight_cache_cap(g.ctx,
+                                        std::numeric_limits<uint64_t>::max()) == FREETPU_OK);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 8192ull * kMiB);
   // >4 GiB API cap with headroom clamp.
   mem.bytes = static_cast<size_t>(4ull * kGiB);
-  CHECK(ob_context_set_weight_cache_cap(g.ctx, 8ull * kGiB) == OB_OK);
+  CHECK(freetpu_context_set_weight_cache_cap(g.ctx, 8ull * kGiB) == FREETPU_OK);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 4ull * kGiB - 512ull * kMiB);
 #endif
   unset_cache_env();
@@ -191,9 +191,9 @@ void test_mem_tiers() {
   mem.fail = true;
   mem.bytes = 0u;
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 256ull * kMiB);
-  CHECK(ob_context_set_weight_cache_cap(g.ctx, 1792ull * kMiB) == OB_OK);
+  CHECK(freetpu_context_set_weight_cache_cap(g.ctx, 1792ull * kMiB) == FREETPU_OK);
   CHECK(ob::compute_weight_cache_budget_bytes(g.ctx) == 1792ull * kMiB);
-  CHECK(ob_context_set_weight_cache_cap(g.ctx, 0u) == OB_OK);
+  CHECK(freetpu_context_set_weight_cache_cap(g.ctx, 0u) == FREETPU_OK);
   unset_cache_env();
 }
 
@@ -208,7 +208,7 @@ void test_churn_shrink_oversize() {
   for (uint32_t i = 0; i < 200000u; ++i) {
     if (i == 100000u) {
       // Shrink budget mid-stream: resident tiles become oversized.
-      CHECK(ob_context_set_weight_cache_cap(g.ctx, 32ull * kMiB) == OB_OK);
+      CHECK(freetpu_context_set_weight_cache_cap(g.ctx, 32ull * kMiB) == FREETPU_OK);
       mem.fail = true;  // keep explicit API cap exact
     }
     const size_t tile_bytes =
@@ -217,15 +217,15 @@ void test_churn_shrink_oversize() {
     ob::weight_cache_sim_access(g.ctx, i % 50000u, tile_bytes, &hit);
     ++calls;
     if ((i & 0xFFFFu) == 0u) {
-      ob_weight_cache_stats_t s{};
-      CHECK(ob_context_get_weight_cache_stats(g.ctx, &s) == OB_OK);
+      freetpu_weight_cache_stats_t s{};
+      CHECK(freetpu_context_get_weight_cache_stats(g.ctx, &s) == FREETPU_OK);
       CHECK(s.bytes_resident <= s.budget_bytes);
       CHECK(s.bytes_resident == g.ctx->weight_cache_bytes);
       CHECK(g.ctx->weight_cache_map.size() <= 16384u);
     }
   }
-  ob_weight_cache_stats_t s{};
-  CHECK(ob_context_get_weight_cache_stats(g.ctx, &s) == OB_OK);
+  freetpu_weight_cache_stats_t s{};
+  CHECK(freetpu_context_get_weight_cache_stats(g.ctx, &s) == FREETPU_OK);
   CHECK(s.hits + s.misses == calls);
   CHECK(s.bytes_resident <= s.budget_bytes);
   CHECK(s.entries == g.ctx->weight_cache_map.size());
@@ -234,60 +234,60 @@ void test_churn_shrink_oversize() {
   FixedProbe mem2;
   mem2.bytes = kLargeHostMem;
   auto g2 = make_ctx(&mem2);
-  CHECK(ob_context_set_weight_cache_cap(g2.ctx, 64ull * kMiB) == OB_OK);
+  CHECK(freetpu_context_set_weight_cache_cap(g2.ctx, 64ull * kMiB) == FREETPU_OK);
   mem2.fail = true;
   bool hit = true;
   CHECK(!ob::weight_cache_sim_access(g2.ctx, 999u, 128ull * kMiB, &hit));
   CHECK(!hit);
-  ob_weight_cache_stats_t s2{};
-  CHECK(ob_context_get_weight_cache_stats(g2.ctx, &s2) == OB_OK);
+  freetpu_weight_cache_stats_t s2{};
+  CHECK(freetpu_context_get_weight_cache_stats(g2.ctx, &s2) == FREETPU_OK);
   CHECK(s2.bytes_resident == 0u);
   // SIZE_MAX tile: saturating adds must reject without wrapping accounting.
   CHECK(!ob::weight_cache_sim_access(g2.ctx, 1000u,
                                      std::numeric_limits<size_t>::max(), &hit));
   CHECK(!hit);
-  CHECK(ob_context_get_weight_cache_stats(g2.ctx, &s2) == OB_OK);
+  CHECK(freetpu_context_get_weight_cache_stats(g2.ctx, &s2) == FREETPU_OK);
   CHECK(s2.bytes_resident == 0u);
   // Idle cap shrink must trim residency immediately below the new budget.
-  CHECK(ob_context_set_weight_cache_cap(g2.ctx, 16ull * kMiB) == OB_OK);
+  CHECK(freetpu_context_set_weight_cache_cap(g2.ctx, 16ull * kMiB) == FREETPU_OK);
   CHECK(ob::weight_cache_sim_access(g2.ctx, 1001u, 8ull * kMiB, &hit));
   CHECK(!hit);
   CHECK(ob::weight_cache_sim_access(g2.ctx, 1002u, 8ull * kMiB, &hit));
   CHECK(!hit);
-  CHECK(ob_context_get_weight_cache_stats(g2.ctx, &s2) == OB_OK);
+  CHECK(freetpu_context_get_weight_cache_stats(g2.ctx, &s2) == FREETPU_OK);
   CHECK(s2.bytes_resident == 16ull * kMiB);
-  CHECK(ob_context_set_weight_cache_cap(g2.ctx, 8ull * kMiB) == OB_OK);
-  CHECK(ob_context_get_weight_cache_stats(g2.ctx, &s2) == OB_OK);
+  CHECK(freetpu_context_set_weight_cache_cap(g2.ctx, 8ull * kMiB) == FREETPU_OK);
+  CHECK(freetpu_context_get_weight_cache_stats(g2.ctx, &s2) == FREETPU_OK);
   CHECK(s2.bytes_resident <= s2.budget_bytes);
   CHECK(s2.bytes_resident == 8ull * kMiB);
 
   // Shrink below remaining tile via mem_probe: find self-evicts and the
   // host helper must reclaim the orphan (no leak, miss reported).
-  CHECK(ob_context_set_weight_cache_cap(g2.ctx, 0u) == OB_OK);
+  CHECK(freetpu_context_set_weight_cache_cap(g2.ctx, 0u) == FREETPU_OK);
   mem2.fail = false;
   mem2.bytes = static_cast<size_t>(3ull * kMiB);  // auto cap = 1 MiB
   CHECK(!ob::weight_cache_sim_access(g2.ctx, 1002u, 8ull * kMiB, &hit));
   CHECK(!hit);
-  CHECK(ob_context_get_weight_cache_stats(g2.ctx, &s2) == OB_OK);
+  CHECK(freetpu_context_get_weight_cache_stats(g2.ctx, &s2) == FREETPU_OK);
   CHECK(s2.bytes_resident == 0u);
   // SIZE_MAX tile with pinned non-empty residency and huge cap: must reject without wrapping.
   mem2.fail = true;
-  CHECK(ob_context_set_weight_cache_cap(g2.ctx, std::numeric_limits<uint64_t>::max()) == OB_OK);
+  CHECK(freetpu_context_set_weight_cache_cap(g2.ctx, std::numeric_limits<uint64_t>::max()) == FREETPU_OK);
   CHECK(ob::weight_cache_sim_access(g2.ctx, 1003u, 1ull * kMiB, &hit));
   g2.ctx->weight_cache_lru.front()->in_use = 1u;
   CHECK(!ob::weight_cache_sim_access(g2.ctx, 1004u,
                                      std::numeric_limits<size_t>::max(), &hit));
   CHECK(!hit);
-  CHECK(ob_context_get_weight_cache_stats(g2.ctx, &s2) == OB_OK);
+  CHECK(freetpu_context_get_weight_cache_stats(g2.ctx, &s2) == FREETPU_OK);
   CHECK(s2.bytes_resident == 1ull * kMiB);
   g2.ctx->weight_cache_lru.front()->in_use = 0u;
-  CHECK(ob_context_set_weight_cache_cap(g2.ctx, 1ull * kMiB) == OB_OK);
+  CHECK(freetpu_context_set_weight_cache_cap(g2.ctx, 1ull * kMiB) == FREETPU_OK);
   // Zero-byte access rejected.
   CHECK(!ob::weight_cache_sim_access(g2.ctx, 1002u, 0u, &hit));
   // Null-arg stats rejected.
-  CHECK(ob_context_get_weight_cache_stats(nullptr, nullptr) == OB_ERR_INVALID_ARG);
-  CHECK(ob_context_get_weight_cache_stats(g2.ctx, nullptr) == OB_ERR_INVALID_ARG);
-  CHECK(ob_context_set_weight_cache_cap(nullptr, 1u) == OB_ERR_INVALID_ARG);
+  CHECK(freetpu_context_get_weight_cache_stats(nullptr, nullptr) == FREETPU_ERR_INVALID_ARG);
+  CHECK(freetpu_context_get_weight_cache_stats(g2.ctx, nullptr) == FREETPU_ERR_INVALID_ARG);
+  CHECK(freetpu_context_set_weight_cache_cap(nullptr, 1u) == FREETPU_ERR_INVALID_ARG);
   unset_cache_env();
 }
 
@@ -310,10 +310,10 @@ void test_concurrent() {
         ob::weight_cache_sim_access(g.ctx, static_cast<uint64_t>(i % 1500),
                                     static_cast<size_t>(256u * 1024u), &hit);
         calls.fetch_add(1u, std::memory_order_relaxed);
-        ob_weight_cache_stats_t s{};
-        ob_context_get_weight_cache_stats(g.ctx, &s);
-        ob_profile_stats_t p{};
-        ob_context_get_profile(g.ctx, &p);
+        freetpu_weight_cache_stats_t s{};
+        freetpu_context_get_weight_cache_stats(g.ctx, &s);
+        freetpu_profile_stats_t p{};
+        freetpu_context_get_profile(g.ctx, &p);
         CHECK(s.bytes_resident <= s.budget_bytes);
       }
     });
@@ -321,15 +321,15 @@ void test_concurrent() {
   std::thread cap_churn([&] {
     uint64_t v = 128ull * kMiB;
     while (!stop_caps.load(std::memory_order_relaxed)) {
-      ob_context_set_weight_cache_cap(g.ctx, v);
+      freetpu_context_set_weight_cache_cap(g.ctx, v);
       v = v > 128ull * kMiB ? 128ull * kMiB : 256ull * kMiB;
     }
   });
   for (auto& th : ts) th.join();
   stop_caps.store(true);
   cap_churn.join();
-  ob_weight_cache_stats_t s{};
-  CHECK(ob_context_get_weight_cache_stats(g.ctx, &s) == OB_OK);
+  freetpu_weight_cache_stats_t s{};
+  CHECK(freetpu_context_get_weight_cache_stats(g.ctx, &s) == FREETPU_OK);
   CHECK(s.evictions > 0u);
   CHECK(s.bytes_resident <= s.budget_bytes);
   CHECK(s.hits + s.misses >= calls.load());

@@ -16,9 +16,9 @@
   - Integrated into `llama-cpp-cloudtpu` behind `CLOUDTPU_FREETILE_MOSAIC=1`, with automatic runtime fallback to pure StableHLO (`Q4_K_I4`, `Q6_K_SPLIT`, `Q4_0_I4`, `Q8_0_SPLIT`) if compilation or dialect version fails.
 - **Tensor G5 (`BUENOS_A0`) VLIW / `DGC0` Lowering (`include/freetile/buenos_emitter.hpp`):**
   - Lowers `ChipTarget::BUENOS_A0` `TileKernel` descriptors (`Q8_0` general 81-shape multi-tile, 16/9-core `lt_1x*`, batched `lt_64x*`, weight-agnostic `W8A8_DYN_WEIGHTS`, 7-chunk per-tensor `W8A16_PT_1X` / `W8A16_PT_64X`, and zero-overhead Mode-A degree-4 Remez fused `SiLU`/`GELU` epilogues) directly to 7-chunk VLIW descriptors, DIVE VM IR (`ext[0]`), packed parameters (`ext[2]`), and 64-byte-aligned `DGC0` FlatBuffer executables.
-  - Emits **11-chunk zero-DRAM in-SRAM chained SwiGLU** (`try_emit_buenos_swiglu` / `emit_buenos_swiglu`: `gate -> 0x640 SiLU * up [0x100 MUL] -> down`) with 100% bit-exact parity against `libopenbuenos` across all 6 silicon-proven shapes (`M=1`: `(576,512,576)`, `(576,1536,576)`, `(1536,512,1536)`, `(1536,1024,1536)`; `M=64`: `(576,512,576)`, `(1536,512,1536)`), plus an exact IEEE-754 RNE Horner simulator (`buenos_simulate_swiglu_exact`).
+  - Emits **11-chunk zero-DRAM in-SRAM chained SwiGLU** (`try_emit_buenos_swiglu` / `emit_buenos_swiglu`: `gate -> 0x640 SiLU * up [0x100 MUL] -> down`) with 100% bit-exact parity against `libfreetpu` across all 6 silicon-proven shapes (`M=1`: `(576,512,576)`, `(576,1536,576)`, `(1536,512,1536)`, `(1536,1024,1536)`; `M=64`: `(576,512,576)`, `(1536,512,1536)`), plus an exact IEEE-754 RNE Horner simulator (`buenos_simulate_swiglu_exact`).
   - Extends 7-chunk per-tensor `W8A16(FP16)` (`[N/32, K/2, 32, 2]` `w^0x80` layout, `FP32` accumulator, zero intermediate `FP16` overflow hazard) to `K=576`/`N=576` (`SmolLM2-135M`, `M=1`) and batched `M=64` prefill (`W8A16_PT_64X`, `K,N in {512,576,1024,1536}` within the `768 KiB` Core-0 narrow SRAM ceiling), tagged `silicon_verified = false` until live `rango` verification; includes `buenos_should_prefer_w8a16(...)` encoding the selective mixed-precision policy (`lm_head`, `down_proj`, Layer 0–1, `Q6_K`, outlier crest guard, `>32768` FP16 prescale advisory).
-  - Pure C++17 standard library only (zero dependency on `libopenbuenos`, LLVM, MLIR, or Python; `-fno-exceptions -fno-rtti` safe). Optional `test_buenos_parity` verifies bit-exact byte-for-byte parity against `libopenbuenos` when the sibling directory is present.
+  - Pure C++17 standard library only (zero dependency on `libfreetpu`, LLVM, MLIR, or Python; `-fno-exceptions -fno-rtti` safe). Optional `test_buenos_parity` verifies bit-exact byte-for-byte parity against `libfreetpu` when the sibling directory is present.
 
 ## Build & Test
 
@@ -36,7 +36,7 @@ cmake --build freetile/build
 ctest --test-dir freetile/build --output-on-failure
 ```
 
-To build `freetile` standalone without the optional `libopenbuenos` parity test or digital twin:
+To build `freetile` standalone without the optional `libfreetpu` parity test or digital twin:
 
 ```bash
 cmake -S freetile -B freetile/build -DCMAKE_BUILD_TYPE=Release -DFREETILE_BUILD_BUENOS_PARITY_TEST=OFF -DFREETILE_BUILD_DIGITAL_TWIN=OFF
@@ -44,7 +44,7 @@ cmake -S freetile -B freetile/build -DCMAKE_BUILD_TYPE=Release -DFREETILE_BUILD_
 
 ## Digital Twin (`freetile-twin`)
 
-- **C11-compatible API:** `include/freetile/twin.h` (`extern "C"`, `-std=c11` and `-std=c++17` clean) backed by `src/twin.cpp` and `libopenbuenos` `mock_mode=1`.
+- **C11-compatible API:** `include/freetile/twin.h` (`extern "C"`, `-std=c11` and `-std=c++17` clean) backed by `src/twin.cpp` and `libfreetpu` `mock_mode=1`.
 - **CLI binary:** `build/freetile-twin` (built from `tools/freetile_twin_cli.cpp`).
 - **Supported workloads:** `gemm` (BF16/FP32/FP16/W8A8 + Mode-A SiLU/GELU), `swiglu` (11-chunk in-SRAM chained INT8 & quantized Q4_K/Q6_K/IQ4_NL/IQ4_XS/Q8_0/Q4_0), `flash_attn` (tile SRAM planner, KV DMA-BUF page policy, 0x640 online softmax), `w8a16`, `q4_k`, `q6_k`, `iq4_nl`, `iq4_xs`, `q8_0`, `q4_0`, `spline` (`0x640`), and raw `.dgc0` payloads (`--dgc0 <path>`).
 - **Target profiles:** Pixel 10 `buenos-a0` and Pixel 11 `malibu` (`malibu_profile.cpp` hybrid routing + 768 KiB narrow SRAM floor).

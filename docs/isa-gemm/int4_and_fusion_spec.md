@@ -1,6 +1,6 @@
 # Tensor G5 (`buenos_a0`) INT4 (`W4A8`) Packing, Per-Channel Scales & Targeted Kernel Fusion Spec
 
-Clean-room ISA specification, verification proof, and C++17 emitter design for Owner Execution Order Steps 3 & 4 (`libopenbuenos` / `ggml-edgetpu`).
+Clean-room ISA specification, verification proof, and C++17 emitter design for Owner Execution Order Steps 3 & 4 (`libfreetpu` / `ggml-edgetpu`).
 
 ---
 
@@ -76,7 +76,7 @@ Clean-room ISA specification, verification proof, and C++17 emitter design for O
   - On live `buenos_a0` silicon:
     - **`probe_i4_1x16x16_csr56_0010000.dgc0` (`0x56 = 0x0010000`, `zp_w=8`, `rhs_data_type=0`) -> PASS**: `15/16` exact, `max_abs_err = 1` (matches INT8 ref), proving `0x56[20:13] = 8` works cleanly in `FIXED_POINT8` mode.
     - **`probe_i4_1x16x16_csr56_0010070_nibpack.dgc0` (`0x56 = 0x0010070`, `rhs_data_type=7`, nibble-packed `ext[2]`) -> SATURATED `[127]*16`**, proving `CSR 0x56[6:4] = 7` cannot decode nibble-packed INT4 on `buenos_a0`.
-  - **Actionable Recommendation for `libopenbuenos`**:
+  - **Actionable Recommendation for `libfreetpu`**:
     - Do **NOT** emit `CSR 0x56 = 0x0010070` on `buenos_a0`.
     - For immediate bit-exact W4A8 on `buenos_a0`, store `w_i4` (`[-8..7]`) as `w_i4 + 128` with `CSR 0x56 = 0x0100000` or `w_i4 + 8` with `CSR 0x56 = 0x0010000` (both live-proven on `buenos_a0` silicon; see [`../hardware-errata.md`](../hardware-errata.md)).
 
@@ -189,10 +189,10 @@ Verified across `fc_i4_pc_*` (`6` models), `dequant_i4_fc_1x64x32`, and `pipe2_c
 
 ---
 
-## 4. Clean-Room C++17 Porting Guide for ``libopenbuenos``
+## 4. Clean-Room C++17 Porting Guide for ``libfreetpu``
 
 ```cpp
-namespace openbuenos {
+namespace freetpu {
 
 // 1. CSR 0x56 encoding (25-bit)
 static constexpr uint32_t kCsr56Int8Zp128 = (0x80u << 13) | (0u << 4); // 0x0100000 (proven live)
@@ -271,7 +271,7 @@ inline std::vector<uint8_t> pack_pc_tail(int N, const float* eff_scales, const i
   return out;
 }
 
-} // namespace openbuenos
+} // namespace freetpu
 ```
 
 ---

@@ -1,5 +1,5 @@
-#ifndef OPENBUENOS_INTERNAL_H_
-#define OPENBUENOS_INTERNAL_H_
+#ifndef FREETPU_INTERNAL_H_
+#define FREETPU_INTERNAL_H_
 
 #include "freetpu.h"
 #include "litebuf_vii_wire.h"
@@ -39,7 +39,7 @@ void pin_thread_to_perf_cores();
 // bounded ~1.5 ms idle spin -> 0% CPU during tg64/idle, pinned to non-LITTLE perf cores).
 struct AsyncDequantWorker {
   using JobFn = void (*)(void* arg);
-  static constexpr uint32_t kRingCap = OB_MAX_CREDITS;
+  static constexpr uint32_t kRingCap = FREETPU_MAX_CREDITS;
   static constexpr uint32_t kRingMask = kRingCap - 1u;
 
   struct Slot {
@@ -179,11 +179,11 @@ struct ParsedDgc0 {
   Dgc0Slice ext_params{};
 };
 
-ob_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
+freetpu_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
                               ParsedDgc0* out, std::string* err);
 
 void fill_dgc0_info(const ParsedDgc0& parsed, uint32_t model_handle,
-                    bool cache_hit, ob_dgc0_info_t* out);
+                    bool cache_hit, freetpu_dgc0_info_t* out);
 
 struct PooledSlab {
   int dmabuf_fd = -1;
@@ -202,19 +202,19 @@ struct ExternalDmabufMap {
   uint64_t iova = 0;
   uint32_t map_flags = 0;
   uint32_t die_index = 0xffffffffu;
-  ob_buffer* buf = nullptr;
+  freetpu_buffer* buf = nullptr;
 };
 
 struct CachedGraph {
   CacheKey key{};
-  ob_context* ctx = nullptr;
+  freetpu_context* ctx = nullptr;
   ParsedDgc0 parsed{};
   uint32_t model_handle = 0;
-  ob_buffer* scratch_buf = nullptr;
-  ob_buffer* image_buf = nullptr;
-  ob_buffer* vm_ir_buf = nullptr;
-  ob_buffer* params_buf = nullptr;
-  ob_buffer* reg_cmd_buf = nullptr;
+  freetpu_buffer* scratch_buf = nullptr;
+  freetpu_buffer* image_buf = nullptr;
+  freetpu_buffer* vm_ir_buf = nullptr;
+  freetpu_buffer* params_buf = nullptr;
+  freetpu_buffer* reg_cmd_buf = nullptr;
   bool owns_image_buf = true;
   bool owns_params_buf = true;
   bool emitted_by_freetile = false;
@@ -232,114 +232,114 @@ struct CreditSlot {
   };
   State state = FREE;
   bool abandoned = false;
-  ob_exec_handle_t handle = 0;
+  freetpu_exec_handle_t handle = 0;
   uint32_t seq = 0;
   CachedGraph* graph_entry = nullptr;
-  ob_buffer* exec_cmd_buf = nullptr;
+  freetpu_buffer* exec_cmd_buf = nullptr;
   uint64_t submit_time_ns = 0;
   uint64_t complete_time_ns = 0;
   uint64_t hw_execution_us = 0;
   uint16_t vii_resp_code = 0;
-  ob_status_t error_status = OB_OK;
+  freetpu_status_t error_status = FREETPU_OK;
   std::string error_msg;
-  std::vector<ob_buffer*> retired_bufs;
+  std::vector<freetpu_buffer*> retired_bufs;
 };
 
-// Device & VII mailbox helpers (implemented in ob_device.cpp)
-ob_status_t device_open(ob_context* ctx);
-void        device_close(ob_context* ctx);
-void        device_sync_fw_wakelock(ob_context* ctx);
-void        device_release_fw_wakelock(ob_context* ctx);
+// Device & VII mailbox helpers (implemented in freetpu_device.cpp)
+freetpu_status_t device_open(freetpu_context* ctx);
+void        device_close(freetpu_context* ctx);
+void        device_sync_fw_wakelock(freetpu_context* ctx);
+void        device_release_fw_wakelock(freetpu_context* ctx);
 
 // Optional offline transport & clock hooks for deterministic state-machine unit tests.
 // Always nullptr in production (zero overhead).
 struct DeviceTestHooks {
   void* user_data = nullptr;
   uint64_t (*now_ns)(void* user_data) = nullptr;
-  int (*submit_cmd)(ob_context* ctx,
+  int (*submit_cmd)(freetpu_context* ctx,
                     const void* outer_buf,
                     size_t outer_len,
                     uint64_t seq,
                     int* out_errno,
                     void* user_data) = nullptr;
-  int (*pop_resp)(ob_context* ctx,
+  int (*pop_resp)(freetpu_context* ctx,
                   uint8_t resp_buf[LITEBUF_VII_RESPONSE_BYTES],
                   uint64_t* out_seq,
                   uint16_t* out_code,
                   int* out_errno,
                   void* user_data) = nullptr;
-  int (*poll_fds)(ob_context* ctx,
+  int (*poll_fds)(freetpu_context* ctx,
                   int timeout_ms,
                   bool* out_resp_ready,
                   bool* out_err_ready,
                   int* out_errno,
                   void* user_data) = nullptr;
-  void (*on_wait_all_before_wait)(ob_context* ctx,
-                                  ob_exec_handle_t handle,
+  void (*on_wait_all_before_wait)(freetpu_context* ctx,
+                                  freetpu_exec_handle_t handle,
                                   void* user_data) = nullptr;
-  void (*on_wakelock_before_rpc)(ob_context* ctx,
+  void (*on_wakelock_before_rpc)(freetpu_context* ctx,
                                  bool acquire,
                                  void* user_data) = nullptr;
 };
 
-ob_status_t device_submit_control(ob_context* ctx,
+freetpu_status_t device_submit_control(freetpu_context* ctx,
                                   const void* outer_buf,
                                   size_t outer_len,
                                   struct litebuf_vii_parsed_response* parsed_out,
                                   uint16_t* resp_code_out,
                                   uint32_t timeout_ms);
 
-ob_status_t device_submit_execute_async(ob_context* ctx,
+freetpu_status_t device_submit_execute_async(freetpu_context* ctx,
                                         CachedGraph* entry,
-                                        ob_buffer* const* inputs,
+                                        freetpu_buffer* const* inputs,
                                         uint32_t num_inputs,
-                                        ob_buffer* const* outputs,
+                                        freetpu_buffer* const* outputs,
                                         uint32_t num_outputs,
-                                        ob_exec_handle_t* out_handle,
-                                        const ob_buffer* override_params = nullptr);
+                                        freetpu_exec_handle_t* out_handle,
+                                        const freetpu_buffer* override_params = nullptr);
 
-ob_status_t device_wait_handle(ob_context* ctx,
-                               ob_exec_handle_t handle,
+freetpu_status_t device_wait_handle(freetpu_context* ctx,
+                               freetpu_exec_handle_t handle,
                                uint32_t timeout_ms,
-                               ob_invoke_stats_t* out_stats);
+                               freetpu_invoke_stats_t* out_stats);
 
 // Non-blocking completion check + harvest for overlapped pipeline drain.
 // Returns true if `handle` is finished (or errored/not-found), setting `*out_status` and `*out_stats`.
 // Returns false immediately without blocking if `handle` is still in-flight on TPU.
-bool        device_try_wait_handle(ob_context* ctx,
-                                   ob_exec_handle_t handle,
-                                   ob_status_t* out_status,
-                                   ob_invoke_stats_t* out_stats);
+bool        device_try_wait_handle(freetpu_context* ctx,
+                                   freetpu_exec_handle_t handle,
+                                   freetpu_status_t* out_status,
+                                   freetpu_invoke_stats_t* out_stats);
 
-ob_status_t device_wait_all(ob_context* ctx, uint32_t timeout_ms);
-bool        device_attach_inflight_buffers(ob_context* ctx,
-                                           ob_exec_handle_t handle,
-                                           std::initializer_list<ob_buffer*> bufs);
+freetpu_status_t device_wait_all(freetpu_context* ctx, uint32_t timeout_ms);
+bool        device_attach_inflight_buffers(freetpu_context* ctx,
+                                           freetpu_exec_handle_t handle,
+                                           std::initializer_list<freetpu_buffer*> bufs);
 
-// Buffer pool & external DMA-BUF helpers (implemented in ob_buffer_pool.cpp)
+// Buffer pool & external DMA-BUF helpers (implemented in freetpu_buffer_pool.cpp)
 size_t buffer_slab_size(size_t requested);
-void buffer_retain(ob_buffer* buf);
-void buffer_destroy_slab(ob_context* ctx, PooledSlab* slab);
-void buffer_pool_clear(ob_context* ctx);
-void ext_dmabuf_clear(ob_context* ctx);
-ob_status_t buffer_sync_begin_read(ob_buffer* buf);
-ob_status_t buffer_sync_end_read(ob_buffer* buf);
-ob_status_t buffer_sync_begin_write(ob_buffer* buf);
-ob_status_t buffer_sync_end_write(ob_buffer* buf);
-void graph_cache_clear(ob_context* ctx);
-void shared_image_clear(ob_context* ctx);
-void gemm_release_pipeline_buffers(ob_context* ctx);
-void graph_entry_unref_locked(ob_context* ctx, CachedGraph* entry);
+void buffer_retain(freetpu_buffer* buf);
+void buffer_destroy_slab(freetpu_context* ctx, PooledSlab* slab);
+void buffer_pool_clear(freetpu_context* ctx);
+void ext_dmabuf_clear(freetpu_context* ctx);
+freetpu_status_t buffer_sync_begin_read(freetpu_buffer* buf);
+freetpu_status_t buffer_sync_end_read(freetpu_buffer* buf);
+freetpu_status_t buffer_sync_begin_write(freetpu_buffer* buf);
+freetpu_status_t buffer_sync_end_write(freetpu_buffer* buf);
+void graph_cache_clear(freetpu_context* ctx);
+void shared_image_clear(freetpu_context* ctx);
+void gemm_release_pipeline_buffers(freetpu_context* ctx);
+void graph_entry_unref_locked(freetpu_context* ctx, CachedGraph* entry);
 
 // Fast-path cache lookup by explicit u64 key without setting last_error on miss.
-bool graph_cache_lookup_u64(ob_context* ctx, uint64_t cache_key, ob_graph_t** out_graph);
+bool graph_cache_lookup_u64(freetpu_context* ctx, uint64_t cache_key, freetpu_graph_t** out_graph);
 
 // Zero-alloc fast-path lookup returning CachedGraph* directly (+1 ref_count held by caller).
-bool graph_cache_lookup_entry_u64(ob_context* ctx, uint64_t cache_key, CachedGraph** out_entry);
+bool graph_cache_lookup_entry_u64(freetpu_context* ctx, uint64_t cache_key, CachedGraph** out_entry);
 
 // Internal graph registration returning CachedGraph* (+1 ref_count), with optional
 // shared read-only 8 MiB zero-filled dummy params_buf for Probe-A weight-agnostic graphs.
-ob_status_t graph_register_dgc0_internal(ob_context* ctx,
+freetpu_status_t graph_register_dgc0_internal(freetpu_context* ctx,
                                          const void* dgc0_bytes,
                                          size_t dgc0_size,
                                          uint64_t cache_key,
@@ -353,27 +353,27 @@ bool probe_platform_mem_available(size_t* out_bytes);
 // Parse Linux /proc/meminfo MemAvailable into bytes (returns false if key missing).
 bool parse_linux_meminfo_available_bytes(const char* text, size_t* out_bytes);
 
-// Compute Android LMKD-safe ext[2] weight-cache byte budget (ob_gemm.cpp).
-size_t compute_weight_cache_budget_bytes(ob_context* ctx);
+// Compute Android LMKD-safe ext[2] weight-cache byte budget (freetpu_gemm.cpp).
+size_t compute_weight_cache_budget_bytes(freetpu_context* ctx);
 
 struct CachedWeightTile;
 
 // Evict unpinned LRU weight-cache entries until within budget (caller holds gemm_mu).
-void weight_cache_evict_locked(ob_context* ctx,
+void weight_cache_evict_locked(freetpu_context* ctx,
                                size_t incoming_bytes,
                                const CachedWeightTile* keep = nullptr,
                                size_t incoming_entries = 1u);
 
 // Detach timed-out inflight buffers and untrack weight tile from cache (caller holds gemm_mu).
-void detach_timed_out_buffers_locked(ob_context* ctx,
-                                     ob_exec_handle_t handle,
+void detach_timed_out_buffers_locked(freetpu_context* ctx,
+                                     freetpu_exec_handle_t handle,
                                      CachedWeightTile* w_tile,
-                                     ob_buffer* in_buf,
-                                     ob_buffer* out_buf);
+                                     freetpu_buffer* in_buf,
+                                     freetpu_buffer* out_buf);
 
 // Admit or touch one synthetic resident tile (no DMA). Host tests only.
 // *out_hit is set when `tag` was already cached. False if the tile is not resident.
-bool weight_cache_sim_access(ob_context* ctx, uint64_t tag, size_t bytes, bool* out_hit);
+bool weight_cache_sim_access(freetpu_context* ctx, uint64_t tag, size_t bytes, bool* out_hit);
 
 // Injectable MemAvailable probe. nullptr uses the platform probe (non-mock only).
 struct MemAvailableProbe {
@@ -383,13 +383,13 @@ struct MemAvailableProbe {
 
 // Submit async Execute with an optional runtime param_slice DMA-BUF override
 // (Probe-A weight-agnostic graph reuse: single model_handle per (M,K,N,D)).
-ob_status_t graph_submit_async_with_params(ob_graph_t* graph,
-                                           ob_buffer* const* inputs,
+freetpu_status_t graph_submit_async_with_params(freetpu_graph_t* graph,
+                                           freetpu_buffer* const* inputs,
                                            uint32_t num_inputs,
-                                           ob_buffer* const* outputs,
+                                           freetpu_buffer* const* outputs,
                                            uint32_t num_outputs,
-                                           const ob_buffer* override_params,
-                                           ob_exec_handle_t* out_handle);
+                                           const freetpu_buffer* override_params,
+                                           freetpu_exec_handle_t* out_handle);
 
 // 128-bit weight tile key (eliminates 64-bit collision risk while holding O(1) lookup).
 struct WeightTileKey {
@@ -419,7 +419,7 @@ struct CachedWeightTile {
   uint32_t hw_k = 0;
   uint32_t hw_n = 0;
   std::vector<float> row_s_b;
-  ob_buffer* ext2_buf = nullptr;
+  freetpu_buffer* ext2_buf = nullptr;
   size_t ext2_bytes = 0;
   // Lazy exact FP32 outlier-column cache (keyed by local k_off in [0, tk), length tn_total).
   // Eliminates strided Q8_0/Q4_0 DRAM walks for recurring LLM activation sink channels.
@@ -473,7 +473,7 @@ struct ProfileCounters {
   uint64_t swiglu_fallbacks = 0;
 };
 
-// Token-invariant weight-tile output scale ratio D and activation outlier/RMS helpers (ob_gemm.cpp).
+// Token-invariant weight-tile output scale ratio D and activation outlier/RMS helpers (freetpu_gemm.cpp).
 uint32_t quant_scale_D_grid(double raw_d);
 uint32_t compute_tile_scale_D(const int8_t* b_tile, uint32_t tn, uint32_t tk,
                               uint32_t stride_k, int32_t zp_a = 0);
@@ -500,7 +500,7 @@ void dequant_outliers_row_f32(float* c_row,
                               uint32_t num_outliers);
 void apply_activation_inplace_f32(float* c_mn, size_t count, uint32_t act);
 
-// Clean-room C++17 Tensor G5 GEMM emitter internals (implemented in ob_gemm_emitter.cpp)
+// Clean-room C++17 Tensor G5 GEMM emitter internals (implemented in freetpu_gemm_emitter.cpp)
 struct GemmSynthResult {
   std::array<std::vector<uint8_t>, 7> chunks;
   std::vector<uint8_t> ext0_dive;
@@ -509,11 +509,11 @@ struct GemmSynthResult {
   uint32_t dive_scratch_size = 0;
 };
 
-ob_status_t synthesize_gemm_parts(const ob_gemm_desc_t& desc,
+freetpu_status_t synthesize_gemm_parts(const freetpu_gemm_desc_t& desc,
                                   GemmSynthResult* out,
                                   std::string* err);
 
-ob_status_t build_dgc0_from_parts(const ob_gemm_desc_t& desc,
+freetpu_status_t build_dgc0_from_parts(const freetpu_gemm_desc_t& desc,
                                   const GemmSynthResult& parts,
                                   const uint8_t* dive_interp,
                                   size_t dive_interp_size,
@@ -522,7 +522,7 @@ ob_status_t build_dgc0_from_parts(const ob_gemm_desc_t& desc,
 
 // Emit a weight-agnostic 2-input 0-param .dgc0 where packed ext[2] weights are
 // passed dynamically at Execute time via inputs[1] (zero RegisterModel per weight).
-ob_status_t build_dgc0_dyn_weights(const ob_gemm_desc_t& desc,
+freetpu_status_t build_dgc0_dyn_weights(const freetpu_gemm_desc_t& desc,
                                    const uint8_t* dive_interp,
                                    size_t dive_interp_size,
                                    std::vector<uint8_t>* out_dgc0,
@@ -553,7 +553,7 @@ void pack_ext2_for_lt_64x_into(uint8_t* dst, uint32_t N, uint32_t K,
 
 // Mode-A zero-overhead (+0 B) in-place chunk[5] 0x640 + HDR_DATA SiLU/GELU fusion.
 // Allows decoupled (s_mid, zp_mid) -> (s_out, zp_out) for arbitrary quantization.
-ob_status_t apply_mode_a_fusion_c5(std::vector<uint8_t>* chunk5,
+freetpu_status_t apply_mode_a_fusion_c5(std::vector<uint8_t>* chunk5,
                                    uint32_t activation,
                                    float s_mid,
                                    int32_t zp_mid,
@@ -563,7 +563,7 @@ ob_status_t apply_mode_a_fusion_c5(std::vector<uint8_t>* chunk5,
                                    std::string* err);
 
 // Exact FP32-RNE Horner simulator for chunk[5] Mode-A fused 0x640 + HDR_DATA.
-ob_status_t simulate_c5_mode_a_fused(const std::vector<uint8_t>& chunk5,
+freetpu_status_t simulate_c5_mode_a_fused(const std::vector<uint8_t>& chunk5,
                                      const uint8_t* u_mid,
                                      size_t count,
                                      int8_t* out_q8,
@@ -577,15 +577,15 @@ bool is_lt_1x_dim(uint32_t d);
 bool is_lt_64x_shape(uint32_t M, uint32_t K, uint32_t N);
 
 // Clean-room 7-chunk per-tensor W8A16(FP16) (full FP32 accumulator, scale=1.0 default)
-// weight packer + .dgc0 emitter (ob_gemm_emitter.cpp) & NEON scale epilogue (ob_gemm.cpp).
+// weight packer + .dgc0 emitter (freetpu_gemm_emitter.cpp) & NEON scale epilogue (freetpu_gemm.cpp).
 bool is_w8a16_pt_1x_shape(uint32_t M, uint32_t K, uint32_t N);
 size_t pack_w8a16_ext2_size(uint32_t N, uint32_t K);
 void pack_w8a16_ext2_into(uint8_t* dst, uint32_t N, uint32_t K, const int8_t* weights_nk);
 std::vector<uint8_t> pack_w8a16_ext2(uint32_t N, uint32_t K, const int8_t* weights_nk);
-ob_status_t synthesize_w8a16_pt_1x_parts(uint32_t K, uint32_t N, float pt_scale,
+freetpu_status_t synthesize_w8a16_pt_1x_parts(uint32_t K, uint32_t N, float pt_scale,
                                          const int8_t* weights_nk,
                                          GemmSynthResult* out, std::string* err);
-ob_status_t build_dgc0_w8a16_pt_1x(uint32_t K, uint32_t N, float pt_scale,
+freetpu_status_t build_dgc0_w8a16_pt_1x(uint32_t K, uint32_t N, float pt_scale,
                                    const int8_t* weights_nk,
                                    const uint8_t* dive_interp,
                                    size_t dive_interp_size,
@@ -599,7 +599,7 @@ void w8a16_pt_epilogue_f32(float* c_row,
                            bool store_first);
 float round_f32_to_fp16_f32(float x);
 
-// Clean-room C++17 11-chunk zero-DRAM in-SRAM chained SwiGLU emitter (ob_gemm_emitter.cpp)
+// Clean-room C++17 11-chunk zero-DRAM in-SRAM chained SwiGLU emitter (freetpu_gemm_emitter.cpp)
 struct SwigluSynthResult {
   std::array<std::vector<uint8_t>, 11> chunks;
   std::vector<uint8_t> ext0_dive;
@@ -622,11 +622,11 @@ void pack_ext2_for_swiglu_into(uint8_t* dst,
                                const int8_t* wd_nh, const int32_t* bd_n,
                                WorkerPool* pool = nullptr);
 
-ob_status_t synthesize_swiglu_parts(const ob_swiglu_int8_desc_t& desc,
+freetpu_status_t synthesize_swiglu_parts(const freetpu_swiglu_int8_desc_t& desc,
                                     SwigluSynthResult* out,
                                     std::string* err);
 
-ob_status_t build_swiglu_dgc0(const ob_swiglu_int8_desc_t& desc,
+freetpu_status_t build_swiglu_dgc0(const freetpu_swiglu_int8_desc_t& desc,
                               const uint8_t* dive_interp,
                               size_t dive_interp_size,
                               std::vector<uint8_t>* out_dgc0,
@@ -636,7 +636,7 @@ ob_status_t build_swiglu_dgc0(const ob_swiglu_int8_desc_t& desc,
 // Validate SwiGLU quantization scales and compute FP32 hardware multipliers using double
 // intermediates to avoid intermediate overflow. Returns false if any scale, multiplier,
 // or scaled SiLU spline coefficient is non-finite or non-positive.
-bool compute_swiglu_hw_multipliers(const ob_swiglu_int8_desc_t& desc,
+bool compute_swiglu_hw_multipliers(const freetpu_swiglu_int8_desc_t& desc,
                                    float* out_m_gate,
                                    float* out_m_up,
                                    float* out_m_mul,
@@ -644,7 +644,7 @@ bool compute_swiglu_hw_multipliers(const ob_swiglu_int8_desc_t& desc,
 
 // Exact FP32-RNE Horner SwiGLU hardware simulator (matches rango silicon max_abs_err=0).
 void simulate_swiglu_hw_exact(const int8_t* x_mk,
-                              const ob_swiglu_int8_desc_t& desc,
+                              const freetpu_swiglu_int8_desc_t& desc,
                               int8_t* y_mn);
 
 // Evaluate exact TPU piecewise-Horner SiLU on quantized gate code q_g in [-128, 127],
@@ -652,7 +652,7 @@ void simulate_swiglu_hw_exact(const int8_t* x_mk,
 int32_t eval_swiglu_silu_q(int32_t q_g, float s_gate);
 void build_swiglu_silu_lut(float s_gate, int8_t out_lut[256]);
 
-// RMS-calibrated 3-stage divider selection for chained SwiGLU (ob_gemm.cpp).
+// RMS-calibrated 3-stage divider selection for chained SwiGLU (freetpu_gemm.cpp).
 void compute_swiglu_stage_dividers(uint32_t m_dim,
                                    float rms_a,
                                    float l2_g_max, float l2_g_mean,
@@ -663,20 +663,20 @@ void compute_swiglu_stage_dividers(uint32_t m_dim,
                                    uint32_t* out_d_mul,
                                    uint32_t* out_d_down);
 
-ob_status_t builtin_gemm_emitter_cb(const ob_gemm_desc_t* desc,
+freetpu_status_t builtin_gemm_emitter_cb(const freetpu_gemm_desc_t* desc,
                                     uint8_t* out_buf,
                                     size_t out_cap,
                                     size_t* out_size,
                                     void* user_data);
 
-// FreeTile BUENOS_A0 VLIW/DGC0 emitter bridge (implemented in ob_freetile_bridge.cpp).
+// FreeTile BUENOS_A0 VLIW/DGC0 emitter bridge (implemented in freetpu_freetile_bridge.cpp).
 bool        freetile_is_compiled_in();
-ob_status_t freetile_try_emit_w8a8_dgc0(const ob_gemm_desc_t& desc,
+freetpu_status_t freetile_try_emit_w8a8_dgc0(const freetpu_gemm_desc_t& desc,
                                         const uint8_t* dive_interp,
                                         size_t dive_interp_size,
                                         std::vector<uint8_t>* out_dgc0,
                                         std::string* err);
-ob_status_t freetile_try_emit_w8a16_dgc0(uint32_t K,
+freetpu_status_t freetile_try_emit_w8a16_dgc0(uint32_t K,
                                          uint32_t N,
                                          float pt_scale,
                                          const int8_t* weights_nk,
@@ -684,7 +684,7 @@ ob_status_t freetile_try_emit_w8a16_dgc0(uint32_t K,
                                          size_t dive_interp_size,
                                          std::vector<uint8_t>* out_dgc0,
                                          std::string* err);
-ob_status_t freetile_try_emit_w8a16_64x_dgc0(uint32_t K,
+freetpu_status_t freetile_try_emit_w8a16_64x_dgc0(uint32_t K,
                                              uint32_t N,
                                              float pt_scale,
                                              const int8_t* weights_nk,
@@ -692,12 +692,12 @@ ob_status_t freetile_try_emit_w8a16_64x_dgc0(uint32_t K,
                                              size_t dive_interp_size,
                                              std::vector<uint8_t>* out_dgc0,
                                              std::string* err);
-ob_status_t freetile_try_emit_swiglu_dgc0(const ob_swiglu_int8_desc_t& desc,
+freetpu_status_t freetile_try_emit_swiglu_dgc0(const freetpu_swiglu_int8_desc_t& desc,
                                           const uint8_t* dive_interp,
                                           size_t dive_interp_size,
                                           std::vector<uint8_t>* out_dgc0,
                                           std::string* err);
-ob_status_t freetile_try_emit_dyn_weights_dgc0(const ob_gemm_desc_t& desc,
+freetpu_status_t freetile_try_emit_dyn_weights_dgc0(const freetpu_gemm_desc_t& desc,
                                                const uint8_t* dive_interp,
                                                size_t dive_interp_size,
                                                std::vector<uint8_t>* out_dgc0,
@@ -711,12 +711,12 @@ struct ImmutableWeightRegion {
   uint64_t generation = 0u;
 };
 
-void set_last_error(ob_context* ctx, const std::string& msg);
+void set_last_error(freetpu_context* ctx, const std::string& msg);
 
 }  // namespace ob
 
-struct ob_buffer {
-  ob_context* ctx = nullptr;
+struct freetpu_buffer {
+  freetpu_context* ctx = nullptr;
   ob::PooledSlab slab{};
   size_t requested_size = 0;
   uint32_t flags = 0;
@@ -725,13 +725,13 @@ struct ob_buffer {
   std::atomic<uint32_t> refcnt{1u};
 };
 
-struct ob_graph {
+struct freetpu_graph {
   ob::CachedGraph* entry = nullptr;
   bool was_cache_hit = false;
 };
 
-struct ob_context {
-  ob_config_t cfg{};
+struct freetpu_context {
+  freetpu_config_t cfg{};
   std::string device_path;
   std::string dma_heap_path;
 
@@ -751,7 +751,7 @@ struct ob_context {
   uint8_t fw_wakelock_mem = 0u;
   uint8_t fw_wakelock_bitset = 0u;
   const ob::DeviceTestHooks* test_hooks = nullptr;
-  // Cached runtime env knobs (read once on ob_context_create to eliminate hot-path getenv scans)
+  // Cached runtime env knobs (read once on freetpu_context_create to eliminate hot-path getenv scans)
   bool profile_enabled = false;
   bool verbose_enabled = false;
   bool strict_weight_hash = false;
@@ -764,16 +764,16 @@ struct ob_context {
   float swiglu_max_crest = 16.0f;
   uint32_t param_swap_slots = 1u;
   uint32_t spin_us = 450u; // Adaptive spin window (us) before poll(resp_efd) when ema_hw_us < 600
-  uint32_t num_threads = ob::kDefaultWorkerThreads; // OPENBUENOS_THREADS (default 1, opt-in >1)
-  bool async_dequant_enabled = true; // OPENBUENOS_ASYNC_DEQUANT (default 1, opt-out 0)
-  uint32_t w8a16_mode = 0u; // OPENBUENOS_W8A16: 0=off, 1=opt-in supported M=1
-  bool freetile_enabled = false; // OPENBUENOS_FREETILE: opt-in or build-defaultable FreeTile emitter
+  uint32_t num_threads = ob::kDefaultWorkerThreads; // FREETPU_THREADS (default 1, opt-in >1)
+  bool async_dequant_enabled = true; // FREETPU_ASYNC_DEQUANT (default 1, opt-out 0)
+  uint32_t w8a16_mode = 0u; // FREETPU_W8A16: 0=off, 1=opt-in supported M=1
+  bool freetile_enabled = false; // FREETPU_FREETILE: opt-in or build-defaultable FreeTile emitter
   bool last_emit_was_freetile = false;
   std::atomic<uint64_t> freetile_emits{0u};
   std::atomic<uint64_t> freetile_fallbacks{0u};
-  uint32_t max_cached_outlier_cols = ob::kDefaultMaxCachedOutlierCols; // OPENBUENOS_MAX_OUTLIER_COLS (default 160)
+  uint32_t max_cached_outlier_cols = ob::kDefaultMaxCachedOutlierCols; // FREETPU_MAX_OUTLIER_COLS (default 160)
   uint64_t ema_hw_us = 0u; // Exponential moving average of firmware hw_execution_us
-  uint32_t credit_size = OB_MAX_CREDITS;
+  uint32_t credit_size = FREETPU_MAX_CREDITS;
   uint32_t fw_major = 0;
   uint32_t fw_minor = 0;
   uint32_t fw_vii = 0;
@@ -796,7 +796,7 @@ struct ob_context {
   // Ordered LRU of free slabs + bucket index by alloc_size
   std::list<ob::PooledSlab> pool_lru;
   std::unordered_map<size_t, std::vector<std::list<ob::PooledSlab>::iterator>> pool_buckets;
-  // External DMA-BUFs mapped into ctx->tpu_fd's grouped IOMMU domain via ob_dmabuf_map
+  // External DMA-BUFs mapped into ctx->tpu_fd's grouped IOMMU domain via freetpu_dmabuf_map
   std::unordered_map<uint64_t, ob::ExternalDmabufMap> ext_dmabuf_maps;
 
   // Persistent graph LRU cache
@@ -812,19 +812,19 @@ struct ob_context {
   bool has_shared_image = false;
   ob::Sha256Digest shared_image_sha256{};
   size_t shared_image_size = 0;
-  ob_buffer* shared_image_buf = nullptr;
+  freetpu_buffer* shared_image_buf = nullptr;
   // Shared 8 MiB zero-filled dummy ext[2] DMA-BUF for Probe-A weight-agnostic graphs
   // (eliminates 3-5 MiB of unused dummy params DMA-BUF per cached SwiGLU/GEMM model_handle).
-  ob_buffer* shared_zero_params_buf = nullptr;
+  freetpu_buffer* shared_zero_params_buf = nullptr;
 
   // 16-credit async VII execution ring
   std::mutex vii_mu;
-  std::array<ob::CreditSlot, OB_MAX_CREDITS> credits{};
+  std::array<ob::CreditSlot, FREETPU_MAX_CREDITS> credits{};
   uint32_t inflight_count = 0;
 
   // Pluggable GEMM emitter, builtin emitter state & reusable async pipeline buffers
   std::mutex gemm_mu;
-  ob_gemm_emitter_fn gemm_emitter = nullptr;
+  freetpu_gemm_emitter_fn gemm_emitter = nullptr;
   void* gemm_emitter_user_data = nullptr;
   bool builtin_emitter_active = false;
   std::vector<uint8_t> builtin_dive_interp;
@@ -832,10 +832,10 @@ struct ob_context {
   uint32_t tile_max_k = ob::kDefaultTileMaxK;
   uint32_t tile_max_n = ob::kDefaultTileMaxN;
   std::vector<uint8_t> emitter_scratch;
-  std::array<ob_buffer*, OB_MAX_CREDITS> gemm_in_bufs{};
-  std::array<ob_buffer*, OB_MAX_CREDITS> gemm_out_bufs{};
-  std::array<ob_buffer*, OB_MAX_CREDITS> gemm_in_bufs_4k{};
-  std::array<ob_buffer*, OB_MAX_CREDITS> gemm_out_bufs_4k{};
+  std::array<freetpu_buffer*, FREETPU_MAX_CREDITS> gemm_in_bufs{};
+  std::array<freetpu_buffer*, FREETPU_MAX_CREDITS> gemm_out_bufs{};
+  std::array<freetpu_buffer*, FREETPU_MAX_CREDITS> gemm_in_bufs_4k{};
+  std::array<freetpu_buffer*, FREETPU_MAX_CREDITS> gemm_out_bufs_4k{};
 
   // Persistent packed ext[2] weight tile DMA-BUF LRU cache (Probe-A dynamic param_slice)
   std::unordered_map<ob::WeightTileKey, ob::CachedWeightTile*, ob::WeightTileKeyHash> weight_cache_map;
@@ -845,7 +845,7 @@ struct ob_context {
   size_t weight_cache_peak_entries = 0;
   size_t weight_cache_max_bytes = 0;   // lazily initialized (auto ceiling 1536 MiB, >= 512 MiB headroom)
   size_t weight_cache_default_max_entries = ob::kDefaultWeightCacheMaxEntries;
-  size_t weight_cache_max_entries = 0; // FD-safe cap (default 16384, env OPENBUENOS_WEIGHT_CACHE_ENTRIES)
+  size_t weight_cache_max_entries = 0; // FD-safe cap (default 16384, env FREETPU_WEIGHT_CACHE_ENTRIES)
   size_t outlier_cache_bytes = 0;      // Separate tracked total of cached FP32 outlier columns
   std::vector<ob::ImmutableWeightRegion> immutable_weight_regions;
   uint64_t next_immutable_region_gen = 1u;
@@ -858,8 +858,8 @@ struct ob_context {
   uint64_t weight_cache_evictions = 0;
   uint64_t weight_pack_count = 0;
 
-  // Persistent pthread worker pool (opt-in via OPENBUENOS_THREADS>1) +
-  // lock-free 1-helper SPSC async dequant worker (OPENBUENOS_ASYNC_DEQUANT=1).
+  // Persistent pthread worker pool (opt-in via FREETPU_THREADS>1) +
+  // lock-free 1-helper SPSC async dequant worker (FREETPU_ASYNC_DEQUANT=1).
   ob::WorkerPool worker_pool;
   ob::AsyncDequantWorker async_dequant;
 
@@ -885,4 +885,4 @@ struct ob_context {
   std::string last_error;
 };
 
-#endif  // OPENBUENOS_INTERNAL_H_
+#endif  // FREETPU_INTERNAL_H_

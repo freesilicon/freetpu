@@ -3,12 +3,12 @@
 #
 # Clean-room userspace stack for Tensor G5 (laguna) EdgeTPU (/dev/edgetpu-soc):
 #   - libfreetpu static library (built -fPIC, wired with FreeTile BUENOS_A0) + CMake package + headers
-#   - tpu_soc_probe, openbuenos_selftest, and tpu_baremetal_runner CLI utilities
+#   - tpu_soc_probe, freetpu_selftest, and tpu_baremetal_runner CLI utilities
 #   - udev rules for non-root access to /dev/edgetpu-soc and /dev/dma_heap/system
 #
 # Runtime emitter selection:
-#   - OPENBUENOS_FREETILE=1 enables the zero-dep C++17 FreeTile BUENOS_A0 VLIW/DGC0
-#     emitter with automatic fallback to legacy ob_gemm_emitter for unsupported shapes/epilogues.
+#   - FREETPU_FREETILE=1 enables the zero-dep C++17 FreeTile BUENOS_A0 VLIW/DGC0
+#     emitter with automatic fallback to legacy freetpu_gemm_emitter for unsupported shapes/epilogues.
 #   - Set -DFREETPU_FREETILE_DEFAULT_ON=ON at build time to make FreeTile default-on.
 #
 # Proprietary firmware (google/edgetpu-buenos.fw) and the RV64 interpreter binary

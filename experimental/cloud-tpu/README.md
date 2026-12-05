@@ -237,7 +237,7 @@ Exact Llama-3-8B hidden/FFN/GQA geometry (`d=4096, 32L, 32Q/8KV, head_dim=128, f
 | Metric | Pixel Tensor G5 (`buenos_a0`, `PM=5 @ 1,286.4 MHz` + WakeLock) | Cloud TPU `v5e-1` (`TPU v5 lite`, live Colab proof) |
 | --- | --- | --- |
 | **Kernel Transport** | `/dev/edgetpu-soc` (`buenos.ko` ABI `1.4`, Litebuf VII, 16-credit ring) | `/dev/vfio/0` (`vfio-pci`, PCI `0x1ae0:0x0063`, `BAR0=4 GiB`, `128` MSI-X) |
-| **Userspace Vendor `.so`** | **`0 B`** (`libopenbuenos` C11/C++17; `DT_NEEDED=[libdl,libm,libc]`) | **`601.67 MB`** (`libtpu.so` `0.0.50`, PJRT `0.116`) — Zero-Python C++17 verified (`MAPS_LIBPYTHON=0`) |
+| **Userspace Vendor `.so`** | **`0 B`** (`libfreetpu` C11/C++17; `DT_NEEDED=[libdl,libm,libc]`) | **`601.67 MB`** (`libtpu.so` `0.0.50`, PJRT `0.116`) — Zero-Python C++17 verified (`MAPS_LIBPYTHON=0`) |
 | **Memory & Peak BW** | Unified LPDDR (`27.59 GB/s` measured @ `1x2048x2048`) + `768 KiB` NM SRAM | `15.748 GiB` HBM2e (**`655.55 GB/s`** streaming triad HBM BW; **`684.27 GB/s`** effective `W8A16` 32L decoder payload throughput, `83.55%` of `819 GB/s` nominal peak) + `128 MiB` VMEM |
 | **Small-Op Floor** | **`60.8–72.8 us`** chained `0xa40` fusion (`152 us` `1x2048x2048`) | **`124.5–126.9 us`** sync PJRT floor; **`32.0 us`** amortized when async-pipelined (`100x`) |
 | **Peak Matrix Compute** | `983.6 INT8 GOPS` @ `177.2 mW` (**`5.55 TOPS/W`**) | **`180.36 TFLOP/s`** BF16 (C++ PJRT) / **`350.69 TOPS`** INT8 |

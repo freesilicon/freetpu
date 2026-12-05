@@ -2,7 +2,7 @@
 #include "freetile/buenos_emitter.hpp"
 #include "freetile/tile_ir.hpp"
 
-#include "ob_internal.h"
+#include "freetpu_internal.h"
 #include "freetpu.h"
 
 #include <cmath>
@@ -62,13 +62,13 @@ std::vector<int32_t> make_bias(uint32_t n, uint32_t seed) {
 
 uint32_t to_ob_act(freetile::EpilogueActivation act) {
     switch (act) {
-        case freetile::EpilogueActivation::NONE: return OB_ACT_NONE;
-        case freetile::EpilogueActivation::RELU: return OB_ACT_RELU;
-        case freetile::EpilogueActivation::RELU6: return OB_ACT_RELU6;
-        case freetile::EpilogueActivation::SILU: return OB_ACT_SILU;
-        case freetile::EpilogueActivation::GELU: return OB_ACT_GELU;
+        case freetile::EpilogueActivation::NONE: return FREETPU_ACT_NONE;
+        case freetile::EpilogueActivation::RELU: return FREETPU_ACT_RELU;
+        case freetile::EpilogueActivation::RELU6: return FREETPU_ACT_RELU6;
+        case freetile::EpilogueActivation::SILU: return FREETPU_ACT_SILU;
+        case freetile::EpilogueActivation::GELU: return FREETPU_ACT_GELU;
     }
-    return OB_ACT_NONE;
+    return FREETPU_ACT_NONE;
 }
 
 bool compare_bytes(const char* label,
@@ -94,10 +94,10 @@ bool compare_bytes(const char* label,
 }
 
 bool verify_dgc0_inspector_parity(const std::vector<uint8_t>& dgc0, std::string* err) {
-    ob::ParsedDgc0 ob_parsed;
-    std::string ob_err;
-    if (ob::parse_dgc0_buffer(dgc0.data(), dgc0.size(), &ob_parsed, &ob_err) != OB_OK) {
-        *err = "ob::parse_dgc0_buffer failed: " + ob_err;
+    ob::ParsedDgc0 freetpu_parsed;
+    std::string freetpu_err;
+    if (ob::parse_dgc0_buffer(dgc0.data(), dgc0.size(), &freetpu_parsed, &freetpu_err) != FREETPU_OK) {
+        *err = "ob::parse_dgc0_buffer failed: " + freetpu_err;
         return false;
     }
     freetile::BuenosDgc0Summary ft_parsed;
@@ -106,19 +106,19 @@ bool verify_dgc0_inspector_parity(const std::vector<uint8_t>& dgc0, std::string*
         *err = "inspect_buenos_dgc0 failed: " + ft_err;
         return false;
     }
-    if (ft_parsed.input_sizes != ob_parsed.input_sizes ||
-        ft_parsed.output_sizes != ob_parsed.output_sizes ||
-        ft_parsed.ext0_offset != ob_parsed.ext_dive_vm_ir.offset ||
-        ft_parsed.ext0_size != ob_parsed.ext_dive_vm_ir.size ||
-        ft_parsed.ext1_offset != ob_parsed.ext_dive_image.offset ||
-        ft_parsed.ext1_size != ob_parsed.ext_dive_image.size ||
-        ft_parsed.has_params != ob_parsed.has_params ||
-        ft_parsed.ext2_offset != ob_parsed.ext_params.offset ||
-        ft_parsed.ext2_size != ob_parsed.ext_params.size ||
-        ft_parsed.dive_scratch_size != ob_parsed.dive_scratch_size ||
-        ft_parsed.compiler_cl != ob_parsed.compiler_cl ||
-        ft_parsed.exec_field_14 != ob_parsed.exec_field_14 ||
-        ft_parsed.cluster_id != ob_parsed.cluster_id) {
+    if (ft_parsed.input_sizes != freetpu_parsed.input_sizes ||
+        ft_parsed.output_sizes != freetpu_parsed.output_sizes ||
+        ft_parsed.ext0_offset != freetpu_parsed.ext_dive_vm_ir.offset ||
+        ft_parsed.ext0_size != freetpu_parsed.ext_dive_vm_ir.size ||
+        ft_parsed.ext1_offset != freetpu_parsed.ext_dive_image.offset ||
+        ft_parsed.ext1_size != freetpu_parsed.ext_dive_image.size ||
+        ft_parsed.has_params != freetpu_parsed.has_params ||
+        ft_parsed.ext2_offset != freetpu_parsed.ext_params.offset ||
+        ft_parsed.ext2_size != freetpu_parsed.ext_params.size ||
+        ft_parsed.dive_scratch_size != freetpu_parsed.dive_scratch_size ||
+        ft_parsed.compiler_cl != freetpu_parsed.compiler_cl ||
+        ft_parsed.exec_field_14 != freetpu_parsed.exec_field_14 ||
+        ft_parsed.cluster_id != freetpu_parsed.cluster_id) {
         *err = "inspect_buenos_dgc0 summary diverged from ob::parse_dgc0_buffer";
         return false;
     }
@@ -173,8 +173,8 @@ bool verify_w8a8_case(const W8A8Case& tc,
 
     const freetile::BuenosEmitResult ft_res = freetile::emit_buenos_kernel(kernel, opts);
 
-    // Emit reference via libopenbuenos.
-    ob_gemm_desc_t desc{};
+    // Emit reference via libfreetpu.
+    freetpu_gemm_desc_t desc{};
     desc.m_dim = tc.m;
     desc.k_dim = tc.k;
     desc.n_dim = tc.n;
@@ -188,36 +188,36 @@ bool verify_w8a8_case(const W8A8Case& tc,
     desc.zp_out = tc.zp_out;
     desc.activation = to_ob_act(tc.act);
 
-    ob::GemmSynthResult ob_parts;
-    std::string ob_err;
-    if (ob::synthesize_gemm_parts(desc, &ob_parts, &ob_err) != OB_OK) {
-        *err = "ob::synthesize_gemm_parts failed: " + ob_err;
+    ob::GemmSynthResult freetpu_parts;
+    std::string freetpu_err;
+    if (ob::synthesize_gemm_parts(desc, &freetpu_parts, &freetpu_err) != FREETPU_OK) {
+        *err = "ob::synthesize_gemm_parts failed: " + freetpu_err;
         return false;
     }
-    std::vector<uint8_t> ob_dgc0;
-    if (ob::build_dgc0_from_parts(desc, ob_parts, dummy_interp.data(), dummy_interp.size(),
-                                  &ob_dgc0, &ob_err) != OB_OK) {
-        *err = "ob::build_dgc0_from_parts failed: " + ob_err;
+    std::vector<uint8_t> freetpu_dgc0;
+    if (ob::build_dgc0_from_parts(desc, freetpu_parts, dummy_interp.data(), dummy_interp.size(),
+                                  &freetpu_dgc0, &freetpu_err) != FREETPU_OK) {
+        *err = "ob::build_dgc0_from_parts failed: " + freetpu_err;
         return false;
     }
 
-    if (ft_res.exec_field_14 != ob_parts.exec_field_14) {
+    if (ft_res.exec_field_14 != freetpu_parts.exec_field_14) {
         *err = "exec_field_14 mismatch";
         return false;
     }
-    if (ft_res.dive_scratch_size != ob_parts.dive_scratch_size) {
+    if (ft_res.dive_scratch_size != freetpu_parts.dive_scratch_size) {
         *err = "dive_scratch_size mismatch";
         return false;
     }
     for (int ci = 0; ci < 7; ++ci) {
         const std::string tag = "chunk[" + std::to_string(ci) + "]";
-        if (!compare_bytes(tag.c_str(), ft_res.chunks[ci], ob_parts.chunks[ci], err)) {
+        if (!compare_bytes(tag.c_str(), ft_res.chunks[ci], freetpu_parts.chunks[ci], err)) {
             return false;
         }
     }
-    if (!compare_bytes("ext0_dive", ft_res.ext0_dive, ob_parts.ext0_dive, err)) return false;
-    if (!compare_bytes("ext2_params", ft_res.ext2_params, ob_parts.ext2_params, err)) return false;
-    if (!compare_bytes("dgc0", ft_res.dgc0, ob_dgc0, err)) return false;
+    if (!compare_bytes("ext0_dive", ft_res.ext0_dive, freetpu_parts.ext0_dive, err)) return false;
+    if (!compare_bytes("ext2_params", ft_res.ext2_params, freetpu_parts.ext2_params, err)) return false;
+    if (!compare_bytes("dgc0", ft_res.dgc0, freetpu_dgc0, err)) return false;
     if (!verify_dgc0_inspector_parity(ft_res.dgc0, err)) return false;
     return true;
 }
@@ -330,7 +330,7 @@ int main() {
             return 1;
         }
     }
-    std::printf("PASS [1/7]: 81/81 W8A8 multi-tile shapes bit-exact vs libopenbuenos (0 byte diffs)\n");
+    std::printf("PASS [1/7]: 81/81 W8A8 multi-tile shapes bit-exact vs libfreetpu (0 byte diffs)\n");
 
     // -------------------------------------------------------------------------
     // 2. 14+ M=1 large-tile (lt_1x*) shapes (16-core & 9-core, bias & no-bias).
@@ -354,7 +354,7 @@ int main() {
             return 1;
         }
     }
-    std::printf("PASS [2/7]: %zu/%zu lt_1x* shapes bit-exact vs libopenbuenos (0 byte diffs)\n",
+    std::printf("PASS [2/7]: %zu/%zu lt_1x* shapes bit-exact vs libfreetpu (0 byte diffs)\n",
                 lt_1x_shapes.size(), lt_1x_shapes.size());
 
     // -------------------------------------------------------------------------
@@ -379,7 +379,7 @@ int main() {
             return 1;
         }
     }
-    std::printf("PASS [3/7]: %zu/%zu lt_64x* batched prefill shapes bit-exact vs libopenbuenos (0 byte diffs)\n",
+    std::printf("PASS [3/7]: %zu/%zu lt_64x* batched prefill shapes bit-exact vs libfreetpu (0 byte diffs)\n",
                 lt_64x_shapes.size(), lt_64x_shapes.size());
 
     // -------------------------------------------------------------------------
@@ -421,34 +421,34 @@ int main() {
             CHECK_TRUE(ft_res.resolved_mode == freetile::BuenosKernelMode::W8A16_PT_1X,
                        "AUTO mode resolves BF16/FP16 1xKxN to W8A16_PT_1X");
 
-            ob::GemmSynthResult ob_parts;
-            std::vector<uint8_t> ob_dgc0;
-            std::string ob_err;
-            CHECK_TRUE(ob::synthesize_w8a16_pt_1x_parts(k, n, pt_scale, weights.data(), &ob_parts, &ob_err) == OB_OK,
-                       ("ob::synthesize_w8a16_pt_1x_parts failed: " + ob_err).c_str());
+            ob::GemmSynthResult freetpu_parts;
+            std::vector<uint8_t> freetpu_dgc0;
+            std::string freetpu_err;
+            CHECK_TRUE(ob::synthesize_w8a16_pt_1x_parts(k, n, pt_scale, weights.data(), &freetpu_parts, &freetpu_err) == FREETPU_OK,
+                       ("ob::synthesize_w8a16_pt_1x_parts failed: " + freetpu_err).c_str());
             CHECK_TRUE(ob::build_dgc0_w8a16_pt_1x(k, n, pt_scale, weights.data(),
                                                   dummy_interp.data(), dummy_interp.size(),
-                                                  &ob_dgc0, &ob_err) == OB_OK,
-                       ("ob::build_dgc0_w8a16_pt_1x failed: " + ob_err).c_str());
+                                                  &freetpu_dgc0, &freetpu_err) == FREETPU_OK,
+                       ("ob::build_dgc0_w8a16_pt_1x failed: " + freetpu_err).c_str());
 
             std::string cmp_err;
-            CHECK_TRUE(ft_res.exec_field_14 == ob_parts.exec_field_14, "W8A16 exec_field_14 parity");
-            CHECK_TRUE(ft_res.dive_scratch_size == ob_parts.dive_scratch_size, "W8A16 dive_scratch_size parity");
+            CHECK_TRUE(ft_res.exec_field_14 == freetpu_parts.exec_field_14, "W8A16 exec_field_14 parity");
+            CHECK_TRUE(ft_res.dive_scratch_size == freetpu_parts.dive_scratch_size, "W8A16 dive_scratch_size parity");
             for (int ci = 0; ci < 7; ++ci) {
                 const std::string tag = "w8a16 chunk[" + std::to_string(ci) + "]";
-                CHECK_TRUE(compare_bytes(tag.c_str(), ft_res.chunks[ci], ob_parts.chunks[ci], &cmp_err),
+                CHECK_TRUE(compare_bytes(tag.c_str(), ft_res.chunks[ci], freetpu_parts.chunks[ci], &cmp_err),
                            cmp_err.c_str());
             }
-            CHECK_TRUE(compare_bytes("w8a16 ext0_dive", ft_res.ext0_dive, ob_parts.ext0_dive, &cmp_err),
+            CHECK_TRUE(compare_bytes("w8a16 ext0_dive", ft_res.ext0_dive, freetpu_parts.ext0_dive, &cmp_err),
                        cmp_err.c_str());
-            CHECK_TRUE(compare_bytes("w8a16 ext2_params", ft_res.ext2_params, ob_parts.ext2_params, &cmp_err),
+            CHECK_TRUE(compare_bytes("w8a16 ext2_params", ft_res.ext2_params, freetpu_parts.ext2_params, &cmp_err),
                        cmp_err.c_str());
-            CHECK_TRUE(compare_bytes("w8a16 dgc0", ft_res.dgc0, ob_dgc0, &cmp_err), cmp_err.c_str());
+            CHECK_TRUE(compare_bytes("w8a16 dgc0", ft_res.dgc0, freetpu_dgc0, &cmp_err), cmp_err.c_str());
             CHECK_TRUE(verify_dgc0_inspector_parity(ft_res.dgc0, &cmp_err), cmp_err.c_str());
             ++w8a16_count;
         }
     }
-    std::printf("PASS [4/7]: %zu/%zu W8A16/BF16 shapes bit-exact vs libopenbuenos (0 byte diffs)\n",
+    std::printf("PASS [4/7]: %zu/%zu W8A16/BF16 shapes bit-exact vs libfreetpu (0 byte diffs)\n",
                 w8a16_count, w8a16_count);
 
     // -------------------------------------------------------------------------
@@ -515,9 +515,9 @@ int main() {
             return 1;
         }
 
-        // Compare against libopenbuenos. For decoupled (s_mid > 0), synthesize base NONE
+        // Compare against libfreetpu. For decoupled (s_mid > 0), synthesize base NONE
         // with (s_mid, zp_mid) and apply ob::apply_mode_a_fusion_c5 identically.
-        ob_gemm_desc_t desc{};
+        freetpu_gemm_desc_t desc{};
         desc.m_dim = fc.m;
         desc.k_dim = fc.k;
         desc.n_dim = fc.n;
@@ -529,51 +529,51 @@ int main() {
         desc.zp_w = 0;
         desc.s_out = (fc.s_mid > 0.0f) ? fc.s_mid : fc.s_out;
         desc.zp_out = (fc.s_mid > 0.0f) ? fc.zp_mid : fc.zp_out;
-        desc.activation = (fc.s_mid > 0.0f) ? static_cast<uint32_t>(OB_ACT_NONE) : to_ob_act(fc.act);
+        desc.activation = (fc.s_mid > 0.0f) ? static_cast<uint32_t>(FREETPU_ACT_NONE) : to_ob_act(fc.act);
 
-        ob::GemmSynthResult ob_parts;
-        std::string ob_err;
-        CHECK_TRUE(ob::synthesize_gemm_parts(desc, &ob_parts, &ob_err) == OB_OK,
-                   ("ob::synthesize_gemm_parts fusion failed: " + ob_err).c_str());
+        ob::GemmSynthResult freetpu_parts;
+        std::string freetpu_err;
+        CHECK_TRUE(ob::synthesize_gemm_parts(desc, &freetpu_parts, &freetpu_err) == FREETPU_OK,
+                   ("ob::synthesize_gemm_parts fusion failed: " + freetpu_err).c_str());
 
         if (fc.s_mid > 0.0f) {
-            float ob_err_lsb = 0.0f;
-            CHECK_TRUE(ob::apply_mode_a_fusion_c5(&ob_parts.chunks[5], to_ob_act(fc.act),
+            float freetpu_err_lsb = 0.0f;
+            CHECK_TRUE(ob::apply_mode_a_fusion_c5(&freetpu_parts.chunks[5], to_ob_act(fc.act),
                                                   fc.s_mid, fc.zp_mid, fc.s_out, fc.zp_out,
-                                                  &ob_err_lsb, &ob_err) == OB_OK,
-                       ("ob::apply_mode_a_fusion_c5 failed: " + ob_err).c_str());
+                                                  &freetpu_err_lsb, &freetpu_err) == FREETPU_OK,
+                       ("ob::apply_mode_a_fusion_c5 failed: " + freetpu_err).c_str());
             // Rebuild ext0_dive? In decoupled test verify chunk[5] & simulator parity directly.
             std::string cmp_err;
-            CHECK_TRUE(compare_bytes("decoupled fusion chunk[5]", ft_res.chunks[5], ob_parts.chunks[5], &cmp_err),
+            CHECK_TRUE(compare_bytes("decoupled fusion chunk[5]", ft_res.chunks[5], freetpu_parts.chunks[5], &cmp_err),
                        cmp_err.c_str());
-            CHECK_TRUE(std::fabs(ft_res.mode_a_max_lsb_err - ob_err_lsb) < 1e-6f,
+            CHECK_TRUE(std::fabs(ft_res.mode_a_max_lsb_err - freetpu_err_lsb) < 1e-6f,
                        "decoupled mode_a_max_lsb_err exact match");
         } else {
-            std::vector<uint8_t> ob_dgc0;
-            CHECK_TRUE(ob::build_dgc0_from_parts(desc, ob_parts, dummy_interp.data(), dummy_interp.size(),
-                                                 &ob_dgc0, &ob_err) == OB_OK,
-                       ("ob::build_dgc0_from_parts fusion failed: " + ob_err).c_str());
+            std::vector<uint8_t> freetpu_dgc0;
+            CHECK_TRUE(ob::build_dgc0_from_parts(desc, freetpu_parts, dummy_interp.data(), dummy_interp.size(),
+                                                 &freetpu_dgc0, &freetpu_err) == FREETPU_OK,
+                       ("ob::build_dgc0_from_parts fusion failed: " + freetpu_err).c_str());
             std::string cmp_err;
             for (int ci = 0; ci < 7; ++ci) {
                 const std::string tag = "fusion chunk[" + std::to_string(ci) + "]";
-                CHECK_TRUE(compare_bytes(tag.c_str(), ft_res.chunks[ci], ob_parts.chunks[ci], &cmp_err),
+                CHECK_TRUE(compare_bytes(tag.c_str(), ft_res.chunks[ci], freetpu_parts.chunks[ci], &cmp_err),
                            cmp_err.c_str());
             }
-            CHECK_TRUE(compare_bytes("fusion ext0_dive", ft_res.ext0_dive, ob_parts.ext0_dive, &cmp_err),
+            CHECK_TRUE(compare_bytes("fusion ext0_dive", ft_res.ext0_dive, freetpu_parts.ext0_dive, &cmp_err),
                        cmp_err.c_str());
-            CHECK_TRUE(compare_bytes("fusion dgc0", ft_res.dgc0, ob_dgc0, &cmp_err), cmp_err.c_str());
+            CHECK_TRUE(compare_bytes("fusion dgc0", ft_res.dgc0, freetpu_dgc0, &cmp_err), cmp_err.c_str());
         }
 
         // 256-codeword exact Horner simulator parity.
         int8_t ft_sim[256];
-        int8_t ob_sim[256];
+        int8_t freetpu_sim[256];
         std::string sim_err;
         CHECK_TRUE(freetile::buenos_simulate_c5_mode_a_fused(ft_res.chunks[5], all_u_mid, 256, ft_sim, &sim_err),
                    ("buenos_simulate_c5_mode_a_fused failed: " + sim_err).c_str());
-        CHECK_TRUE(ob::simulate_c5_mode_a_fused(ob_parts.chunks[5], all_u_mid, 256, ob_sim, &ob_err) == OB_OK,
-                   ("ob::simulate_c5_mode_a_fused failed: " + ob_err).c_str());
-        CHECK_TRUE(std::memcmp(ft_sim, ob_sim, 256) == 0,
-                   "256-codeword Horner simulator matches libopenbuenos byte-for-byte");
+        CHECK_TRUE(ob::simulate_c5_mode_a_fused(freetpu_parts.chunks[5], all_u_mid, 256, freetpu_sim, &freetpu_err) == FREETPU_OK,
+                   ("ob::simulate_c5_mode_a_fused failed: " + freetpu_err).c_str());
+        CHECK_TRUE(std::memcmp(ft_sim, freetpu_sim, 256) == 0,
+                   "256-codeword Horner simulator matches libfreetpu byte-for-byte");
     }
     std::printf("PASS [5/7]: %zu/%zu Mode-A fused SiLU/GELU epilogues + 256-codeword Horner parity bit-exact\n",
                 fusion_cases.size(), fusion_cases.size());
@@ -605,28 +605,28 @@ int main() {
         opts.dive_interp_size = dummy_interp.size();
         const freetile::BuenosEmitResult ft_res = freetile::emit_buenos_kernel(kernel, opts);
 
-        ob_gemm_desc_t desc{};
+        freetpu_gemm_desc_t desc{};
         desc.m_dim = m;
         desc.k_dim = k;
         desc.n_dim = n;
         desc.s_in = 0.03125f;
         desc.s_w = 0.015625f;
         desc.s_out = 0.0625f;
-        desc.activation = OB_ACT_NONE;
-        std::vector<uint8_t> ob_dgc0;
-        uint32_t ob_ext2_bytes = 0;
-        std::string ob_err;
+        desc.activation = FREETPU_ACT_NONE;
+        std::vector<uint8_t> freetpu_dgc0;
+        uint32_t freetpu_ext2_bytes = 0;
+        std::string freetpu_err;
         CHECK_TRUE(ob::build_dgc0_dyn_weights(desc, dummy_interp.data(), dummy_interp.size(),
-                                              &ob_dgc0, &ob_ext2_bytes, &ob_err) == OB_OK,
-                   ("ob::build_dgc0_dyn_weights failed: " + ob_err).c_str());
+                                              &freetpu_dgc0, &freetpu_ext2_bytes, &freetpu_err) == FREETPU_OK,
+                   ("ob::build_dgc0_dyn_weights failed: " + freetpu_err).c_str());
 
         std::string cmp_err;
-        CHECK_TRUE(ft_res.ext2_bytes == ob_ext2_bytes, "dyn_weights ext2_bytes parity");
+        CHECK_TRUE(ft_res.ext2_bytes == freetpu_ext2_bytes, "dyn_weights ext2_bytes parity");
         CHECK_TRUE(ft_res.ext2_params.empty(), "dyn_weights has empty embedded ext2_params");
-        CHECK_TRUE(compare_bytes("dyn_weights dgc0", ft_res.dgc0, ob_dgc0, &cmp_err), cmp_err.c_str());
+        CHECK_TRUE(compare_bytes("dyn_weights dgc0", ft_res.dgc0, freetpu_dgc0, &cmp_err), cmp_err.c_str());
         CHECK_TRUE(verify_dgc0_inspector_parity(ft_res.dgc0, &cmp_err), cmp_err.c_str());
     }
-    std::printf("PASS [6/7]: %zu/%zu W8A8_DYN_WEIGHTS 2-input DGC0 executables bit-exact vs libopenbuenos\n",
+    std::printf("PASS [6/7]: %zu/%zu W8A8_DYN_WEIGHTS 2-input DGC0 executables bit-exact vs libfreetpu\n",
                 dyn_shapes.size(), dyn_shapes.size());
 
     // -------------------------------------------------------------------------
@@ -636,20 +636,20 @@ int main() {
         const auto w = make_weights(32, 64, 777u);
         const auto b = make_bias(32, 778u);
         const auto ft_p = freetile::buenos_pack_ext2(32, 64, w.data(), b.data(), true);
-        const auto ob_p = ob::pack_ext2_for_tile(32, 64, w.data(), b.data());
+        const auto freetpu_p = ob::pack_ext2_for_tile(32, 64, w.data(), b.data());
         std::string cmp_err;
-        CHECK_TRUE(compare_bytes("pack_ext2", ft_p, ob_p, &cmp_err), cmp_err.c_str());
+        CHECK_TRUE(compare_bytes("pack_ext2", ft_p, freetpu_p, &cmp_err), cmp_err.c_str());
 
         const auto w64 = make_weights(576, 576, 779u);
         const auto b64 = make_bias(576, 780u);
         const auto ft_p64 = freetile::buenos_pack_ext2_lt_64x(576, 576, w64.data(), b64.data());
-        const auto ob_p64 = ob::pack_ext2_for_lt_64x(576, 576, w64.data(), b64.data());
-        CHECK_TRUE(compare_bytes("pack_ext2_lt_64x", ft_p64, ob_p64, &cmp_err), cmp_err.c_str());
+        const auto freetpu_p64 = ob::pack_ext2_for_lt_64x(576, 576, w64.data(), b64.data());
+        CHECK_TRUE(compare_bytes("pack_ext2_lt_64x", ft_p64, freetpu_p64, &cmp_err), cmp_err.c_str());
 
         const auto w16 = make_weights(512, 512, 781u);
         const auto ft_w16 = freetile::buenos_pack_w8a16_ext2(512, 512, w16.data());
-        const auto ob_w16 = ob::pack_w8a16_ext2(512, 512, w16.data());
-        CHECK_TRUE(compare_bytes("pack_w8a16_ext2", ft_w16, ob_w16, &cmp_err), cmp_err.c_str());
+        const auto freetpu_w16 = ob::pack_w8a16_ext2(512, 512, w16.data());
+        CHECK_TRUE(compare_bytes("pack_w8a16_ext2", ft_w16, freetpu_w16, &cmp_err), cmp_err.c_str());
 
         // Pre-packed ext[2] passed directly via opts.packed_params produces identical DGC0.
         freetile::TileKernel k_pre;
@@ -673,7 +673,7 @@ int main() {
         const auto r_pre = freetile::emit_buenos_kernel(k_pre, o_pre);
         CHECK_TRUE(compare_bytes("prepacked dgc0", r_pre.dgc0, r_raw.dgc0, &cmp_err), cmp_err.c_str());
 
-        // Out-of-envelope shapes must be cleanly rejected identically to libopenbuenos.
+        // Out-of-envelope shapes must be cleanly rejected identically to libfreetpu.
         const std::array<std::array<uint32_t, 3>, 4> bad_shapes = {{
             {24u, 64u, 48u},
             {48u, 64u, 32u},
@@ -688,7 +688,7 @@ int main() {
                            freetile::DType::S8, freetile::DType::S8,
                            freetile::EpilogueActivation::NONE, &bad_k, &bad_r),
                        "Out-of-envelope shape rejected by plan_buenos_matmul_kernel");
-            ob_gemm_desc_t bad_desc{};
+            freetpu_gemm_desc_t bad_desc{};
             bad_desc.m_dim = bs[0];
             bad_desc.k_dim = bs[1];
             bad_desc.n_dim = bs[2];
@@ -697,8 +697,8 @@ int main() {
             bad_desc.s_out = 0.0625f;
             ob::GemmSynthResult bad_ob;
             std::string bad_ob_err;
-            CHECK_TRUE(ob::synthesize_gemm_parts(bad_desc, &bad_ob, &bad_ob_err) != OB_OK,
-                       "Out-of-envelope shape rejected identically by libopenbuenos");
+            CHECK_TRUE(ob::synthesize_gemm_parts(bad_desc, &bad_ob, &bad_ob_err) != FREETPU_OK,
+                       "Out-of-envelope shape rejected identically by libfreetpu");
         }
     }
     std::printf("PASS [7/10]: weight packers, pre-packed ext[2], and shape rejection parity verified\n");
@@ -783,66 +783,66 @@ int main() {
             CHECK_TRUE(compare_bytes("swiglu throw wrapper dgc0", ft_throw_res.dgc0, ft_res.dgc0, &cmp_err),
                        cmp_err.c_str());
 
-            // Legacy ob_gemm_emitter oracle.
-            ob_swiglu_int8_desc_t ob_desc{};
-            ob_desc.m_dim = sc.m;
-            ob_desc.k_dim = sc.k;
-            ob_desc.h_dim = sc.h;
-            ob_desc.n_dim = sc.n;
-            ob_desc.wg_hk = wg.data();
-            ob_desc.bg_h = sc.with_bias ? bg.data() : nullptr;
-            ob_desc.wu_hk = wu.data();
-            ob_desc.bu_h = sc.with_bias ? bu.data() : nullptr;
-            ob_desc.wd_nh = wd.data();
-            ob_desc.bd_n = sc.with_bias ? bd.data() : nullptr;
-            ob_desc.s_in = sc.s_in;
-            ob_desc.s_wg = sc.s_wg;
-            ob_desc.s_gate = sc.s_gate;
-            ob_desc.s_wu = sc.s_wu;
-            ob_desc.s_up = sc.s_up;
-            ob_desc.s_silu = sc.s_silu;
-            ob_desc.s_prod = sc.s_prod;
-            ob_desc.s_wd = sc.s_wd;
-            ob_desc.s_out = sc.s_out;
+            // Legacy freetpu_gemm_emitter oracle.
+            freetpu_swiglu_int8_desc_t freetpu_desc{};
+            freetpu_desc.m_dim = sc.m;
+            freetpu_desc.k_dim = sc.k;
+            freetpu_desc.h_dim = sc.h;
+            freetpu_desc.n_dim = sc.n;
+            freetpu_desc.wg_hk = wg.data();
+            freetpu_desc.bg_h = sc.with_bias ? bg.data() : nullptr;
+            freetpu_desc.wu_hk = wu.data();
+            freetpu_desc.bu_h = sc.with_bias ? bu.data() : nullptr;
+            freetpu_desc.wd_nh = wd.data();
+            freetpu_desc.bd_n = sc.with_bias ? bd.data() : nullptr;
+            freetpu_desc.s_in = sc.s_in;
+            freetpu_desc.s_wg = sc.s_wg;
+            freetpu_desc.s_gate = sc.s_gate;
+            freetpu_desc.s_wu = sc.s_wu;
+            freetpu_desc.s_up = sc.s_up;
+            freetpu_desc.s_silu = sc.s_silu;
+            freetpu_desc.s_prod = sc.s_prod;
+            freetpu_desc.s_wd = sc.s_wd;
+            freetpu_desc.s_out = sc.s_out;
 
-            ob::SwigluSynthResult ob_parts{};
-            std::vector<uint8_t> ob_dgc0;
-            std::string ob_err;
-            CHECK_TRUE(ob::build_swiglu_dgc0(ob_desc, dummy_interp.data(), dummy_interp.size(),
-                                             &ob_dgc0, &ob_parts, &ob_err) == OB_OK,
-                       ("ob::build_swiglu_dgc0 failed: " + ob_err).c_str());
+            ob::SwigluSynthResult freetpu_parts{};
+            std::vector<uint8_t> freetpu_dgc0;
+            std::string freetpu_err;
+            CHECK_TRUE(ob::build_swiglu_dgc0(freetpu_desc, dummy_interp.data(), dummy_interp.size(),
+                                             &freetpu_dgc0, &freetpu_parts, &freetpu_err) == FREETPU_OK,
+                       ("ob::build_swiglu_dgc0 failed: " + freetpu_err).c_str());
 
-            CHECK_TRUE(ft_res.exec_field_14 == ob_parts.exec_field_14, "SwiGLU exec_field_14 parity");
-            CHECK_TRUE(ft_res.dive_scratch_size == ob_parts.dive_scratch_size, "SwiGLU dive_scratch_size parity");
-            CHECK_TRUE(ft_res.ext2_bytes == ob_parts.ext2_params.size(), "SwiGLU ext2_bytes parity");
+            CHECK_TRUE(ft_res.exec_field_14 == freetpu_parts.exec_field_14, "SwiGLU exec_field_14 parity");
+            CHECK_TRUE(ft_res.dive_scratch_size == freetpu_parts.dive_scratch_size, "SwiGLU dive_scratch_size parity");
+            CHECK_TRUE(ft_res.ext2_bytes == freetpu_parts.ext2_params.size(), "SwiGLU ext2_bytes parity");
             for (int ci = 0; ci < 11; ++ci) {
                 const std::string tag = "swiglu[" + std::to_string(i) + "] chunk[" + std::to_string(ci) + "]";
-                CHECK_TRUE(compare_bytes(tag.c_str(), ft_res.chunks[ci], ob_parts.chunks[ci], &cmp_err),
+                CHECK_TRUE(compare_bytes(tag.c_str(), ft_res.chunks[ci], freetpu_parts.chunks[ci], &cmp_err),
                            cmp_err.c_str());
             }
-            CHECK_TRUE(compare_bytes("swiglu ext0_dive", ft_res.ext0_dive, ob_parts.ext0_dive, &cmp_err),
+            CHECK_TRUE(compare_bytes("swiglu ext0_dive", ft_res.ext0_dive, freetpu_parts.ext0_dive, &cmp_err),
                        cmp_err.c_str());
-            CHECK_TRUE(compare_bytes("swiglu ext2_params", ft_res.ext2_params, ob_parts.ext2_params, &cmp_err),
+            CHECK_TRUE(compare_bytes("swiglu ext2_params", ft_res.ext2_params, freetpu_parts.ext2_params, &cmp_err),
                        cmp_err.c_str());
-            CHECK_TRUE(compare_bytes("swiglu dgc0", ft_res.dgc0, ob_dgc0, &cmp_err), cmp_err.c_str());
+            CHECK_TRUE(compare_bytes("swiglu dgc0", ft_res.dgc0, freetpu_dgc0, &cmp_err), cmp_err.c_str());
             CHECK_TRUE(verify_dgc0_inspector_parity(ft_res.dgc0, &cmp_err), cmp_err.c_str());
 
-            // Bridge parity via libopenbuenos/src/ob_freetile_bridge.cpp (0 byte diffs vs legacy).
+            // Bridge parity via libfreetpu/src/freetpu_freetile_bridge.cpp (0 byte diffs vs legacy).
             std::vector<uint8_t> bridge_dgc0;
             std::string bridge_err;
-            CHECK_TRUE(ob::freetile_try_emit_swiglu_dgc0(ob_desc, dummy_interp.data(), dummy_interp.size(),
-                                                         &bridge_dgc0, &bridge_err) == OB_OK,
+            CHECK_TRUE(ob::freetile_try_emit_swiglu_dgc0(freetpu_desc, dummy_interp.data(), dummy_interp.size(),
+                                                         &bridge_dgc0, &bridge_err) == FREETPU_OK,
                        ("ob::freetile_try_emit_swiglu_dgc0 failed: " + bridge_err).c_str());
-            CHECK_TRUE(compare_bytes("swiglu bridge dgc0", bridge_dgc0, ob_dgc0, &cmp_err), cmp_err.c_str());
+            CHECK_TRUE(compare_bytes("swiglu bridge dgc0", bridge_dgc0, freetpu_dgc0, &cmp_err), cmp_err.c_str());
 
             // Exact FP32-RNE Horner SwiGLU simulator parity (0 byte diffs vs ob::simulate_swiglu_hw_exact).
             const auto x_in = make_weights(sc.m, sc.k, static_cast<uint32_t>(900u + i));
             std::vector<int8_t> ft_y(static_cast<size_t>(sc.m) * sc.n, 0);
-            std::vector<int8_t> ob_y(static_cast<size_t>(sc.m) * sc.n, 0);
+            std::vector<int8_t> freetpu_y(static_cast<size_t>(sc.m) * sc.n, 0);
             CHECK_TRUE(freetile::buenos_simulate_swiglu_exact(x_in.data(), ft_desc, ft_y.data(), &ft_err),
                        ("buenos_simulate_swiglu_exact failed: " + ft_err).c_str());
-            ob::simulate_swiglu_hw_exact(x_in.data(), ob_desc, ob_y.data());
-            CHECK_TRUE(ft_y == ob_y, "SwiGLU exact Horner simulator matches libopenbuenos byte-for-byte");
+            ob::simulate_swiglu_hw_exact(x_in.data(), freetpu_desc, freetpu_y.data());
+            CHECK_TRUE(ft_y == freetpu_y, "SwiGLU exact Horner simulator matches libfreetpu byte-for-byte");
         }
 
         // Negative validation checks (bad shape, non-positive / NaN scale).
@@ -868,7 +868,7 @@ int main() {
     // -------------------------------------------------------------------------
     // 9. Extended W8A16(FP16) emitter: M=1 K=576 / N=576 (SmolLM2-135M) AND
     //    M=64 batched prefill W8A16_PT_64X (64x576x576, 64x1536x1536, etc.).
-    //    Verifies exact [N/32, K/2, 32, 2] w^0x80 pack parity vs libopenbuenos,
+    //    Verifies exact [N/32, K/2, 32, 2] w^0x80 pack parity vs libfreetpu,
     //    DIVE dt=7 FP32 I/O sizes, 0x980 u32[16]=0x2020_0000, CSR 0x56=0x26,
     //    Core-0 narrow SRAM <= 786,432 B, silicon_verified=false flag, and
     //    ob::freetile_try_emit_w8a16_64x_dgc0 bridge.
@@ -914,10 +914,10 @@ int main() {
                        "K=576/N=576 W8A16_PT_1X marked silicon_verified=false until live rango proof");
             CHECK_TRUE(res.ext2_bytes == n * k, "W8A16 K=576 ext2_bytes == N*K (no scales tail)");
 
-            // Exact [N/32, K/2, 32, 2] w^0x80 weight pack parity vs libopenbuenos.
-            const auto ob_w16 = ob::pack_w8a16_ext2(n, k, weights.data());
+            // Exact [N/32, K/2, 32, 2] w^0x80 weight pack parity vs libfreetpu.
+            const auto freetpu_w16 = ob::pack_w8a16_ext2(n, k, weights.data());
             std::string cmp_err;
-            CHECK_TRUE(compare_bytes("w8a16 576 ext2 pack", res.ext2_params, ob_w16, &cmp_err), cmp_err.c_str());
+            CHECK_TRUE(compare_bytes("w8a16 576 ext2 pack", res.ext2_params, freetpu_w16, &cmp_err), cmp_err.c_str());
             // Verify HibDma 1:2 u8->FP16 marker (0x2020_0000) in chunk[5].
             CHECK_TRUE(contains_u32_le(res.chunks[5], 0x20200000u),
                        "W8A16 K=576 chunk[5] contains 0x980 u32[16]=0x2020_0000");
@@ -939,7 +939,7 @@ int main() {
             std::string br_err;
             CHECK_TRUE(ob::freetile_try_emit_w8a16_dgc0(
                            k, n, 1.0f, weights.data(), dummy_interp.data(), dummy_interp.size(),
-                           &br_dgc0, &br_err) == OB_OK,
+                           &br_dgc0, &br_err) == FREETPU_OK,
                        ("ob::freetile_try_emit_w8a16_dgc0 K=576 failed: " + br_err).c_str());
             CHECK_TRUE(compare_bytes("w8a16 576 bridge dgc0", br_dgc0, res.dgc0, &cmp_err), cmp_err.c_str());
         }
@@ -981,10 +981,10 @@ int main() {
                        "W8A16_PT_64X marked silicon_verified=false until live rango proof");
             CHECK_TRUE(res.ext2_bytes == n * k, "W8A16_PT_64X ext2_bytes == N*K (7-chunk PT, no scales tail)");
 
-            // Exact [N/32, K/2, 32, 2] w^0x80 weight pack parity vs libopenbuenos.
-            const auto ob_w16 = ob::pack_w8a16_ext2(n, k, weights.data());
+            // Exact [N/32, K/2, 32, 2] w^0x80 weight pack parity vs libfreetpu.
+            const auto freetpu_w16 = ob::pack_w8a16_ext2(n, k, weights.data());
             std::string cmp_err;
-            CHECK_TRUE(compare_bytes("w8a16 64x ext2 pack", res.ext2_params, ob_w16, &cmp_err), cmp_err.c_str());
+            CHECK_TRUE(compare_bytes("w8a16 64x ext2 pack", res.ext2_params, freetpu_w16, &cmp_err), cmp_err.c_str());
             // Verify CSR 0x56 = 0x26 encoded as ((0x26 << 7) | 0x56) = 0x1356 in chunk[3].
             CHECK_TRUE(contains_u32_le(res.chunks[3], (0x26u << 7u) | 0x56u),
                        "W8A16_PT_64X chunk[3] encodes CSR 0x56=0x26 (FP32 accum, zero FP16 mid)");
@@ -1009,7 +1009,7 @@ int main() {
             std::string br_err;
             CHECK_TRUE(ob::freetile_try_emit_w8a16_64x_dgc0(
                            k, n, 1.0f, weights.data(), dummy_interp.data(), dummy_interp.size(),
-                           &br_dgc0, &br_err) == OB_OK,
+                           &br_dgc0, &br_err) == FREETPU_OK,
                        ("ob::freetile_try_emit_w8a16_64x_dgc0 failed: " + br_err).c_str());
             CHECK_TRUE(compare_bytes("w8a16 64x bridge dgc0", br_dgc0, res.dgc0, &cmp_err), cmp_err.c_str());
         }

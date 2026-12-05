@@ -85,14 +85,14 @@ Monotonic packet IDs (`pid`) increment sequentially across all chunks; `fc.c[0..
 
 ---
 
-## 4. Practical LLM Strategy for `libopenbuenos` (`SmolLM2-135M` & `Qwen2.5-1.5B`)
+## 4. Practical LLM Strategy for `libfreetpu` (`SmolLM2-135M` & `Qwen2.5-1.5B`)
 
 ### 4.1 Immediate Zero-New-Opcode Win: Horizontal Single-GEMM Fusion (`QKV` & `gate+up`)
 
 Because `Q/K/V` (and `gate`/`up`) share the exact same input activation vector `X` (`[M, K]`), concatenating their weight matrices along `N` into **one larger GEMM** (`[M, K] × [K, N_0 + N_1 + ...]`):
 - **SmolLM2-135M**: `QKV` (`576 -> 576+192+192 = 960`) in **1 VII call** (instead of 3); `gate+up` (`576 -> 1536+1536 = 3072`) in **1 VII call** (instead of 2).
 - **Qwen2.5-1.5B**: `QKV` (`1536 -> 1536+256+256 = 2048`) in **1 VII call** (saving `2 × ~330 us = 0.66 ms/layer = 18.5 ms/tok` on 28 layers); `gate+up` (`1536 -> 2×8960`) tiled by `N` with zero `0x600`/`0x540` concat packets.
-- Works **today** with `libopenbuenos`'s existing single-GEMM synthesizer (`Q8_0`/`Q4_0` per-row dequant) and combines orthogonally with Mode-A `+0 B` `0x640` `SiLU` on the `gate` half.
+- Works **today** with `libfreetpu`'s existing single-GEMM synthesizer (`Q8_0`/`Q4_0` per-row dequant) and combines orthogonally with Mode-A `+0 B` `0x640` `SiLU` on the `gate` half.
 
 ### 4.2 Full Single-VII Multi-Op Chaining (When `ext[2]` Fits SRAM Streaming Budget)
 
@@ -131,4 +131,4 @@ Phase 5 live silicon proved native hardware `W8A16(BF16)` FP32-I/O GEMM on `rang
 | `0x980 w8` | `0x02200000` (`zp=8`) | `(1u << 21) | (zp_w << 22)` (`zp_w = 128` for INT8 `Q8_0`, `zp_w = 8` for INT4 `Q4_0`) |
 | **Bandwidth vs INT8 W8A8** | `1 B/weight` | **Same `1 B/weight` DMA BW**, `0` CPU quant/dequant/outlier-peel overhead, full BF16 activation dynamic range |
 
-> **Recommendation for `libopenbuenos`**: Use `W8A8` (`Q8_0`/`Q4_0` + `perf_mode=5` + FW WakeLock) for maximum decode throughput (`27.6 GB/s`, `983.6 GOPS`), and bring up tiled `W8A16(BF16)` (`zp_w=128` / `zp_w=8`) specifically for outlier-heavy layers (e.g. `down_proj` / `lm_head` / `Qwen2.5` Layer 0–1) to eliminate CPU outlier-peeling overhead.
+> **Recommendation for `libfreetpu`**: Use `W8A8` (`Q8_0`/`Q4_0` + `perf_mode=5` + FW WakeLock) for maximum decode throughput (`27.6 GB/s`, `983.6 GOPS`), and bring up tiled `W8A16(BF16)` (`zp_w=128` / `zp_w=8`) specifically for outlier-heavy layers (e.g. `down_proj` / `lm_head` / `Qwen2.5` Layer 0–1) to eliminate CPU outlier-peeling overhead.

@@ -1,4 +1,4 @@
-#include "ob_internal.h"
+#include "freetpu_internal.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -13,7 +13,7 @@ namespace ob {
 
 namespace {
 
-void destroy_cached_graph_resources(ob_context* ctx, CachedGraph* entry) {
+void destroy_cached_graph_resources(freetpu_context* ctx, CachedGraph* entry) {
   if (!entry) return;
   if (ctx && entry->model_handle != 0u) {
     uint8_t outer_unreg[64]{};
@@ -26,16 +26,16 @@ void destroy_cached_graph_resources(ob_context* ctx, CachedGraph* entry) {
     }
     entry->model_handle = 0u;
   }
-  if (entry->reg_cmd_buf) ob_buffer_free(entry->reg_cmd_buf);
-  if (entry->params_buf && entry->owns_params_buf) ob_buffer_free(entry->params_buf);
-  if (entry->vm_ir_buf) ob_buffer_free(entry->vm_ir_buf);
-  if (entry->image_buf && entry->owns_image_buf) ob_buffer_free(entry->image_buf);
-  if (entry->scratch_buf) ob_buffer_free(entry->scratch_buf);
+  if (entry->reg_cmd_buf) freetpu_buffer_free(entry->reg_cmd_buf);
+  if (entry->params_buf && entry->owns_params_buf) freetpu_buffer_free(entry->params_buf);
+  if (entry->vm_ir_buf) freetpu_buffer_free(entry->vm_ir_buf);
+  if (entry->image_buf && entry->owns_image_buf) freetpu_buffer_free(entry->image_buf);
+  if (entry->scratch_buf) freetpu_buffer_free(entry->scratch_buf);
   delete entry;
 }
 
 // Evict up to `max_evict` unreferenced LRU entries (called with ctx->cache_mu held).
-size_t evict_unreferenced_batch_locked(ob_context* ctx, size_t max_evict) {
+size_t evict_unreferenced_batch_locked(freetpu_context* ctx, size_t max_evict) {
   size_t evicted = 0u;
   auto it = ctx->cache_lru.end();
   while (evicted < max_evict && it != ctx->cache_lru.begin()) {
@@ -55,24 +55,24 @@ size_t evict_unreferenced_batch_locked(ob_context* ctx, size_t max_evict) {
 
 // Must be called with ctx->cache_mu held. Evicts unreferenced LRU entries
 // until cache_lru.size() <= cache_capacity.
-void evict_lru_locked(ob_context* ctx) {
+void evict_lru_locked(freetpu_context* ctx) {
   if (ctx->cache_lru.size() > ctx->cache_capacity) {
     evict_unreferenced_batch_locked(ctx, ctx->cache_lru.size() - ctx->cache_capacity);
   }
 }
 
 // Acquire shared read-only DMA-BUF for ext[1] RV64 DIVE interpreter when identical.
-// Returns OB_OK with `*out_buf` set and `*out_owned` indicating whether caller owns it.
-ob_status_t acquire_image_buf(ob_context* ctx,
+// Returns FREETPU_OK with `*out_buf` set and `*out_owned` indicating whether caller owns it.
+freetpu_status_t acquire_image_buf(freetpu_context* ctx,
                               const uint8_t* image_bytes,
                               size_t image_size,
-                              ob_buffer** out_buf,
+                              freetpu_buffer** out_buf,
                               bool* out_owned) {
   *out_buf = nullptr;
   *out_owned = true;
-  if (!image_bytes || image_size == 0u) return OB_ERR_INVALID_ARG;
+  if (!image_bytes || image_size == 0u) return FREETPU_ERR_INVALID_ARG;
 
-  const char* share_env = std::getenv("OPENBUENOS_SHARE_IMAGE");
+  const char* share_env = std::getenv("FREETPU_SHARE_IMAGE");
   const bool allow_share = !(share_env && share_env[0] == '0' && share_env[1] == '\0');
 
   Sha256Digest digest{};
@@ -85,28 +85,28 @@ ob_status_t acquire_image_buf(ob_context* ctx,
         ctx->shared_image_sha256 == digest) {
       *out_buf = ctx->shared_image_buf;
       *out_owned = false;
-      return OB_OK;
+      return FREETPU_OK;
     }
   }
 
   // Allocate & populate a new buffer outside cache_mu.
   // NOTE: Tensor G5 RV64 DIVE interpreter writes to its in-image .bss tail
   // (~0x9ac00..0x9c000) during RegisterModel, so image_buf MUST be mapped
-  // OB_BUF_BIDIRECTIONAL (matching tpu_baremetal_runner.cpp).
-  ob_buffer* buf = nullptr;
-  ob_status_t st = ob_buffer_alloc(
-      ctx, image_size, OB_BUF_BIDIRECTIONAL | OB_BUF_NO_POOL | OB_BUF_ZERO_INIT, &buf);
-  if (st != OB_OK) return st;
-  st = ob_buffer_write(buf, image_bytes, image_size, 0u);
-  if (st != OB_OK) {
-    ob_buffer_free(buf);
+  // FREETPU_BUF_BIDIRECTIONAL (matching tpu_baremetal_runner.cpp).
+  freetpu_buffer* buf = nullptr;
+  freetpu_status_t st = freetpu_buffer_alloc(
+      ctx, image_size, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_NO_POOL | FREETPU_BUF_ZERO_INIT, &buf);
+  if (st != FREETPU_OK) return st;
+  st = freetpu_buffer_write(buf, image_bytes, image_size, 0u);
+  if (st != FREETPU_OK) {
+    freetpu_buffer_free(buf);
     return st;
   }
 
   if (!allow_share) {
     *out_buf = buf;
     *out_owned = true;
-    return OB_OK;
+    return FREETPU_OK;
   }
 
   std::lock_guard<std::mutex> lk(ctx->cache_mu);
@@ -117,119 +117,119 @@ ob_status_t acquire_image_buf(ob_context* ctx,
     ctx->shared_image_buf = buf;
     *out_buf = buf;
     *out_owned = false;
-    return OB_OK;
+    return FREETPU_OK;
   }
   if (ctx->shared_image_buf && ctx->shared_image_size == image_size &&
       ctx->shared_image_sha256 == digest) {
     // Another thread populated the identical shared buffer first.
-    ob_buffer_free(buf);
+    freetpu_buffer_free(buf);
     *out_buf = ctx->shared_image_buf;
     *out_owned = false;
-    return OB_OK;
+    return FREETPU_OK;
   }
   // Distinct ext[1] image: caller owns its private copy.
   *out_buf = buf;
   *out_owned = true;
-  return OB_OK;
+  return FREETPU_OK;
 }
 
 constexpr size_t kSharedZeroParamsBytes = 8u * 1024u * 1024u;
 
-ob_status_t acquire_shared_zero_params_buf(ob_context* ctx,
+freetpu_status_t acquire_shared_zero_params_buf(freetpu_context* ctx,
                                            size_t needed_bytes,
-                                           ob_buffer** out_buf,
+                                           freetpu_buffer** out_buf,
                                            bool* out_owned) {
   *out_buf = nullptr;
   *out_owned = true;
-  const char* env = std::getenv("OPENBUENOS_SHARE_ZERO_PARAMS");
+  const char* env = std::getenv("FREETPU_SHARE_ZERO_PARAMS");
   if ((env && env[0] == '0' && env[1] == '\0') || needed_bytes > kSharedZeroParamsBytes) {
-    return OB_ERR_UNSUPPORTED;
+    return FREETPU_ERR_UNSUPPORTED;
   }
   {
     std::lock_guard<std::mutex> lk(ctx->cache_mu);
     if (ctx->shared_zero_params_buf) {
       *out_buf = ctx->shared_zero_params_buf;
       *out_owned = false;
-      return OB_OK;
+      return FREETPU_OK;
     }
   }
-  ob_buffer* buf = nullptr;
-  ob_status_t st = ob_buffer_alloc(
+  freetpu_buffer* buf = nullptr;
+  freetpu_status_t st = freetpu_buffer_alloc(
       ctx, kSharedZeroParamsBytes,
-      OB_BUF_BIDIRECTIONAL | OB_BUF_NO_POOL | OB_BUF_ZERO_INIT, &buf);
-  if (st != OB_OK) return st;
+      FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_NO_POOL | FREETPU_BUF_ZERO_INIT, &buf);
+  if (st != FREETPU_OK) return st;
   {
     std::lock_guard<std::mutex> lk(ctx->cache_mu);
     if (!ctx->shared_zero_params_buf) {
       ctx->shared_zero_params_buf = buf;
       *out_buf = buf;
       *out_owned = false;
-      return OB_OK;
+      return FREETPU_OK;
     }
-    ob_buffer_free(buf);
+    freetpu_buffer_free(buf);
     *out_buf = ctx->shared_zero_params_buf;
     *out_owned = false;
-    return OB_OK;
+    return FREETPU_OK;
   }
 }
 
-ob_status_t upload_and_register_graph(ob_context* ctx,
+freetpu_status_t upload_and_register_graph(freetpu_context* ctx,
                                       const uint8_t* blob,
                                       const ParsedDgc0& parsed,
                                       bool share_zero_params,
                                       CachedGraph** out_entry) {
   *out_entry = nullptr;
   CachedGraph* e = new (std::nothrow) CachedGraph();
-  if (!e) return OB_ERR_NO_MEMORY;
+  if (!e) return FREETPU_ERR_NO_MEMORY;
   e->ctx = ctx;
   e->parsed = parsed;
 
-  ob_status_t st = OB_OK;
+  freetpu_status_t st = FREETPU_OK;
   do {
     if (parsed.dive_scratch_size >= UINT32_MAX || parsed.ext_dive_image.size > UINT32_MAX) {
       set_last_error(ctx, "DGC0 scratchpad or image size exceeds 32-bit firmware limit");
-      st = OB_ERR_OVERFLOW;
+      st = FREETPU_ERR_OVERFLOW;
       break;
     }
     size_t scratch_sz =
         parsed.dive_scratch_size > 0u ? static_cast<size_t>(parsed.dive_scratch_size) : 4096u;
-    st = ob_buffer_alloc(ctx, scratch_sz, OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, &e->scratch_buf);
-    if (st != OB_OK) break;
+    st = freetpu_buffer_alloc(ctx, scratch_sz, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_ZERO_INIT, &e->scratch_buf);
+    if (st != FREETPU_OK) break;
 
     st = acquire_image_buf(ctx,
                            blob + parsed.ext_dive_image.offset,
                            static_cast<size_t>(parsed.ext_dive_image.size),
                            &e->image_buf,
                            &e->owns_image_buf);
-    if (st != OB_OK) break;
+    if (st != FREETPU_OK) break;
 
-    st = ob_buffer_alloc(ctx, static_cast<size_t>(parsed.ext_dive_vm_ir.size),
-                         OB_BUF_BIDIRECTIONAL, &e->vm_ir_buf);
-    if (st != OB_OK) break;
-    st = ob_buffer_write(e->vm_ir_buf, blob + parsed.ext_dive_vm_ir.offset,
+    st = freetpu_buffer_alloc(ctx, static_cast<size_t>(parsed.ext_dive_vm_ir.size),
+                         FREETPU_BUF_BIDIRECTIONAL, &e->vm_ir_buf);
+    if (st != FREETPU_OK) break;
+    st = freetpu_buffer_write(e->vm_ir_buf, blob + parsed.ext_dive_vm_ir.offset,
                          static_cast<size_t>(parsed.ext_dive_vm_ir.size), 0u);
-    if (st != OB_OK) break;
+    if (st != FREETPU_OK) break;
 
     struct litebuf_dive_buffer_slice param_slice {};
     uint32_t param_count = 0u;
     if (parsed.has_params) {
       bool shared_ok = false;
       if (share_zero_params) {
-        ob_status_t sst = acquire_shared_zero_params_buf(
+        freetpu_status_t sst = acquire_shared_zero_params_buf(
             ctx, static_cast<size_t>(parsed.ext_params.size),
             &e->params_buf, &e->owns_params_buf);
-        if (sst == OB_OK) {
+        if (sst == FREETPU_OK) {
           shared_ok = true;
         }
       }
       if (!shared_ok) {
         e->owns_params_buf = true;
-        st = ob_buffer_alloc(ctx, static_cast<size_t>(parsed.ext_params.size),
-                             OB_BUF_BIDIRECTIONAL | OB_BUF_ZERO_INIT, &e->params_buf);
-        if (st != OB_OK) break;
-        st = ob_buffer_write(e->params_buf, blob + parsed.ext_params.offset,
+        st = freetpu_buffer_alloc(ctx, static_cast<size_t>(parsed.ext_params.size),
+                             FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_ZERO_INIT, &e->params_buf);
+        if (st != FREETPU_OK) break;
+        st = freetpu_buffer_write(e->params_buf, blob + parsed.ext_params.offset,
                              static_cast<size_t>(parsed.ext_params.size), 0u);
-        if (st != OB_OK) break;
+        if (st != FREETPU_OK) break;
       }
       param_slice.address = e->params_buf->slab.iova;
       param_slice.size_bytes = parsed.ext_params.size;
@@ -243,14 +243,14 @@ ob_status_t upload_and_register_graph(ob_context* ctx,
         param_count ? &param_slice : nullptr, param_count, 0u, 0u);
     if (inner_reg_len == 0u) {
       set_last_error(ctx, "Failed building inner RegisterInterpreterModel Litebuf");
-      st = OB_ERR_OVERFLOW;
+      st = FREETPU_ERR_OVERFLOW;
       break;
     }
 
-    st = ob_buffer_alloc(ctx, inner_reg_len, OB_BUF_BIDIRECTIONAL, &e->reg_cmd_buf);
-    if (st != OB_OK) break;
-    st = ob_buffer_write(e->reg_cmd_buf, inner_reg, inner_reg_len, 0u);
-    if (st != OB_OK) break;
+    st = freetpu_buffer_alloc(ctx, inner_reg_len, FREETPU_BUF_BIDIRECTIONAL, &e->reg_cmd_buf);
+    if (st != FREETPU_OK) break;
+    st = freetpu_buffer_write(e->reg_cmd_buf, inner_reg, inner_reg_len, 0u);
+    if (st != FREETPU_OK) break;
 
     uint8_t cluster = (ctx->cfg.cluster_id != 0u) ? ctx->cfg.cluster_id : parsed.cluster_id;
     struct litebuf_register_model_params rp {};
@@ -275,7 +275,7 @@ ob_status_t upload_and_register_graph(ob_context* ctx,
     size_t outer_reg_len = litebuf_build_vii_register_model(outer_reg, sizeof(outer_reg), &rp);
     if (outer_reg_len == 0u) {
       set_last_error(ctx, "Failed building outer RegisterModel Litebuf");
-      st = OB_ERR_OVERFLOW;
+      st = FREETPU_ERR_OVERFLOW;
       break;
     }
 
@@ -283,11 +283,11 @@ ob_status_t upload_and_register_graph(ob_context* ctx,
     uint16_t resp_code = 0;
     st = device_submit_control(ctx, outer_reg, outer_reg_len, &reg_resp, &resp_code,
                                ctx->cfg.timeout_ms);
-    if (st != OB_OK) break;
+    if (st != FREETPU_OK) break;
     if (reg_resp.response_type != LITEBUF_VII_RESP_REGISTER_MODEL) {
       set_last_error(ctx, "Expected REGISTER_MODEL response type=2, got " +
                               std::to_string(reg_resp.response_type));
-      st = OB_ERR_FW_ERROR;
+      st = FREETPU_ERR_FW_ERROR;
       break;
     }
     e->model_handle = reg_resp.handle;
@@ -295,23 +295,23 @@ ob_status_t upload_and_register_graph(ob_context* ctx,
     // buffer to the slab pool immediately so subsequent registrations reuse it
     // (zero per-graph FD retention and immediate buffer-pool hits).
     if (e->reg_cmd_buf) {
-      ob_buffer_free(e->reg_cmd_buf);
+      freetpu_buffer_free(e->reg_cmd_buf);
       e->reg_cmd_buf = nullptr;
     }
   } while (false);
 
-  if (st != OB_OK) {
+  if (st != FREETPU_OK) {
     destroy_cached_graph_resources(ctx, e);
     return st;
   }
 
   *out_entry = e;
-  return OB_OK;
+  return FREETPU_OK;
 }
 
 }  // namespace
 
-void graph_entry_unref_locked(ob_context* ctx, CachedGraph* entry) {
+void graph_entry_unref_locked(freetpu_context* ctx, CachedGraph* entry) {
   if (!ctx || !entry) return;
   if (entry->ref_count > 0u) entry->ref_count -= 1u;
   if (entry->ref_count == 0u) {
@@ -323,7 +323,7 @@ void graph_entry_unref_locked(ob_context* ctx, CachedGraph* entry) {
   }
 }
 
-void graph_cache_clear(ob_context* ctx) {
+void graph_cache_clear(freetpu_context* ctx) {
   if (!ctx) return;
   std::lock_guard<std::mutex> lk(ctx->cache_mu);
   for (CachedGraph* entry : ctx->cache_lru) {
@@ -334,22 +334,22 @@ void graph_cache_clear(ob_context* ctx) {
   ctx->cache_map.clear();
 }
 
-void shared_image_clear(ob_context* ctx) {
+void shared_image_clear(freetpu_context* ctx) {
   if (!ctx) return;
   std::lock_guard<std::mutex> lk(ctx->cache_mu);
   if (ctx->shared_image_buf) {
-    ob_buffer_free(ctx->shared_image_buf);
+    freetpu_buffer_free(ctx->shared_image_buf);
     ctx->shared_image_buf = nullptr;
   }
   if (ctx->shared_zero_params_buf) {
-    ob_buffer_free(ctx->shared_zero_params_buf);
+    freetpu_buffer_free(ctx->shared_zero_params_buf);
     ctx->shared_zero_params_buf = nullptr;
   }
   ctx->has_shared_image = false;
   ctx->shared_image_size = 0;
 }
 
-bool graph_cache_lookup_entry_u64(ob_context* ctx, uint64_t cache_key, CachedGraph** out_entry) {
+bool graph_cache_lookup_entry_u64(freetpu_context* ctx, uint64_t cache_key, CachedGraph** out_entry) {
   if (!ctx || cache_key == 0u || !out_entry) return false;
   *out_entry = nullptr;
   CacheKey key {};
@@ -370,13 +370,13 @@ bool graph_cache_lookup_entry_u64(ob_context* ctx, uint64_t cache_key, CachedGra
   return true;
 }
 
-bool graph_cache_lookup_u64(ob_context* ctx, uint64_t cache_key, ob_graph_t** out_graph) {
+bool graph_cache_lookup_u64(freetpu_context* ctx, uint64_t cache_key, freetpu_graph_t** out_graph) {
   if (!ctx || cache_key == 0u || !out_graph) return false;
   *out_graph = nullptr;
   CachedGraph* entry = nullptr;
   if (!graph_cache_lookup_entry_u64(ctx, cache_key, &entry)) return false;
 
-  ob_graph* handle = new (std::nothrow) ob_graph();
+  freetpu_graph* handle = new (std::nothrow) freetpu_graph();
   if (!handle) {
     std::lock_guard<std::mutex> lk(ctx->cache_mu);
     entry->ref_count -= 1u;
@@ -389,17 +389,17 @@ bool graph_cache_lookup_u64(ob_context* ctx, uint64_t cache_key, ob_graph_t** ou
   return true;
 }
 
-ob_status_t graph_submit_async_with_params(ob_graph_t* graph,
-                                           ob_buffer* const* inputs,
+freetpu_status_t graph_submit_async_with_params(freetpu_graph_t* graph,
+                                           freetpu_buffer* const* inputs,
                                            uint32_t num_inputs,
-                                           ob_buffer* const* outputs,
+                                           freetpu_buffer* const* outputs,
                                            uint32_t num_outputs,
-                                           const ob_buffer* override_params,
-                                           ob_exec_handle_t* out_handle) {
+                                           const freetpu_buffer* override_params,
+                                           freetpu_exec_handle_t* out_handle) {
   if (!graph || !graph->entry || !graph->entry->ctx || !out_handle) {
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
-  ob_context* ctx = graph->entry->ctx;
+  freetpu_context* ctx = graph->entry->ctx;
   ob::CachedGraph* entry = graph->entry;
 
   {
@@ -407,23 +407,23 @@ ob_status_t graph_submit_async_with_params(ob_graph_t* graph,
     entry->ref_count += 1u;
   }
 
-  ob_status_t st = device_submit_execute_async(
+  freetpu_status_t st = device_submit_execute_async(
       ctx, entry, inputs, num_inputs, outputs, num_outputs, out_handle, override_params);
-  if (st != OB_OK) {
+  if (st != FREETPU_OK) {
     std::lock_guard<std::mutex> lk(ctx->cache_mu);
     graph_entry_unref_locked(ctx, entry);
   }
   return st;
 }
 
-ob_status_t graph_register_dgc0_internal(ob_context* ctx,
+freetpu_status_t graph_register_dgc0_internal(freetpu_context* ctx,
                                          const void* dgc0_bytes,
                                          size_t dgc0_size,
                                          uint64_t cache_key,
                                          bool share_zero_params,
                                          CachedGraph** out_entry,
                                          bool* out_cache_hit) {
-  if (!ctx || !out_entry) return OB_ERR_INVALID_ARG;
+  if (!ctx || !out_entry) return FREETPU_ERR_INVALID_ARG;
   *out_entry = nullptr;
   if (out_cache_hit) *out_cache_hit = false;
 
@@ -432,7 +432,7 @@ ob_status_t graph_register_dgc0_internal(ob_context* ctx,
     key.is_u64 = true;
     key.u64_key = cache_key;
   } else {
-    if (!dgc0_bytes || dgc0_size == 0u) return OB_ERR_INVALID_ARG;
+    if (!dgc0_bytes || dgc0_size == 0u) return FREETPU_ERR_INVALID_ARG;
     key.is_u64 = false;
     sha256_compute(dgc0_bytes, dgc0_size, key.sha256.bytes.data());
   }
@@ -447,28 +447,28 @@ ob_status_t graph_register_dgc0_internal(ob_context* ctx,
       ctx->cache_hits += 1u;
       *out_entry = entry;
       if (out_cache_hit) *out_cache_hit = true;
-      return OB_OK;
+      return FREETPU_OK;
     }
   }
 
   if (!dgc0_bytes || dgc0_size == 0u) {
     set_last_error(ctx, "Cache miss requires non-empty dgc0_bytes");
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
 
   const uint8_t* bytes = static_cast<const uint8_t*>(dgc0_bytes);
   ParsedDgc0 parsed;
   std::string err;
-  ob_status_t st = parse_dgc0_buffer(bytes, dgc0_size, &parsed, &err);
-  if (st != OB_OK) {
+  freetpu_status_t st = parse_dgc0_buffer(bytes, dgc0_size, &parsed, &err);
+  if (st != FREETPU_OK) {
     set_last_error(ctx, err);
     return st;
   }
 
   CachedGraph* new_entry = nullptr;
   st = upload_and_register_graph(ctx, bytes, parsed, share_zero_params, &new_entry);
-  if (st != OB_OK &&
-      (st == OB_ERR_FW_ERROR || st == OB_ERR_NO_MEMORY || st == OB_ERR_IOCTL)) {
+  if (st != FREETPU_OK &&
+      (st == FREETPU_ERR_FW_ERROR || st == FREETPU_ERR_NO_MEMORY || st == FREETPU_ERR_IOCTL)) {
     size_t evicted = 0u;
     {
       std::lock_guard<std::mutex> lk(ctx->cache_mu);
@@ -481,7 +481,7 @@ ob_status_t graph_register_dgc0_internal(ob_context* ctx,
       st = upload_and_register_graph(ctx, bytes, parsed, share_zero_params, &new_entry);
     }
   }
-  if (st != OB_OK) return st;
+  if (st != FREETPU_OK) return st;
 
   new_entry->key = key;
 
@@ -508,57 +508,57 @@ ob_status_t graph_register_dgc0_internal(ob_context* ctx,
       if (out_cache_hit) *out_cache_hit = false;
     }
   }
-  return OB_OK;
+  return FREETPU_OK;
 }
 
 }  // namespace ob
 
 extern "C" {
 
-ob_status_t ob_graph_register_dgc0(ob_context_t* ctx,
+freetpu_status_t freetpu_graph_register_dgc0(freetpu_context_t* ctx,
                                    const void* dgc0_bytes,
                                    size_t dgc0_size,
                                    uint64_t cache_key,
-                                   ob_graph_t** out_graph) {
-  if (!ctx || !out_graph) return OB_ERR_INVALID_ARG;
+                                   freetpu_graph_t** out_graph) {
+  if (!ctx || !out_graph) return FREETPU_ERR_INVALID_ARG;
   *out_graph = nullptr;
 
   ob::CachedGraph* entry = nullptr;
   bool was_hit = false;
-  ob_status_t st = ob::graph_register_dgc0_internal(
+  freetpu_status_t st = ob::graph_register_dgc0_internal(
       ctx, dgc0_bytes, dgc0_size, cache_key, false, &entry, &was_hit);
-  if (st != OB_OK) return st;
+  if (st != FREETPU_OK) return st;
 
-  ob_graph* handle = new (std::nothrow) ob_graph();
+  freetpu_graph* handle = new (std::nothrow) freetpu_graph();
   if (!handle) {
     std::lock_guard<std::mutex> lk(ctx->cache_mu);
     ob::graph_entry_unref_locked(ctx, entry);
-    return OB_ERR_NO_MEMORY;
+    return FREETPU_ERR_NO_MEMORY;
   }
   handle->entry = entry;
   handle->was_cache_hit = was_hit;
   *out_graph = handle;
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t ob_graph_register_dgc0_file(ob_context_t* ctx,
+freetpu_status_t freetpu_graph_register_dgc0_file(freetpu_context_t* ctx,
                                         const char* path,
                                         uint64_t cache_key,
-                                        ob_graph_t** out_graph) {
-  if (!ctx || !path || !path[0] || !out_graph) return OB_ERR_INVALID_ARG;
+                                        freetpu_graph_t** out_graph) {
+  if (!ctx || !path || !path[0] || !out_graph) return FREETPU_ERR_INVALID_ARG;
   *out_graph = nullptr;
 
   int fd = ::open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
     ob::set_last_error(ctx, std::string("open(") + path + ") failed errno=" +
                                 std::to_string(errno));
-    return OB_ERR_IO;
+    return FREETPU_ERR_IO;
   }
   struct stat st {};
   if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
     ::close(fd);
     ob::set_last_error(ctx, std::string("fstat(") + path + ") failed or empty file");
-    return OB_ERR_IO;
+    return FREETPU_ERR_IO;
   }
 
   std::vector<uint8_t> blob(static_cast<size_t>(st.st_size));
@@ -570,7 +570,7 @@ ob_status_t ob_graph_register_dgc0_file(ob_context_t* ctx,
       ::close(fd);
       ob::set_last_error(ctx, std::string("read(") + path + ") failed errno=" +
                                   std::to_string(errno));
-      return OB_ERR_IO;
+      return FREETPU_ERR_IO;
     }
     if (n == 0) break;
     got += static_cast<size_t>(n);
@@ -578,94 +578,94 @@ ob_status_t ob_graph_register_dgc0_file(ob_context_t* ctx,
   ::close(fd);
   blob.resize(got);
 
-  return ob_graph_register_dgc0(ctx, blob.data(), blob.size(), cache_key, out_graph);
+  return freetpu_graph_register_dgc0(ctx, blob.data(), blob.size(), cache_key, out_graph);
 }
 
-void ob_graph_release(ob_graph_t* graph) {
+void freetpu_graph_release(freetpu_graph_t* graph) {
   if (!graph) return;
   ob::CachedGraph* entry = graph->entry;
-  ob_context* ctx = entry ? entry->ctx : nullptr;
+  freetpu_context* ctx = entry ? entry->ctx : nullptr;
   delete graph;
   if (!ctx || !entry) return;
   std::lock_guard<std::mutex> lk(ctx->cache_mu);
   ob::graph_entry_unref_locked(ctx, entry);
 }
 
-ob_status_t ob_graph_get_info(const ob_graph_t* graph, ob_dgc0_info_t* out_info) {
-  if (!graph || !graph->entry || !out_info) return OB_ERR_INVALID_ARG;
+freetpu_status_t freetpu_graph_get_info(const freetpu_graph_t* graph, freetpu_dgc0_info_t* out_info) {
+  if (!graph || !graph->entry || !out_info) return FREETPU_ERR_INVALID_ARG;
   ob::fill_dgc0_info(graph->entry->parsed, graph->entry->model_handle,
                      graph->was_cache_hit, out_info);
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t ob_context_graph_cache_stats(const ob_context_t* ctx,
+freetpu_status_t freetpu_context_graph_cache_stats(const freetpu_context_t* ctx,
                                          size_t* out_entries,
                                          uint64_t* out_hits,
                                          uint64_t* out_misses,
                                          uint64_t* out_evictions) {
-  if (!ctx) return OB_ERR_INVALID_ARG;
-  std::lock_guard<std::mutex> lk(const_cast<ob_context*>(ctx)->cache_mu);
+  if (!ctx) return FREETPU_ERR_INVALID_ARG;
+  std::lock_guard<std::mutex> lk(const_cast<freetpu_context*>(ctx)->cache_mu);
   if (out_entries) *out_entries = ctx->cache_lru.size();
   if (out_hits) *out_hits = ctx->cache_hits;
   if (out_misses) *out_misses = ctx->cache_misses;
   if (out_evictions) *out_evictions = ctx->cache_evictions;
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t ob_graph_submit_async(ob_graph_t* graph,
-                                  ob_buffer_t* const* inputs,
+freetpu_status_t freetpu_graph_submit_async(freetpu_graph_t* graph,
+                                  freetpu_buffer_t* const* inputs,
                                   uint32_t num_inputs,
-                                  ob_buffer_t* const* outputs,
+                                  freetpu_buffer_t* const* outputs,
                                   uint32_t num_outputs,
-                                  ob_exec_handle_t* out_handle) {
+                                  freetpu_exec_handle_t* out_handle) {
   if (!graph || !graph->entry || !graph->entry->ctx || !out_handle) {
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
-  ob_context* ctx = graph->entry->ctx;
+  freetpu_context* ctx = graph->entry->ctx;
   ob::CachedGraph* entry = graph->entry;
 
-  // Pin entry while in-flight so ob_graph_release() is safe before wait()
+  // Pin entry while in-flight so freetpu_graph_release() is safe before wait()
   {
     std::lock_guard<std::mutex> lk(ctx->cache_mu);
     entry->ref_count += 1u;
   }
 
-  ob_status_t st = ob::device_submit_execute_async(
+  freetpu_status_t st = ob::device_submit_execute_async(
       ctx, entry, inputs, num_inputs, outputs, num_outputs, out_handle);
-  if (st != OB_OK) {
+  if (st != FREETPU_OK) {
     std::lock_guard<std::mutex> lk(ctx->cache_mu);
     ob::graph_entry_unref_locked(ctx, entry);
   }
   return st;
 }
 
-ob_status_t ob_graph_wait(ob_context_t* ctx,
-                          ob_exec_handle_t handle,
+freetpu_status_t freetpu_graph_wait(freetpu_context_t* ctx,
+                          freetpu_exec_handle_t handle,
                           uint32_t timeout_ms,
-                          ob_invoke_stats_t* out_stats) {
+                          freetpu_invoke_stats_t* out_stats) {
   return ob::device_wait_handle(ctx, handle, timeout_ms, out_stats);
 }
 
-ob_status_t ob_graph_wait_all(ob_context_t* ctx, uint32_t timeout_ms) {
+freetpu_status_t freetpu_graph_wait_all(freetpu_context_t* ctx, uint32_t timeout_ms) {
   return ob::device_wait_all(ctx, timeout_ms);
 }
 
-ob_status_t ob_graph_invoke(ob_graph_t* graph,
-                            ob_buffer_t* const* inputs,
+freetpu_status_t freetpu_graph_invoke(freetpu_graph_t* graph,
+                            freetpu_buffer_t* const* inputs,
                             uint32_t num_inputs,
-                            ob_buffer_t* const* outputs,
+                            freetpu_buffer_t* const* outputs,
                             uint32_t num_outputs,
-                            ob_invoke_stats_t* out_stats) {
-  if (!graph || !graph->entry || !graph->entry->ctx) return OB_ERR_INVALID_ARG;
-  ob_context* ctx = graph->entry->ctx;
+                            freetpu_invoke_stats_t* out_stats) {
+  if (!graph || !graph->entry || !graph->entry->ctx) return FREETPU_ERR_INVALID_ARG;
+  freetpu_context* ctx = graph->entry->ctx;
 
-  ob_exec_handle_t h = 0;
-  ob_status_t st = ob_graph_submit_async(graph, inputs, num_inputs, outputs, num_outputs, &h);
-  if (st != OB_OK) return st;
+  freetpu_exec_handle_t h = 0;
+  freetpu_status_t st = freetpu_graph_submit_async(graph, inputs, num_inputs, outputs, num_outputs, &h);
+  if (st != FREETPU_OK) return st;
 
-  st = ob_graph_wait(ctx, h, ctx->cfg.timeout_ms, out_stats);
-  if (st == OB_OK && out_stats && graph->was_cache_hit) {
-    out_stats->flags |= OB_STAT_FLAG_CACHE_HIT;
+  st = freetpu_graph_wait(ctx, h, ctx->cfg.timeout_ms, out_stats);
+  if (st == FREETPU_OK && out_stats && graph->was_cache_hit) {
+    out_stats->flags |= FREETPU_STAT_FLAG_CACHE_HIT;
     out_stats->cache_hits = 1u;
   }
   return st;

@@ -1,7 +1,7 @@
 // Host-only guards for buffer-pool slab rounding, worker-pool range claims,
 // and DGC0 scratchpad dimension products. No device access.
 
-#include "ob_internal.h"
+#include "freetpu_internal.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -18,7 +18,7 @@ int g_fails = 0;
 
 void check(bool cond, const char* expr, int line) {
   if (!cond) {
-    std::fprintf(stderr, "FAIL %s:%d %s\n", "openbuenos_pool_guards_test.cpp", line, expr);
+    std::fprintf(stderr, "FAIL %s:%d %s\n", "freetpu_pool_guards_test.cpp", line, expr);
     ++g_fails;
   }
 }
@@ -291,33 +291,33 @@ void test_worker_pool_claim_does_not_reissue() {
 }
 
 void test_slab_round_up_rejects_wrap() {
-  auto* ctx = new (std::nothrow) ob_context();
+  auto* ctx = new (std::nothrow) freetpu_context();
   CHECK(ctx != nullptr);
   if (!ctx) return;
   ctx->mock_mode = true;
 
-  ob_buffer_t* huge = nullptr;
-  const ob_status_t st = ob_buffer_alloc(ctx, SIZE_MAX - 100u, OB_BUF_NO_POOL, &huge);
-  if (huge) ob_buffer_free(huge);
-  CHECK(st == OB_ERR_OVERFLOW);
+  freetpu_buffer_t* huge = nullptr;
+  const freetpu_status_t st = freetpu_buffer_alloc(ctx, SIZE_MAX - 100u, FREETPU_BUF_NO_POOL, &huge);
+  if (huge) freetpu_buffer_free(huge);
+  CHECK(st == FREETPU_ERR_OVERFLOW);
   CHECK(huge == nullptr);
 
-  ob_buffer_t* a = nullptr;
-  ob_buffer_t* b = nullptr;
-  CHECK(ob_buffer_alloc(ctx, 100u, OB_BUF_NO_POOL, &a) == OB_OK);
-  CHECK(ob_buffer_alloc(ctx, 8192u, OB_BUF_NO_POOL, &b) == OB_OK);
+  freetpu_buffer_t* a = nullptr;
+  freetpu_buffer_t* b = nullptr;
+  CHECK(freetpu_buffer_alloc(ctx, 100u, FREETPU_BUF_NO_POOL, &a) == FREETPU_OK);
+  CHECK(freetpu_buffer_alloc(ctx, 8192u, FREETPU_BUF_NO_POOL, &b) == FREETPU_OK);
   CHECK(a && b);
   if (a && b) {
-    CHECK(ob_buffer_size(a) == 100u);
-    CHECK(ob_buffer_size(b) == 8192u);
+    CHECK(freetpu_buffer_size(a) == 100u);
+    CHECK(freetpu_buffer_size(b) == 8192u);
     CHECK(a->slab.alloc_size >= a->requested_size);
     CHECK(b->slab.alloc_size >= b->requested_size);
     CHECK(a->slab.iova != b->slab.iova);
-    std::memset(ob_buffer_data(a), 0x5a, ob_buffer_size(a));
-    std::memset(ob_buffer_data(b), 0xa5, 64u);
+    std::memset(freetpu_buffer_data(a), 0x5a, freetpu_buffer_size(a));
+    std::memset(freetpu_buffer_data(b), 0xa5, 64u);
   }
-  if (a) ob_buffer_free(a);
-  if (b) ob_buffer_free(b);
+  if (a) freetpu_buffer_free(a);
+  if (b) freetpu_buffer_free(b);
   delete ctx;
 }
 
@@ -326,11 +326,11 @@ void test_scratchpad_product_overflow() {
   const std::vector<uint8_t> ok = make_dgc0(ok_dims, 2u);
   ob::ParsedDgc0 parsed;
   std::string err;
-  ob_status_t st = ob::parse_dgc0_buffer(ok.data(), ok.size(), &parsed, &err);
-  if (st != OB_OK) {
+  freetpu_status_t st = ob::parse_dgc0_buffer(ok.data(), ok.size(), &parsed, &err);
+  if (st != FREETPU_OK) {
     std::fprintf(stderr, "valid dgc0 parse failed: %s\n", err.c_str());
   }
-  CHECK(st == OB_OK);
+  CHECK(st == FREETPU_OK);
   CHECK(parsed.dive_scratch_size == 20u);
   CHECK(parsed.input_sizes.size() == 1u && parsed.input_sizes[0] == 16u);
   CHECK(parsed.output_sizes.size() == 1u && parsed.output_sizes[0] == 16u);
@@ -340,7 +340,7 @@ void test_scratchpad_product_overflow() {
   parsed = ob::ParsedDgc0{};
   err.clear();
   st = ob::parse_dgc0_buffer(near_cap.data(), near_cap.size(), &parsed, &err);
-  CHECK(st == OB_OK);
+  CHECK(st == FREETPU_OK);
   CHECK(parsed.dive_scratch_size == 4294901760ULL);
 
   const int32_t four_gib_dims[2] = {65536, 65536};
@@ -348,7 +348,7 @@ void test_scratchpad_product_overflow() {
   parsed = ob::ParsedDgc0{};
   err.clear();
   st = ob::parse_dgc0_buffer(four_gib.data(), four_gib.size(), &parsed, &err);
-  CHECK(st == OB_ERR_OVERFLOW);
+  CHECK(st == FREETPU_ERR_OVERFLOW);
   CHECK(parsed.dive_scratch_size == 0u);
 
   const int32_t u32_max_dims[5] = {3, 5, 17, 257, 65537};
@@ -356,7 +356,7 @@ void test_scratchpad_product_overflow() {
   parsed = ob::ParsedDgc0{};
   err.clear();
   st = ob::parse_dgc0_buffer(u32_max.data(), u32_max.size(), &parsed, &err);
-  CHECK(st == OB_ERR_OVERFLOW);
+  CHECK(st == FREETPU_ERR_OVERFLOW);
   CHECK(parsed.dive_scratch_size == 0u);
 
   const int32_t boom[4] = {65536, 65536, 65536, 65536};
@@ -364,28 +364,28 @@ void test_scratchpad_product_overflow() {
   parsed = ob::ParsedDgc0{};
   err.clear();
   st = ob::parse_dgc0_buffer(bad.data(), bad.size(), &parsed, &err);
-  CHECK(st == OB_ERR_OVERFLOW);
+  CHECK(st == FREETPU_ERR_OVERFLOW);
   CHECK(parsed.dive_scratch_size == 0u);
 
-  ob_config_t cfg = ob_config_default();
+  freetpu_config_t cfg = freetpu_config_default();
   cfg.mock_mode = 1;
-  ob_context_t* ctx = nullptr;
-  CHECK(ob_context_create(&cfg, &ctx) == OB_OK);
+  freetpu_context_t* ctx = nullptr;
+  CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK);
   if (ctx) {
-    ob_graph_t* g_bad = nullptr;
-    CHECK(ob_graph_register_dgc0(ctx, four_gib.data(), four_gib.size(), 0u, &g_bad) == OB_ERR_OVERFLOW);
+    freetpu_graph_t* g_bad = nullptr;
+    CHECK(freetpu_graph_register_dgc0(ctx, four_gib.data(), four_gib.size(), 0u, &g_bad) == FREETPU_ERR_OVERFLOW);
     CHECK(g_bad == nullptr);
 
-    ob_graph_t* g_ok = nullptr;
-    CHECK(ob_graph_register_dgc0(ctx, ok.data(), ok.size(), 0u, &g_ok) == OB_OK);
+    freetpu_graph_t* g_ok = nullptr;
+    CHECK(freetpu_graph_register_dgc0(ctx, ok.data(), ok.size(), 0u, &g_ok) == FREETPU_OK);
     CHECK(g_ok != nullptr);
     if (g_ok) {
-      ob_dgc0_info_t info{};
-      CHECK(ob_graph_get_info(g_ok, &info) == OB_OK);
+      freetpu_dgc0_info_t info{};
+      CHECK(freetpu_graph_get_info(g_ok, &info) == FREETPU_OK);
       CHECK(info.dive_scratch_size == 20u);
-      ob_graph_release(g_ok);
+      freetpu_graph_release(g_ok);
     }
-    ob_context_destroy(ctx);
+    freetpu_context_destroy(ctx);
   }
 }
 
@@ -399,6 +399,6 @@ int main() {
     std::fprintf(stderr, "%d check(s) failed\n", g_fails);
     return 1;
   }
-  std::printf("openbuenos_pool_guards_test: ok\n");
+  std::printf("freetpu_pool_guards_test: ok\n");
   return 0;
 }

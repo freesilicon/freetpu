@@ -4,7 +4,7 @@
 // Evaluates candidate FreeTile schedules, quantized kernels (W8A16, Q4_K, Q6_K,
 // IQ4_NL, IQ4_XS, Q8_0, Q4_0), 11-chunk & quantized SwiGLU, FlashAttention tile
 // schedules + online softmax, 0x640 minimax splines, and raw .dgc0 payloads
-// across Pixel 10 (buenos-a0) and Pixel 11 (malibu) profiles using libopenbuenos
+// across Pixel 10 (buenos-a0) and Pixel 11 (malibu) profiles using libfreetpu
 // mock_mode=1.
 //
 // Builds cleanly under -std=c++17 -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti.
@@ -17,8 +17,8 @@
 #include "freetile/malibu_profile.hpp"
 #include "freetile/tile_ir.hpp"
 
-#include "ob_internal.h"
-#include "ob_quant_unpack.hpp"
+#include "freetpu_internal.h"
+#include "freetpu_quant_unpack.hpp"
 #include "freetpu.h"
 
 #include <algorithm>
@@ -34,7 +34,7 @@
 #include <vector>
 
 struct ft_twin_session {
-    ob_context_t* ob_ctx = nullptr;
+    freetpu_context_t* freetpu_ctx = nullptr;
     std::vector<uint8_t> dummy_dive_interp;
 };
 
@@ -260,13 +260,13 @@ freetile::EpilogueActivation to_ft_act(ft_twin_activation_t act) {
 
 uint32_t to_ob_act(ft_twin_activation_t act) {
     switch (act) {
-        case FT_TWIN_ACT_NONE:  return OB_ACT_NONE;
-        case FT_TWIN_ACT_RELU:  return OB_ACT_RELU;
-        case FT_TWIN_ACT_RELU6: return OB_ACT_RELU6;
-        case FT_TWIN_ACT_SILU:  return OB_ACT_SILU;
-        case FT_TWIN_ACT_GELU:  return OB_ACT_GELU;
+        case FT_TWIN_ACT_NONE:  return FREETPU_ACT_NONE;
+        case FT_TWIN_ACT_RELU:  return FREETPU_ACT_RELU;
+        case FT_TWIN_ACT_RELU6: return FREETPU_ACT_RELU6;
+        case FT_TWIN_ACT_SILU:  return FREETPU_ACT_SILU;
+        case FT_TWIN_ACT_GELU:  return FREETPU_ACT_GELU;
     }
-    return OB_ACT_NONE;
+    return FREETPU_ACT_NONE;
 }
 
 size_t ft_dtype_bytes(ft_twin_dtype_t dt) {
@@ -292,26 +292,26 @@ freetile::SplineKind to_ft_spline(ft_twin_spline_kind_t k) {
     return freetile::SplineKind::SILU;
 }
 
-ob_quant_type_t workload_to_ob_quant(ft_twin_workload_t w) {
+freetpu_quant_type_t workload_to_ob_quant(ft_twin_workload_t w) {
     switch (w) {
-        case FT_TWIN_WORKLOAD_QUANT_Q4_K:   return OB_QUANT_Q4_K;
-        case FT_TWIN_WORKLOAD_QUANT_Q6_K:   return OB_QUANT_Q6_K;
-        case FT_TWIN_WORKLOAD_QUANT_IQ4_NL: return OB_QUANT_IQ4_NL;
-        case FT_TWIN_WORKLOAD_QUANT_IQ4_XS: return OB_QUANT_IQ4_XS;
-        case FT_TWIN_WORKLOAD_QUANT_Q4_0:   return OB_QUANT_Q4_0;
+        case FT_TWIN_WORKLOAD_QUANT_Q4_K:   return FREETPU_QUANT_Q4_K;
+        case FT_TWIN_WORKLOAD_QUANT_Q6_K:   return FREETPU_QUANT_Q6_K;
+        case FT_TWIN_WORKLOAD_QUANT_IQ4_NL: return FREETPU_QUANT_IQ4_NL;
+        case FT_TWIN_WORKLOAD_QUANT_IQ4_XS: return FREETPU_QUANT_IQ4_XS;
+        case FT_TWIN_WORKLOAD_QUANT_Q4_0:   return FREETPU_QUANT_Q4_0;
         case FT_TWIN_WORKLOAD_QUANT_Q8_0:
-        default:                            return OB_QUANT_Q8_0;
+        default:                            return FREETPU_QUANT_Q8_0;
     }
 }
 
-freetile::MalibuQuantKind ob_quant_to_malibu(ob_quant_type_t q) {
+freetile::MalibuQuantKind freetpu_quant_to_malibu(freetpu_quant_type_t q) {
     switch (q) {
-        case OB_QUANT_Q8_0:   return freetile::MalibuQuantKind::Q8_0;
-        case OB_QUANT_Q4_0:   return freetile::MalibuQuantKind::Q4_0;
-        case OB_QUANT_Q4_K:   return freetile::MalibuQuantKind::Q4_K;
-        case OB_QUANT_Q6_K:   return freetile::MalibuQuantKind::Q6_K;
-        case OB_QUANT_IQ4_NL: return freetile::MalibuQuantKind::IQ4_NL;
-        case OB_QUANT_IQ4_XS: return freetile::MalibuQuantKind::IQ4_XS;
+        case FREETPU_QUANT_Q8_0:   return freetile::MalibuQuantKind::Q8_0;
+        case FREETPU_QUANT_Q4_0:   return freetile::MalibuQuantKind::Q4_0;
+        case FREETPU_QUANT_Q4_K:   return freetile::MalibuQuantKind::Q4_K;
+        case FREETPU_QUANT_Q6_K:   return freetile::MalibuQuantKind::Q6_K;
+        case FREETPU_QUANT_IQ4_NL: return freetile::MalibuQuantKind::IQ4_NL;
+        case FREETPU_QUANT_IQ4_XS: return freetile::MalibuQuantKind::IQ4_XS;
     }
     return freetile::MalibuQuantKind::Q8_0;
 }
@@ -363,72 +363,72 @@ void compute_error_metrics(const std::vector<double>& got,
 }
 
 // Deterministic quantized GGUF weight matrix generator covering all 6 formats.
-std::vector<uint8_t> make_det_quant_matrix(ob_quant_type_t type,
+std::vector<uint8_t> make_det_quant_matrix(freetpu_quant_type_t type,
                                            uint32_t n_rows,
                                            uint32_t k_dim,
                                            uint32_t seed) {
     uint32_t rng = seed * 2654435761u + 97u;
-    const uint32_t qk = ob_quant_block_elements(type);
-    const size_t blk_sz = ob_quant_block_bytes(type);
+    const uint32_t qk = freetpu_quant_block_elements(type);
+    const size_t blk_sz = freetpu_quant_block_bytes(type);
     const uint32_t nb_k = k_dim / qk;
     std::vector<uint8_t> buf(static_cast<size_t>(n_rows) * nb_k * blk_sz, 0u);
 
     for (uint32_t r = 0u; r < n_rows; ++r) {
         for (uint32_t b = 0u; b < nb_k; ++b) {
             uint8_t* dst = buf.data() + (static_cast<size_t>(r) * nb_k + b) * blk_sz;
-            if (type == OB_QUANT_Q8_0) {
-                ob_block_q8_0_t blk{};
+            if (type == FREETPU_QUANT_Q8_0) {
+                freetpu_block_q8_0_t blk{};
                 blk.d = f32_to_f16_rne(rand_uniform(rng, 0.004f, 0.025f));
-                for (uint32_t i = 0u; i < OB_QK8_0; ++i) {
+                for (uint32_t i = 0u; i < FREETPU_QK8_0; ++i) {
                     blk.qs[i] = rand_i8(rng, -120, 120);
                 }
                 std::memcpy(dst, &blk, sizeof(blk));
-            } else if (type == OB_QUANT_Q4_0) {
-                ob_block_q4_0_t blk{};
+            } else if (type == FREETPU_QUANT_Q4_0) {
+                freetpu_block_q4_0_t blk{};
                 blk.d = f32_to_f16_rne(rand_uniform(rng, 0.01f, 0.06f));
-                for (uint32_t i = 0u; i < OB_QK8_0 / 2u; ++i) {
+                for (uint32_t i = 0u; i < FREETPU_QK8_0 / 2u; ++i) {
                     blk.qs[i] = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
                 }
                 std::memcpy(dst, &blk, sizeof(blk));
-            } else if (type == OB_QUANT_Q4_K) {
-                ob_block_q4_k_t blk{};
+            } else if (type == FREETPU_QUANT_Q4_K) {
+                freetpu_block_q4_k_t blk{};
                 blk.d = f32_to_f16_rne(rand_uniform(rng, 0.002f, 0.015f));
                 blk.dmin = f32_to_f16_rne(rand_uniform(rng, 0.001f, 0.010f));
-                for (uint32_t i = 0u; i < OB_K_SCALE_SIZE; ++i) {
+                for (uint32_t i = 0u; i < FREETPU_K_SCALE_SIZE; ++i) {
                     blk.scales[i] = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
                 }
-                for (uint32_t i = 0u; i < OB_QK_K / 2u; ++i) {
+                for (uint32_t i = 0u; i < FREETPU_QK_K / 2u; ++i) {
                     blk.qs[i] = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
                 }
                 std::memcpy(dst, &blk, sizeof(blk));
-            } else if (type == OB_QUANT_Q6_K) {
-                ob_block_q6_k_t blk{};
+            } else if (type == FREETPU_QUANT_Q6_K) {
+                freetpu_block_q6_k_t blk{};
                 blk.d = f32_to_f16_rne(rand_uniform(rng, 0.001f, 0.008f));
-                for (uint32_t i = 0u; i < OB_QK_K / 2u; ++i) {
+                for (uint32_t i = 0u; i < FREETPU_QK_K / 2u; ++i) {
                     blk.ql[i] = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
                 }
-                for (uint32_t i = 0u; i < OB_QK_K / 4u; ++i) {
+                for (uint32_t i = 0u; i < FREETPU_QK_K / 4u; ++i) {
                     blk.qh[i] = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
                 }
-                for (uint32_t i = 0u; i < OB_QK_K / 16u; ++i) {
+                for (uint32_t i = 0u; i < FREETPU_QK_K / 16u; ++i) {
                     blk.scales[i] = rand_i8(rng, -48, 48);
                 }
                 std::memcpy(dst, &blk, sizeof(blk));
-            } else if (type == OB_QUANT_IQ4_NL) {
-                ob_block_iq4_nl_t blk{};
+            } else if (type == FREETPU_QUANT_IQ4_NL) {
+                freetpu_block_iq4_nl_t blk{};
                 blk.d = f32_to_f16_rne(rand_uniform(rng, 0.003f, 0.02f));
-                for (uint32_t i = 0u; i < OB_QK4_NL / 2u; ++i) {
+                for (uint32_t i = 0u; i < FREETPU_QK4_NL / 2u; ++i) {
                     blk.qs[i] = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
                 }
                 std::memcpy(dst, &blk, sizeof(blk));
-            } else if (type == OB_QUANT_IQ4_XS) {
-                ob_block_iq4_xs_t blk{};
+            } else if (type == FREETPU_QUANT_IQ4_XS) {
+                freetpu_block_iq4_xs_t blk{};
                 blk.d = f32_to_f16_rne(rand_uniform(rng, 0.001f, 0.008f));
                 blk.scales_h = static_cast<uint16_t>(xorshift32(rng) & 0xFFFFu);
-                for (uint32_t i = 0u; i < OB_QK_K / 64u; ++i) {
+                for (uint32_t i = 0u; i < FREETPU_QK_K / 64u; ++i) {
                     blk.scales_l[i] = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
                 }
-                for (uint32_t i = 0u; i < OB_QK_K / 2u; ++i) {
+                for (uint32_t i = 0u; i < FREETPU_QK_K / 2u; ++i) {
                     blk.qs[i] = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
                 }
                 std::memcpy(dst, &blk, sizeof(blk));
@@ -569,16 +569,16 @@ bool validate_dgc0_payload_internal(const uint8_t* data,
         return false;
     }
 
-    // 3. Parse with both libopenbuenos ob::parse_dgc0_buffer and freetile::inspect_buenos_dgc0.
-    ob::ParsedDgc0 ob_parsed;
-    std::string ob_err;
-    if (ob::parse_dgc0_buffer(data, size, &ob_parsed, &ob_err) != OB_OK) {
+    // 3. Parse with both libfreetpu ob::parse_dgc0_buffer and freetile::inspect_buenos_dgc0.
+    ob::ParsedDgc0 freetpu_parsed;
+    std::string freetpu_err;
+    if (ob::parse_dgc0_buffer(data, size, &freetpu_parsed, &freetpu_err) != FREETPU_OK) {
         res->check_dgc0_wire_ok = 0;
         const char* code = "DGC0_PARSE_FAIL";
-        if (ob_err.find("DWS0") != std::string::npos) code = "DGC0_BAD_DWS0";
-        else if (ob_err.find("ext[") != std::string::npos || ob_err.find("external_buffers") != std::string::npos) code = "DGC0_EXT_OOB";
-        else if (ob_err.find("Executable") != std::string::npos || ob_err.find("input") != std::string::npos) code = "DGC0_BAD_EXECUTABLE";
-        set_fault(res, code, ob_err);
+        if (freetpu_err.find("DWS0") != std::string::npos) code = "DGC0_BAD_DWS0";
+        else if (freetpu_err.find("ext[") != std::string::npos || freetpu_err.find("external_buffers") != std::string::npos) code = "DGC0_EXT_OOB";
+        else if (freetpu_err.find("Executable") != std::string::npos || freetpu_err.find("input") != std::string::npos) code = "DGC0_BAD_EXECUTABLE";
+        set_fault(res, code, freetpu_err);
         if (out_fault_class) *out_fault_class = "DGC0";
         return false;
     }
@@ -593,16 +593,16 @@ bool validate_dgc0_payload_internal(const uint8_t* data,
     }
 
     // 4. Cross-check parser parity.
-    if (ft_parsed.input_sizes != ob_parsed.input_sizes ||
-        ft_parsed.output_sizes != ob_parsed.output_sizes ||
-        ft_parsed.ext0_offset != ob_parsed.ext_dive_vm_ir.offset ||
-        ft_parsed.ext0_size != ob_parsed.ext_dive_vm_ir.size ||
-        ft_parsed.ext1_offset != ob_parsed.ext_dive_image.offset ||
-        ft_parsed.ext1_size != ob_parsed.ext_dive_image.size ||
-        ft_parsed.has_params != ob_parsed.has_params ||
+    if (ft_parsed.input_sizes != freetpu_parsed.input_sizes ||
+        ft_parsed.output_sizes != freetpu_parsed.output_sizes ||
+        ft_parsed.ext0_offset != freetpu_parsed.ext_dive_vm_ir.offset ||
+        ft_parsed.ext0_size != freetpu_parsed.ext_dive_vm_ir.size ||
+        ft_parsed.ext1_offset != freetpu_parsed.ext_dive_image.offset ||
+        ft_parsed.ext1_size != freetpu_parsed.ext_dive_image.size ||
+        ft_parsed.has_params != freetpu_parsed.has_params ||
         (ft_parsed.has_params &&
-         (ft_parsed.ext2_offset != ob_parsed.ext_params.offset ||
-          ft_parsed.ext2_size != ob_parsed.ext_params.size))) {
+         (ft_parsed.ext2_offset != freetpu_parsed.ext_params.offset ||
+          ft_parsed.ext2_size != freetpu_parsed.ext_params.size))) {
         res->check_dgc0_wire_ok = 0;
         set_fault(res, "DGC0_PARSER_DIVERGENCE",
                   "freetile::inspect_buenos_dgc0 diverged from ob::parse_dgc0_buffer");
@@ -617,10 +617,10 @@ bool validate_dgc0_payload_internal(const uint8_t* data,
         uint64_t len;
     };
     std::vector<Slice> slices;
-    slices.push_back({"ext[0]", ob_parsed.ext_dive_vm_ir.offset, ob_parsed.ext_dive_vm_ir.size});
-    slices.push_back({"ext[1]", ob_parsed.ext_dive_image.offset, ob_parsed.ext_dive_image.size});
-    if (ob_parsed.has_params) {
-        slices.push_back({"ext[2]", ob_parsed.ext_params.offset, ob_parsed.ext_params.size});
+    slices.push_back({"ext[0]", freetpu_parsed.ext_dive_vm_ir.offset, freetpu_parsed.ext_dive_vm_ir.size});
+    slices.push_back({"ext[1]", freetpu_parsed.ext_dive_image.offset, freetpu_parsed.ext_dive_image.size});
+    if (freetpu_parsed.has_params) {
+        slices.push_back({"ext[2]", freetpu_parsed.ext_params.offset, freetpu_parsed.ext_params.size});
     }
 
     for (const Slice& s : slices) {
@@ -657,31 +657,31 @@ bool validate_dgc0_payload_internal(const uint8_t* data,
     }
 
     // 6. Validate non-zero I/O tensor sizes & cluster_id.
-    res->dgc0_num_inputs = static_cast<uint32_t>(ob_parsed.input_sizes.size());
-    res->dgc0_num_outputs = static_cast<uint32_t>(ob_parsed.output_sizes.size());
-    res->dgc0_cluster_id = ob_parsed.cluster_id;
+    res->dgc0_num_inputs = static_cast<uint32_t>(freetpu_parsed.input_sizes.size());
+    res->dgc0_num_outputs = static_cast<uint32_t>(freetpu_parsed.output_sizes.size());
+    res->dgc0_cluster_id = freetpu_parsed.cluster_id;
 
     uint64_t total_io_bytes = 0u;
-    for (size_t i = 0u; i < ob_parsed.input_sizes.size(); ++i) {
-        if (ob_parsed.input_sizes[i] == 0u) {
+    for (size_t i = 0u; i < freetpu_parsed.input_sizes.size(); ++i) {
+        if (freetpu_parsed.input_sizes[i] == 0u) {
             res->check_dgc0_wire_ok = 0;
             set_fault(res, "DGC0_ZERO_IO", "Input tensor[" + std::to_string(i) + "] has 0 byte size");
             if (out_fault_class) *out_fault_class = "DGC0";
             return false;
         }
-        total_io_bytes += ob_parsed.input_sizes[i];
+        total_io_bytes += freetpu_parsed.input_sizes[i];
     }
-    for (size_t i = 0u; i < ob_parsed.output_sizes.size(); ++i) {
-        if (ob_parsed.output_sizes[i] == 0u) {
+    for (size_t i = 0u; i < freetpu_parsed.output_sizes.size(); ++i) {
+        if (freetpu_parsed.output_sizes[i] == 0u) {
             res->check_dgc0_wire_ok = 0;
             set_fault(res, "DGC0_ZERO_IO", "Output tensor[" + std::to_string(i) + "] has 0 byte size");
             if (out_fault_class) *out_fault_class = "DGC0";
             return false;
         }
-        total_io_bytes += ob_parsed.output_sizes[i];
+        total_io_bytes += freetpu_parsed.output_sizes[i];
     }
 
-    if (ob_parsed.cluster_id == 0u) {
+    if (freetpu_parsed.cluster_id == 0u) {
         res->check_dgc0_wire_ok = 0;
         set_fault(res, "DGC0_BAD_CLUSTER_ID", "Executable cluster_id must be non-zero");
         if (out_fault_class) *out_fault_class = "DGC0";
@@ -689,7 +689,7 @@ bool validate_dgc0_payload_internal(const uint8_t* data,
     }
 
     // 7. Validate ext[0] DIVE VM IR header (non-zero, at least 16 bytes).
-    if (ob_parsed.ext_dive_vm_ir.size < 16u) {
+    if (freetpu_parsed.ext_dive_vm_ir.size < 16u) {
         res->check_dgc0_wire_ok = 0;
         set_fault(res, "DGC0_BAD_EXT0", "ext[0] DIVE VM IR is truncated (< 16 bytes)");
         if (out_fault_class) *out_fault_class = "DGC0";
@@ -703,7 +703,7 @@ bool validate_dgc0_payload_internal(const uint8_t* data,
         const uint64_t sram_limit = (sram_limit_override > 0u)
                                         ? sram_limit_override
                                         : target_default_sram_limit(target, false);
-        const uint64_t sram_est = ob_parsed.dive_scratch_size + total_io_bytes;
+        const uint64_t sram_est = freetpu_parsed.dive_scratch_size + total_io_bytes;
         res->has_sram_bytes = 1;
         res->sram_bytes = sram_est;
         res->has_sram_limit_bytes = 1;
@@ -724,7 +724,7 @@ bool validate_dgc0_payload_internal(const uint8_t* data,
                                    ? static_cast<double>(freetile::malibu_hardware_profile().lpddr5x_bw_gbps)
                                    : kBuenosDramBwGbps;
         const double vii_us = (target == FT_TWIN_TARGET_MALIBU) ? kMalibuTpuViiUs : kBuenosViiDispatchUs;
-        const uint64_t dram_bytes = total_io_bytes + (ob_parsed.has_params ? ob_parsed.ext_params.size : 0u);
+        const uint64_t dram_bytes = total_io_bytes + (freetpu_parsed.has_params ? freetpu_parsed.ext_params.size : 0u);
         const double mem_us = static_cast<double>(dram_bytes) / (bw_gbps * 1e3);
         res->has_est_hw_us = 1;
         res->est_hw_us = vii_us + mem_us;
@@ -1205,7 +1205,7 @@ void eval_gemm_workload(ft_twin_session_t* session,
         }
     }
 
-    // Reference parity execution in libopenbuenos mock_mode=1 vs FP64 reference.
+    // Reference parity execution in libfreetpu mock_mode=1 vs FP64 reference.
     // Bound verification slice only if M*K*N > kMaxFullVerifyMacs (preserves sub-ms latency on huge shapes).
     uint32_t vm = m;
     uint32_t vk = k;
@@ -1234,14 +1234,14 @@ void eval_gemm_workload(ft_twin_session_t* session,
         for (auto& v : b) v = rand_i8(rng, -64, 64);
         for (auto& v : bias) v = static_cast<int32_t>(rand_i8(rng, -64, 64));
 
-        ob_invoke_stats_t istats{};
-        ob_status_t st = ob_gemm_matmul_int8(
-            session->ob_ctx, a.data(), b.data(), bias.data(), c_i32.data(),
+        freetpu_invoke_stats_t istats{};
+        freetpu_status_t st = freetpu_gemm_matmul_int8(
+            session->freetpu_ctx, a.data(), b.data(), bias.data(), c_i32.data(),
             vm, vk, vn, 0, 0, &istats);
-        if (st != OB_OK) {
+        if (st != FREETPU_OK) {
             res->check_reference_parity_ok = 0;
             set_fault(res, "MOCK_EXEC_FAIL",
-                      std::string("ob_gemm_matmul_int8 failed: ") + ob_status_string(st));
+                      std::string("freetpu_gemm_matmul_int8 failed: ") + freetpu_status_string(st));
             finalize_reward(res, 1e-4, 1000.0, "ACCURACY");
             return;
         }
@@ -1351,7 +1351,7 @@ void eval_swiglu_workload(ft_twin_session_t* session,
     } else {
         char wbuf[128];
         std::snprintf(wbuf, sizeof(wbuf), "swiglu_%s_%ux%ux%ux%u",
-                      mode_11chunk ? "11chunk" : ob_quant_type_name(static_cast<ob_quant_type_t>(req.quant_type % 6u)),
+                      mode_11chunk ? "11chunk" : freetpu_quant_type_name(static_cast<freetpu_quant_type_t>(req.quant_type % 6u)),
                       m, k, h, n);
         copy_cstr(res->workload, sizeof(res->workload), wbuf);
     }
@@ -1388,7 +1388,7 @@ void eval_swiglu_workload(ft_twin_session_t* session,
                               : freetile::MalibuWorkloadPhase::DECODE_M1;
         mreq.quant = mode_11chunk
                          ? freetile::MalibuQuantKind::Q8_0
-                         : ob_quant_to_malibu(static_cast<ob_quant_type_t>(req.quant_type % 6u));
+                         : freetpu_quant_to_malibu(static_cast<freetpu_quant_type_t>(req.quant_type % 6u));
         mreq.batch_m = m;
         mreq.requested_threads = (req.malibu_threads > 0u) ? req.malibu_threads : 5u;
         mreq.active_engine_mask = req.malibu_active_engine_mask;
@@ -1516,35 +1516,35 @@ void eval_swiglu_workload(ft_twin_session_t* session,
             }
         }
 
-        // Execute via libopenbuenos mock_mode=1 ob_gemm_swiglu_int8 & verify bit-exact parity vs
+        // Execute via libfreetpu mock_mode=1 freetpu_gemm_swiglu_int8 & verify bit-exact parity vs
         // freetile::buenos_simulate_swiglu_exact AND check numerical NMSE vs FP64 unquantized SwiGLU.
-        ob_swiglu_int8_desc_t ob_desc{};
-        ob_desc.m_dim = m;
-        ob_desc.k_dim = k;
-        ob_desc.h_dim = h;
-        ob_desc.n_dim = n;
-        ob_desc.wg_hk = wg.data();
-        ob_desc.wu_hk = wu.data();
-        ob_desc.wd_nh = wd.data();
-        ob_desc.s_in = ft_desc.s_in;
-        ob_desc.s_wg = ft_desc.s_wg;
-        ob_desc.s_gate = ft_desc.s_gate;
-        ob_desc.s_wu = ft_desc.s_wu;
-        ob_desc.s_up = ft_desc.s_up;
-        ob_desc.s_silu = ft_desc.s_silu;
-        ob_desc.s_prod = ft_desc.s_prod;
-        ob_desc.s_wd = ft_desc.s_wd;
-        ob_desc.s_out = ft_desc.s_out;
+        freetpu_swiglu_int8_desc_t freetpu_desc{};
+        freetpu_desc.m_dim = m;
+        freetpu_desc.k_dim = k;
+        freetpu_desc.h_dim = h;
+        freetpu_desc.n_dim = n;
+        freetpu_desc.wg_hk = wg.data();
+        freetpu_desc.wu_hk = wu.data();
+        freetpu_desc.wd_nh = wd.data();
+        freetpu_desc.s_in = ft_desc.s_in;
+        freetpu_desc.s_wg = ft_desc.s_wg;
+        freetpu_desc.s_gate = ft_desc.s_gate;
+        freetpu_desc.s_wu = ft_desc.s_wu;
+        freetpu_desc.s_up = ft_desc.s_up;
+        freetpu_desc.s_silu = ft_desc.s_silu;
+        freetpu_desc.s_prod = ft_desc.s_prod;
+        freetpu_desc.s_wd = ft_desc.s_wd;
+        freetpu_desc.s_out = ft_desc.s_out;
 
         // For M=64, check full 11-chunk DGC0 emission above and verify exact numerical parity on M_verify rows.
         std::vector<int8_t> y_ob(static_cast<size_t>(m) * n, 0);
         std::vector<int8_t> y_ft(static_cast<size_t>(m) * n, 0);
-        ob_invoke_stats_t istats{};
-        ob_status_t st = ob_gemm_swiglu_int8(session->ob_ctx, x.data(), &ob_desc, y_ob.data(), &istats);
-        if (st != OB_OK) {
+        freetpu_invoke_stats_t istats{};
+        freetpu_status_t st = freetpu_gemm_swiglu_int8(session->freetpu_ctx, x.data(), &freetpu_desc, y_ob.data(), &istats);
+        if (st != FREETPU_OK) {
             res->check_reference_parity_ok = 0;
             set_fault(res, "MOCK_SWIGLU_FAIL",
-                      std::string("ob_gemm_swiglu_int8 failed: ") + ob_status_string(st));
+                      std::string("freetpu_gemm_swiglu_int8 failed: ") + freetpu_status_string(st));
             finalize_reward(res, 1e-3, 1500.0, "ACCURACY");
             return;
         }
@@ -1556,7 +1556,7 @@ void eval_swiglu_workload(ft_twin_session_t* session,
             return;
         }
 
-        // Exact bit-for-bit check between libopenbuenos mock_mode=1 and FreeTile simulator.
+        // Exact bit-for-bit check between libfreetpu mock_mode=1 and FreeTile simulator.
         std::vector<double> got_d(y_ob.size());
         std::vector<double> ref_d(y_ft.size());
         for (size_t i = 0u; i < y_ob.size(); ++i) {
@@ -1586,9 +1586,9 @@ void eval_swiglu_workload(ft_twin_session_t* session,
         return;
     }
 
-    // Quantized FP32 SwiGLU path via ob_gemm_swiglu_f32_quant.
-    const ob_quant_type_t qt = static_cast<ob_quant_type_t>(req.quant_type % 6u);
-    const uint32_t qk = ob_quant_block_elements(qt);
+    // Quantized FP32 SwiGLU path via freetpu_gemm_swiglu_f32_quant.
+    const freetpu_quant_type_t qt = static_cast<freetpu_quant_type_t>(req.quant_type % 6u);
+    const uint32_t qk = freetpu_quant_block_elements(qt);
     if ((k % qk) != 0u || (h % qk) != 0u) {
         res->check_schedule_valid = 0;
         set_fault(res, "SCHEDULE_INVALID",
@@ -1605,15 +1605,15 @@ void eval_swiglu_workload(ft_twin_session_t* session,
     res->resolved_bn = bn;
     res->resolved_bk = bk;
 
-    const double w_bpe = static_cast<double>(ob_quant_block_bytes(qt)) / static_cast<double>(qk);
+    const double w_bpe = static_cast<double>(freetpu_quant_block_bytes(qt)) / static_cast<double>(qk);
     const size_t w_bits = static_cast<size_t>(std::ceil(w_bpe * 8.0));
     const bool db = (req.double_buffered != 0);
     const uint64_t sram_bytes = compute_gemm_tile_sram_bytes(
-        bm, bn, bk, 2u, w_bits, 4u, true, qt == OB_QUANT_Q4_K, qk, db, true, bk < k);
+        bm, bn, bk, 2u, w_bits, 4u, true, qt == FREETPU_QUANT_Q4_K, qk, db, true, bk < k);
     res->has_sram_bytes = 1;
     res->sram_bytes = sram_bytes;
 
-    const bool kquant_repack = (qt == OB_QUANT_Q4_K || qt == OB_QUANT_Q6_K);
+    const bool kquant_repack = (qt == FREETPU_QUANT_Q4_K || qt == FREETPU_QUANT_Q6_K);
     uint32_t t1 = 0u, t2 = 0u;
     const double lat_gu = 2.0 * estimate_matmul_hw_us(
         req.target, m, k, h, bm, bn, bk, w_bpe, 2u, 4u, db, false, false,
@@ -1646,7 +1646,7 @@ void eval_swiglu_workload(ft_twin_session_t* session,
     for (auto& v : a) v = rand_uniform(rng, -0.5f, 0.5f);
     std::vector<float> c_out(static_cast<size_t>(m) * n, 0.0f);
 
-    ob_gemm_swiglu_quant_desc_t sdesc{};
+    freetpu_gemm_swiglu_quant_desc_t sdesc{};
     sdesc.w_gate_hk = wg.data();
     sdesc.w_up_hk = wu.data();
     sdesc.w_down_nh = wd.data();
@@ -1654,14 +1654,14 @@ void eval_swiglu_workload(ft_twin_session_t* session,
     sdesc.k_dim = k;
     sdesc.h_dim = h;
     sdesc.n_dim = n;
-    ob_gemm_swiglu_quant_desc_set_types(&sdesc, qt, qt, qt);
+    freetpu_gemm_swiglu_quant_desc_set_types(&sdesc, qt, qt, qt);
 
-    ob_invoke_stats_t istats{};
-    ob_status_t st = ob_gemm_swiglu_f32_quant(session->ob_ctx, a.data(), &sdesc, c_out.data(), &istats);
-    if (st != OB_OK) {
+    freetpu_invoke_stats_t istats{};
+    freetpu_status_t st = freetpu_gemm_swiglu_f32_quant(session->freetpu_ctx, a.data(), &sdesc, c_out.data(), &istats);
+    if (st != FREETPU_OK) {
         res->check_reference_parity_ok = 0;
         set_fault(res, "MOCK_SWIGLU_QUANT_FAIL",
-                  std::string("ob_gemm_swiglu_f32_quant failed: ") + ob_status_string(st));
+                  std::string("freetpu_gemm_swiglu_f32_quant failed: ") + freetpu_status_string(st));
         finalize_reward(res, 1e-3, 1500.0, "ACCURACY");
         return;
     }
@@ -1670,7 +1670,7 @@ void eval_swiglu_workload(ft_twin_session_t* session,
     std::vector<float> row_f32(std::max(k, h));
     std::vector<double> gate_ref(static_cast<size_t>(m) * h, 0.0);
     std::vector<double> up_ref(static_cast<size_t>(m) * h, 0.0);
-    const size_t blk_sz = ob_quant_block_bytes(qt);
+    const size_t blk_sz = freetpu_quant_block_bytes(qt);
     const size_t row_bytes_k = static_cast<size_t>(k / qk) * blk_sz;
     const size_t row_bytes_h = static_cast<size_t>(h / qk) * blk_sz;
 
@@ -2157,7 +2157,7 @@ void eval_w8a16_workload(ft_twin_session_t* session,
         }
     }
 
-    // Run libopenbuenos mock_mode=1 W8A16 hardware simulator (FP16 act + INT8 weights + FP32 accum) vs FP64.
+    // Run libfreetpu mock_mode=1 W8A16 hardware simulator (FP16 act + INT8 weights + FP32 accum) vs FP64.
     std::vector<float> a_k(k);
     std::vector<float> sb_n(n);
     std::vector<float> c_n(n, 0.0f);
@@ -2165,13 +2165,13 @@ void eval_w8a16_workload(ft_twin_session_t* session,
     for (auto& v : sb_n) v = rand_uniform(rng, 0.005f, 0.03f);
 
     if (m == 1u && ob::is_w8a16_pt_1x_shape(1u, k, n)) {
-        ob_invoke_stats_t istats{};
-        ob_status_t st = ob_gemm_matmul_f32_w8a16_tile(
-            session->ob_ctx, a_k.data(), weights.data(), sb_n.data(), k, n, c_n.data(), &istats);
-        if (st != OB_OK) {
+        freetpu_invoke_stats_t istats{};
+        freetpu_status_t st = freetpu_gemm_matmul_f32_w8a16_tile(
+            session->freetpu_ctx, a_k.data(), weights.data(), sb_n.data(), k, n, c_n.data(), &istats);
+        if (st != FREETPU_OK) {
             res->check_reference_parity_ok = 0;
             set_fault(res, "MOCK_W8A16_FAIL",
-                      std::string("ob_gemm_matmul_f32_w8a16_tile failed: ") + ob_status_string(st));
+                      std::string("freetpu_gemm_matmul_f32_w8a16_tile failed: ") + freetpu_status_string(st));
             finalize_reward(res, 1e-4, 1000.0, "ACCURACY");
             return;
         }
@@ -2224,9 +2224,9 @@ void eval_w8a16_workload(ft_twin_session_t* session,
 void eval_quant_kernel_workload(ft_twin_session_t* session,
                                 const ft_twin_request_t& req,
                                 ft_twin_result_t* res) {
-    const ob_quant_type_t qt = workload_to_ob_quant(req.workload);
-    const uint32_t qk = ob_quant_block_elements(qt);
-    const size_t blk_sz = ob_quant_block_bytes(qt);
+    const freetpu_quant_type_t qt = workload_to_ob_quant(req.workload);
+    const uint32_t qk = freetpu_quant_block_elements(qt);
+    const size_t blk_sz = freetpu_quant_block_bytes(qt);
     const uint32_t m = (req.m > 0u) ? req.m : 1u;
     const uint32_t k = (req.k > 0u) ? req.k : std::max<uint32_t>(512u, qk);
     const uint32_t n = (req.n > 0u) ? req.n : 256u;
@@ -2236,7 +2236,7 @@ void eval_quant_kernel_workload(ft_twin_session_t* session,
     } else {
         char wbuf[128];
         std::snprintf(wbuf, sizeof(wbuf), "quant_%s_%ux%ux%u",
-                      ob_quant_type_name(qt), m, k, n);
+                      freetpu_quant_type_name(qt), m, k, n);
         copy_cstr(res->workload, sizeof(res->workload), wbuf);
     }
 
@@ -2249,7 +2249,7 @@ void eval_quant_kernel_workload(ft_twin_session_t* session,
     if (qk == 0u || (k % qk) != 0u) {
         res->check_schedule_valid = 0;
         set_fault(res, "QUANT_K_UNALIGNED",
-                  std::string(ob_quant_type_name(qt)) + " requires K divisible by " + std::to_string(qk));
+                  std::string(freetpu_quant_type_name(qt)) + " requires K divisible by " + std::to_string(qk));
         finalize_reward(res, 1e-3, 1000.0, "SCHEDULE");
         return;
     }
@@ -2259,7 +2259,7 @@ void eval_quant_kernel_workload(ft_twin_session_t* session,
     uint32_t bk = req.bk;
     const double w_bpe = static_cast<double>(blk_sz) / static_cast<double>(qk);
     const size_t w_bits = static_cast<size_t>(std::ceil(w_bpe * 8.0));
-    const bool has_min = (qt == OB_QUANT_Q4_K);
+    const bool has_min = (qt == FREETPU_QUANT_Q4_K);
 
     if (bn == 0u || bk == 0u) {
         const uint32_t cands[] = {1024u, 512u, 256u, 128u, 64u};
@@ -2325,7 +2325,7 @@ void eval_quant_kernel_workload(ft_twin_session_t* session,
         freetile::MalibuRouteRequest mreq{};
         mreq.phase = (m > 1u) ? freetile::MalibuWorkloadPhase::PREFILL_DENSE
                               : freetile::MalibuWorkloadPhase::DECODE_M1;
-        mreq.quant = ob_quant_to_malibu(qt);
+        mreq.quant = freetpu_quant_to_malibu(qt);
         mreq.batch_m = m;
         mreq.requested_threads = (req.malibu_threads > 0u) ? req.malibu_threads : 5u;
         mreq.active_engine_mask = req.malibu_active_engine_mask;
@@ -2359,7 +2359,7 @@ void eval_quant_kernel_workload(ft_twin_session_t* session,
         res->check_sram_budget_ok = 0;
         res->check_schedule_valid = 0;
         set_fault(res, "SRAM_OVERFLOW",
-                  std::string(ob_quant_type_name(qt)) + " tile SRAM " + std::to_string(sram_bytes) +
+                  std::string(freetpu_quant_type_name(qt)) + " tile SRAM " + std::to_string(sram_bytes) +
                       " B exceeds " + ft_twin_target_name(req.target) +
                       " limit " + std::to_string(sram_limit) + " B");
         finalize_reward(res, 1e-3, 1000.0, "SRAM");
@@ -2439,7 +2439,7 @@ void eval_quant_kernel_workload(ft_twin_session_t* session,
                 if (fast_row[ki] != ref_row[ki]) {
                     res->check_reference_parity_ok = 0;
                     set_fault(res, "QUANT_UNPACK_MISMATCH",
-                              std::string(ob_quant_type_name(qt)) + " SIMD unpack diverged from scalar ref");
+                              std::string(freetpu_quant_type_name(qt)) + " SIMD unpack diverged from scalar ref");
                     finalize_reward(res, 1e-3, 1000.0, "ACCURACY");
                     return;
                 }
@@ -2447,22 +2447,22 @@ void eval_quant_kernel_workload(ft_twin_session_t* session,
         }
     }
 
-    // 2) Run libopenbuenos mock_mode=1 ob_gemm_matmul_f32_quant_batch.
+    // 2) Run libfreetpu mock_mode=1 freetpu_gemm_matmul_f32_quant_batch.
     std::vector<float> c_mock(static_cast<size_t>(vm) * vn, 0.0f);
-    ob_gemm_f32_quant_job_t job{};
+    freetpu_gemm_f32_quant_job_t job{};
     job.b_nk = w_blocks.data();
     job.c_mn = c_mock.data();
     job.n_dim = vn;
     job.activation = to_ob_act(req.activation);
-    ob_gemm_f32_quant_job_set_type(&job, qt);
+    freetpu_gemm_f32_quant_job_set_type(&job, qt);
 
-    ob_invoke_stats_t istats{};
-    ob_status_t st = ob_gemm_matmul_f32_quant_batch(
-        session->ob_ctx, a_mk.data(), vm, k, &job, 1u, &istats);
-    if (st != OB_OK) {
+    freetpu_invoke_stats_t istats{};
+    freetpu_status_t st = freetpu_gemm_matmul_f32_quant_batch(
+        session->freetpu_ctx, a_mk.data(), vm, k, &job, 1u, &istats);
+    if (st != FREETPU_OK) {
         res->check_reference_parity_ok = 0;
         set_fault(res, "MOCK_QUANT_FAIL",
-                  std::string("ob_gemm_matmul_f32_quant_batch failed: ") + ob_status_string(st));
+                  std::string("freetpu_gemm_matmul_f32_quant_batch failed: ") + freetpu_status_string(st));
         finalize_reward(res, 1e-3, 1000.0, "ACCURACY");
         return;
     }
@@ -2506,7 +2506,7 @@ void eval_quant_kernel_workload(ft_twin_session_t* session,
             if (!std::isfinite(c_mock[mi * vn + ni]) || mock_diff > 1e-2 * (1.0 + std::fabs(ref_y))) {
                 res->check_reference_parity_ok = 0;
                 set_fault(res, "MOCK_PARITY_DIVERGENCE",
-                          "ob_gemm_matmul_f32_quant_batch mock output diverged from FP64 reference");
+                          "freetpu_gemm_matmul_f32_quant_batch mock output diverged from FP64 reference");
                 finalize_reward(res, 1e-3, 1000.0, "ACCURACY");
                 return;
             }
@@ -2529,7 +2529,7 @@ void eval_quant_kernel_workload(ft_twin_session_t* session,
         res->check_reference_parity_ok = 0;
         char buf[160];
         std::snprintf(buf, sizeof(buf), "%s ext2 requant NMSE=%.6e exceeds tol=%.6e",
-                      ob_quant_type_name(qt), nmse, nmse_tol);
+                      freetpu_quant_type_name(qt), nmse, nmse_tol);
         set_fault(res, "ACCURACY_FAIL", buf);
         finalize_reward(res, nmse_tol, 1000.0, "ACCURACY");
         return;
@@ -2763,7 +2763,7 @@ ft_twin_request_t ft_twin_request_default(void) {
     req.out_dtype = FT_TWIN_DTYPE_FP32;
     req.activation = FT_TWIN_ACT_NONE;
     req.swiglu_11chunk = 1;
-    req.quant_type = static_cast<uint32_t>(OB_QUANT_Q8_0);
+    req.quant_type = static_cast<uint32_t>(FREETPU_QUANT_Q8_0);
     req.fa_phase = FT_TWIN_FA_DECODE;
     req.head_dim = 128u;
     req.num_q_heads = 32u;
@@ -2787,29 +2787,29 @@ ft_twin_status_t ft_twin_session_create(ft_twin_session_t** out_session) {
     ft_twin_session_t* s = new (std::nothrow) ft_twin_session();
     if (!s) return FT_TWIN_ERR_INTERNAL;
 
-    ob_config_t cfg = ob_config_default();
+    freetpu_config_t cfg = freetpu_config_default();
     cfg.mock_mode = 1;
     cfg.graph_cache_capacity = 256u;
-    ob_status_t st = ob_context_create(&cfg, &s->ob_ctx);
-    if (st != OB_OK || !s->ob_ctx) {
+    freetpu_status_t st = freetpu_context_create(&cfg, &s->freetpu_ctx);
+    if (st != FREETPU_OK || !s->freetpu_ctx) {
         delete s;
         return FT_TWIN_ERR_INTERNAL;
     }
-    (void)ob_context_set_freetile(s->ob_ctx, 1);
+    (void)freetpu_context_set_freetile(s->freetpu_ctx, 1);
     s->dummy_dive_interp = make_dummy_dive_interp(4096u);
-    s->ob_ctx->builtin_dive_interp = s->dummy_dive_interp;
-    s->ob_ctx->builtin_emitter_active = true;
-    s->ob_ctx->gemm_emitter = ob::builtin_gemm_emitter_cb;
-    s->ob_ctx->gemm_emitter_user_data = s->ob_ctx;
+    s->freetpu_ctx->builtin_dive_interp = s->dummy_dive_interp;
+    s->freetpu_ctx->builtin_emitter_active = true;
+    s->freetpu_ctx->gemm_emitter = ob::builtin_gemm_emitter_cb;
+    s->freetpu_ctx->gemm_emitter_user_data = s->freetpu_ctx;
     *out_session = s;
     return FT_TWIN_OK;
 }
 
 void ft_twin_session_destroy(ft_twin_session_t* session) {
     if (!session) return;
-    if (session->ob_ctx) {
-        ob_context_destroy(session->ob_ctx);
-        session->ob_ctx = nullptr;
+    if (session->freetpu_ctx) {
+        freetpu_context_destroy(session->freetpu_ctx);
+        session->freetpu_ctx = nullptr;
     }
     delete session;
 }
@@ -2817,7 +2817,7 @@ void ft_twin_session_destroy(ft_twin_session_t* session) {
 ft_twin_status_t ft_twin_session_eval(ft_twin_session_t* session,
                                       const ft_twin_request_t* req,
                                       ft_twin_result_t* out_res) {
-    if (!session || !session->ob_ctx || !req || !out_res) {
+    if (!session || !session->freetpu_ctx || !req || !out_res) {
         return FT_TWIN_ERR_INVALID_ARG;
     }
     const auto t0 = SteadyClock::now();
