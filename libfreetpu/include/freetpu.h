@@ -294,6 +294,9 @@ typedef freetpu_status_t (*freetpu_gemm_emitter_fn)(const freetpu_gemm_desc_t* d
  * Context Lifecycle & Diagnostics
  * ========================================================================= */
 
+/* Returns 1 if FreeTPU hardware (/dev/edgetpu-soc + /dev/dma_heap/system) can be opened, else 0. */
+int         freetpu_is_available(void);
+
 freetpu_config_t freetpu_config_default(void);
 
 freetpu_status_t freetpu_context_create(const freetpu_config_t* config, freetpu_context_t** out_ctx);

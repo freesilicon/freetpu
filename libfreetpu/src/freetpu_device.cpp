@@ -1331,6 +1331,24 @@ void apply_perf_mode_to_cfg(freetpu_config_t* cfg, uint32_t perf_mode, uint8_t* 
 
 extern "C" {
 
+int freetpu_is_available(void) {
+#if defined(__linux__)
+  const int tpu_fd = ::open("/dev/edgetpu-soc", O_RDWR | O_CLOEXEC);
+  if (tpu_fd < 0) {
+    return 0;
+  }
+  ::close(tpu_fd);
+  const int heap_fd = ::open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+  if (heap_fd < 0) {
+    return 0;
+  }
+  ::close(heap_fd);
+  return 1;
+#else
+  return 0;
+#endif
+}
+
 freetpu_config_t freetpu_config_default(void) {
   freetpu_config_t cfg {};
   cfg.struct_size = static_cast<uint32_t>(sizeof(freetpu_config_t));
