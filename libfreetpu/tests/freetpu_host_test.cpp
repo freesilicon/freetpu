@@ -7138,6 +7138,108 @@ void test_weight_cache_cap_autosize_and_telemetry() {
   std::printf("[PASS] test_weight_cache_cap_autosize_and_telemetry (ABI intact, Linux 0-kB parse, real pack/evict, outlier evict=0, 16 GiB->1536 MiB)\n");
 }
 
+void test_rlimit_nofile_weight_cache_caps() {
+  // 1. Verify RLIM_INFINITY leaves all defaults unclamped.
+  {
+    const ob::FdSafeCacheCaps inf_caps = ob::compute_fd_safe_cache_caps(RLIM_INFINITY);
+    CHECK(inf_caps.graph_cache_capacity == ob::kDefaultGraphCacheCapacity);
+    CHECK(inf_caps.pool_max_count == ob::kDefaultBufferPoolMaxCount);
+    CHECK(inf_caps.weight_cache_default_max_entries == ob::kDefaultWeightCacheMaxEntries);
+  }
+
+  // 2. Verify <= 2048 preserves historical clamping for 1024 and 2048.
+  for (rlim_t nofile : {static_cast<rlim_t>(1024u), static_cast<rlim_t>(2048u)}) {
+    const ob::FdSafeCacheCaps c = ob::compute_fd_safe_cache_caps(nofile);
+    CHECK(c.graph_cache_capacity == 96u);
+    CHECK(c.pool_max_count == 48u);
+    CHECK(c.weight_cache_default_max_entries == 256u);
+  }
+
+  // 3. Verify 4096, 8192, 16384, 65536 and intermediate values keep worst-case FDs
+  //    safely below RLIMIT_NOFILE with generous headroom.
+  {
+    const ob::FdSafeCacheCaps c4096 = ob::compute_fd_safe_cache_caps(4096u);
+    CHECK(c4096.graph_cache_capacity == 256u);
+    CHECK(c4096.pool_max_count == 128u);
+    CHECK(c4096.weight_cache_default_max_entries == 1920u);
+    CHECK(c4096.weight_cache_default_max_entries < 4096u);
+
+    const ob::FdSafeCacheCaps c8192 = ob::compute_fd_safe_cache_caps(8192u);
+    CHECK(c8192.graph_cache_capacity == 512u);
+    CHECK(c8192.pool_max_count == 256u);
+    CHECK(c8192.weight_cache_default_max_entries == 3840u);
+    CHECK(c8192.weight_cache_default_max_entries < 8192u);
+
+    const ob::FdSafeCacheCaps c16384 = ob::compute_fd_safe_cache_caps(16384u);
+    CHECK(c16384.graph_cache_capacity == 512u);
+    CHECK(c16384.pool_max_count == 256u);
+    CHECK(c16384.weight_cache_default_max_entries < 16384u);
+
+    const ob::FdSafeCacheCaps c65536 = ob::compute_fd_safe_cache_caps(65536u);
+    CHECK(c65536.graph_cache_capacity == ob::kDefaultGraphCacheCapacity);
+    CHECK(c65536.pool_max_count == ob::kDefaultBufferPoolMaxCount);
+    CHECK(c65536.weight_cache_default_max_entries == ob::kDefaultWeightCacheMaxEntries);
+  }
+
+  // 4. Sweep finite nofile values and custom graph_cache_capacity requests.
+  const rlim_t sweep[] = {512u, 1024u, 2048u, 3072u, 4096u, 6144u, 8192u, 12288u, 16384u, 24576u, 65536u};
+  size_t prev_weight_cap = 0u;
+  for (rlim_t nofile : sweep) {
+    const ob::FdSafeCacheCaps c = ob::compute_fd_safe_cache_caps(nofile);
+    const size_t worst_case_cache_fds =
+        static_cast<size_t>(c.graph_cache_capacity) * 4u + c.pool_max_count +
+        c.weight_cache_default_max_entries;
+    const size_t min_headroom = (nofile <= 512u) ? 128u : ((nofile <= 2048u) ? 256u : 512u);
+    CHECK(worst_case_cache_fds + min_headroom <= static_cast<size_t>(nofile));
+    CHECK(c.weight_cache_default_max_entries >= prev_weight_cap);
+    prev_weight_cap = c.weight_cache_default_max_entries;
+
+    // Never inflate a smaller caller-requested graph_cache_capacity.
+    const ob::FdSafeCacheCaps small_req = ob::compute_fd_safe_cache_caps(nofile, 32u);
+    CHECK(small_req.graph_cache_capacity == 32u);
+    // Clamp oversized caller-requested graph_cache_capacity safely below nofile.
+    const ob::FdSafeCacheCaps huge_req = ob::compute_fd_safe_cache_caps(nofile, 10000u);
+    const size_t huge_fds =
+        static_cast<size_t>(huge_req.graph_cache_capacity) * 4u + huge_req.pool_max_count +
+        huge_req.weight_cache_default_max_entries;
+    CHECK(huge_fds + min_headroom <= static_cast<size_t>(nofile));
+  }
+
+  // 5. Verify ensure_weight_cache_budget uses clamped default when env is unset
+  //    and still honors explicit FREETPU_WEIGHT_CACHE_ENTRIES overrides.
+  {
+    freetpu_config_t cfg = freetpu_config_default();
+    cfg.mock_mode = 1;
+    freetpu_context_t* ctx = nullptr;
+    CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK);
+    const ob::FdSafeCacheCaps c4096 = ob::compute_fd_safe_cache_caps(4096u, ctx->cache_capacity);
+    ctx->cache_capacity = c4096.graph_cache_capacity;
+    ctx->pool_max_count = c4096.pool_max_count;
+    ctx->weight_cache_default_max_entries = c4096.weight_cache_default_max_entries;
+
+    ::unsetenv("FREETPU_WEIGHT_CACHE_ENTRIES");
+    ctx->weight_cache_max_entries = 0u;
+    (void)ob::weight_cache_sim_access(ctx, 1u, 4096u, nullptr);
+    CHECK(ctx->weight_cache_max_entries == c4096.weight_cache_default_max_entries);
+    CHECK(ctx->weight_cache_max_entries == 1920u);
+
+    ::setenv("FREETPU_WEIGHT_CACHE_ENTRIES", "256", 1);
+    ctx->weight_cache_max_entries = 0u;
+    (void)ob::weight_cache_sim_access(ctx, 2u, 4096u, nullptr);
+    CHECK(ctx->weight_cache_max_entries == 256u);
+
+    ::setenv("FREETPU_WEIGHT_CACHE_ENTRIES", "32768", 1);
+    ctx->weight_cache_max_entries = 0u;
+    (void)ob::weight_cache_sim_access(ctx, 3u, 4096u, nullptr);
+    CHECK(ctx->weight_cache_max_entries == 32768u);
+
+    ::unsetenv("FREETPU_WEIGHT_CACHE_ENTRIES");
+    freetpu_context_destroy(ctx);
+  }
+
+  std::printf("[PASS] test_rlimit_nofile_weight_cache_caps (1024/2048/4096/8192/16384/65536/INF + FREETPU_WEIGHT_CACHE_ENTRIES)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -7196,9 +7298,10 @@ int main() {
   test_zero_repack_weight_cache_and_prepack();
   test_external_dmabuf_map_unmap();
   test_weight_cache_cap_autosize_and_telemetry();
+  test_rlimit_nofile_weight_cache_caps();
 
   if (g_failures == 0) {
-    std::printf("ALL LIBFREETPU HOST TESTS PASSED (28/28 suites)\n");
+    std::printf("ALL LIBFREETPU HOST TESTS PASSED (29/29 suites)\n");
     return 0;
   }
   std::fprintf(stderr, "LIBFREETPU HOST TESTS FAILED (%d failures)\n", g_failures);

@@ -20,6 +20,55 @@
 
 namespace ob {
 
+FdSafeCacheCaps compute_fd_safe_cache_caps(rlim_t nofile,
+                                           uint32_t requested_graph_cache_capacity) {
+  FdSafeCacheCaps caps{};
+  caps.graph_cache_capacity = requested_graph_cache_capacity;
+  caps.pool_max_count = kDefaultBufferPoolMaxCount;
+  caps.weight_cache_default_max_entries = kDefaultWeightCacheMaxEntries;
+
+  if (nofile == RLIM_INFINITY) {
+    return caps;
+  }
+
+  // Each cached DGC0 graph holds up to 4 DMA-BUF FDs (scratch, vm_ir, reg_cmd,
+  // and optional params). Reserve process + context baseline FDs outside caches.
+  constexpr rlim_t kMaxFdsPerCachedGraph = 4u;
+
+  if (nofile >= 1024u && nofile <= 2048u) {
+    // Preserve historical <= 2048 limits (96 graphs + 48 pool + 256 weights <= 688 FDs).
+    caps.graph_cache_capacity = std::min<uint32_t>(requested_graph_cache_capacity, 96u);
+    caps.pool_max_count = 48u;
+    caps.weight_cache_default_max_entries = 256u;
+    return caps;
+  }
+
+  // Scale graph/pool/headroom caps below 8192 so neither consumes an outsized
+  // share of the FD table, and keep full defaults once nofile >= 8192 (with
+  // weight_cache_default_max_entries clamped to the remaining FD budget).
+  const bool below_1024 = (nofile < 1024u);
+  const rlim_t max_graph = below_1024 ? std::max<rlim_t>(4u, nofile / 16u) : (nofile / 16u);
+  const rlim_t max_pool =
+      below_1024
+          ? std::min<rlim_t>(48u, std::max<rlim_t>(4u, nofile / 16u))
+          : std::min<rlim_t>(static_cast<rlim_t>(kDefaultBufferPoolMaxCount), nofile / 32u);
+  const rlim_t max_weight =
+      below_1024 ? 256u : static_cast<rlim_t>(kDefaultWeightCacheMaxEntries);
+  const rlim_t headroom =
+      std::clamp<rlim_t>(nofile / 4u, below_1024 ? 16u : 512u, 2048u);
+
+  caps.graph_cache_capacity = static_cast<uint32_t>(
+      std::min<rlim_t>(static_cast<rlim_t>(requested_graph_cache_capacity), max_graph));
+  caps.pool_max_count = static_cast<size_t>(max_pool);
+
+  const rlim_t reserved =
+      headroom + static_cast<rlim_t>(caps.graph_cache_capacity) * kMaxFdsPerCachedGraph +
+      static_cast<rlim_t>(caps.pool_max_count);
+  const rlim_t avail = (nofile > reserved) ? (nofile - reserved) : 1u;
+  caps.weight_cache_default_max_entries = static_cast<size_t>(std::min<rlim_t>(max_weight, avail));
+  return caps;
+}
+
 namespace {
 
 // Pre-allocate one 4 KiB inner-DIVE Execute command DMA-BUF per credit slot.
@@ -1493,10 +1542,12 @@ freetpu_status_t freetpu_context_create(const freetpu_config_t* config, freetpu_
           }
         }
       }
-      if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur <= 2048u) {
-        ctx->cache_capacity = std::min<uint32_t>(ctx->cache_capacity, 96u);
-        ctx->pool_max_count = 48u;
-        ctx->weight_cache_default_max_entries = 256u;
+      if (rl.rlim_cur != RLIM_INFINITY) {
+        const ob::FdSafeCacheCaps fd_caps =
+            ob::compute_fd_safe_cache_caps(rl.rlim_cur, ctx->cache_capacity);
+        ctx->cache_capacity = fd_caps.graph_cache_capacity;
+        ctx->pool_max_count = fd_caps.pool_max_count;
+        ctx->weight_cache_default_max_entries = fd_caps.weight_cache_default_max_entries;
       }
     }
   }
