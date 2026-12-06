@@ -14,6 +14,7 @@
 #include <mutex>
 #include <pthread.h>
 #include <string>
+#include <sys/resource.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -355,6 +356,18 @@ bool parse_linux_meminfo_available_bytes(const char* text, size_t* out_bytes);
 
 // Compute Android LMKD-safe ext[2] weight-cache byte budget (freetpu_gemm.cpp).
 size_t compute_weight_cache_budget_bytes(freetpu_context* ctx);
+
+// FD-safe caps derived from RLIMIT_NOFILE for graph cache, DMA buffer pool,
+// and default weight-tile LRU entry limit (freetpu_device.cpp).
+struct FdSafeCacheCaps {
+  uint32_t graph_cache_capacity = kDefaultGraphCacheCapacity;
+  size_t pool_max_count = kDefaultBufferPoolMaxCount;
+  size_t weight_cache_default_max_entries = kDefaultWeightCacheMaxEntries;
+};
+
+FdSafeCacheCaps compute_fd_safe_cache_caps(
+    rlim_t nofile,
+    uint32_t requested_graph_cache_capacity = kDefaultGraphCacheCapacity);
 
 struct CachedWeightTile;
 
