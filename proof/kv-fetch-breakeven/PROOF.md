@@ -54,9 +54,11 @@
 
 ---
 
-## 2. Analytical Cloud TPU `v5e-1` / `v6e-1` Tables (Public Specs, `$0` Spend)
+## 2. Analytical Cloud TPU `v5e-1` / `v6e-1` Tables — Target Architecture (Gated, `$0` Spend)
 
-Derived deterministically by `tools/kv_breakeven_bench.py --mode analytical --tpu all --model llama-3-8b --markdown` using published Google Cloud TPU `v5e` (`197 TFLOP/s` BF16, `819 GB/s` HBM, `400 Gbps` ICI) and `v6e` (`918 TFLOP/s` BF16 spec + [`proof/cloud-tpu-v6e8/PROOF.md`](../cloud-tpu-v6e8/PROOF.md) measured `1,335.25 GB/s` HBM triad) specifications for `Llama-3-8B` (`131,072 B/tok` BF16 KV, `~16.06 GB` BF16 weights):
+> **Scope & Transport Precision:** Cloud TPU serving targets below are **Target Architecture (Gated)** pending live `freesilicon-benchmark-contract.md` gates (analytical public specs only; no paid Cloud TPU runtimes spun). **ICI** measurements/models apply strictly to **intra-slice** chip-to-chip transfer (`SparseCore` is compute/gather for paged-KV indexing, not a transport). Because GCE preempts *entire TPU slices*, Spot preemption KV evacuation to a standby slice must traverse **host NICs / Host-DRAM** (`eth_25g_kv` / `host_dma_kv`) with fenced epoch IDs, never intra-slice ICI.
+
+Derived deterministically by `tools/kv_breakeven_bench.py --mode analytical --tpu all --model llama-3-8b --markdown` using published Google Cloud TPU `v5e` (`197 TFLOP/s` BF16, `819 GB/s` HBM, `400 Gbps` intra-slice ICI) and `v6e` (`918 TFLOP/s` BF16 spec + [`proof/cloud-tpu-v6e8/PROOF.md`](../cloud-tpu-v6e8/PROOF.md) measured `1,335.25 GB/s` HBM triad) specifications for `Llama-3-8B` (`131,072 B/tok` BF16 KV, `~16.06 GB` BF16 weights):
 
 ### `v5e-1` (`TPU v5 lite`, Analytical Public Spec)
 
