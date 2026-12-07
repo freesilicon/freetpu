@@ -13,10 +13,10 @@
 ## 1. Edge Silicon Harness (`libfreetpu/tests/freetpu_kv_breakeven.cpp`)
 
 Full-prefix, non-cycling C++17 microbenchmark across prefix lengths `L in {128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768}`:
-1. **Prefill Recompute (MXU + Causal Attn):** Prepacked `Q8_0` 1-layer projections (`Q+K+V`, `O`, `gate+up`, `down`) on `/dev/edgetpu-soc` (`--require-hw` enforces `tiles > 0`, `hw_us > 0`, `fallback_ops == 0`) plus causal attention (`Q@K^T` + `softmax` + `P@V`).
-2. **Local Device Paged-KV Read:** Full-prefix DMA-BUF slab allocation (`16 MiB` slabs covering full `L * kv_bytes_per_tok` bytes, zero cycling), Fisher-Yates shuffled page-table gather into a distinct full-prefix host buffer with per-slab `freetpu_buffer_sync_to_cpu`.
-3. **Host-DRAM → Device DMA KV Load:** Per-prefix fresh `FREETPU_BUF_TO_DEVICE | FREETPU_BUF_NO_POOL` slab allocation, full-prefix `freetpu_buffer_write` + `freetpu_buffer_sync_to_device`, and a minimal 1-tile device consumer step.
-4. **Inter-Node / Socket KV Transfer:** Full-prefix POSIX `TCP_NODELAY` stream (`--peer <ip:port>` or loopback sink) with verified server byte count and `ack == 1` check (fail-closed on any I/O error).
+1. **Prefill Recompute (`1_layer_wired_prefill_scaled_to_n_layers`):** Dataflow-wired `QKV -> CausalAttn(Q,K,V) -> O -> SwiGLU(gate*up) -> down` over prepacked `Q8_0` weights on `/dev/edgetpu-soc` (`--require-hw` enforces `tiles > 0`, `hw_us > 0`, `fallback_ops == 0`) scaled by `n_layers`.
+2. **Host-Side Paged DMA-BUF Gather (`host_paged_dmabuf_gather_unified_ram`):** Full-prefix DMA-BUF slab allocation (`16 MiB` slabs covering full `L * kv_bytes_per_tok` bytes, zero cycling), Fisher-Yates shuffled page-table gather into a distinct full-prefix host buffer with per-slab `freetpu_buffer_sync_to_cpu` (labeled honestly as host-side unified-RAM gather, not an on-TPU HBM gather).
+3. **Host-DRAM → Device DMA KV Load + Staged Consumer:** Per-prefix fresh `FREETPU_BUF_TO_DEVICE | FREETPU_BUF_NO_POOL` slab allocation, full-prefix `freetpu_buffer_write` + `freetpu_buffer_sync_to_device`, and a 1-row consumer projection directly reading the staged DMA-BUF payload.
+4. **Inter-Node / Socket KV Transfer:** Full-prefix bounded POSIX `TCP_NODELAY` stream (`SO_RCVTIMEO`/`SO_SNDTIMEO`, `SIGPIPE` suppressed / `MSG_NOSIGNAL`, `--peer <ip:port>` or loopback sink) with verified server byte count and `ack == 1` check.
 
 ### Staging & Live Execution Command (for `rango` when connected)
 

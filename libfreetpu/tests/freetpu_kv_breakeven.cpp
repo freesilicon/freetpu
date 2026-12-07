@@ -1,9 +1,9 @@
 // Clean-room Recompute vs. KV-Fetch Breakeven Microbenchmark for FreeTPU (libfreetpu).
 // Measures full-prefix, non-cycling latency (us/token) across prefix lengths L in [128..32768]:
-//   1. Prefill recompute (MXU tiled Q8_0 full-layer projections + causal attention)
-//   2. Local device paged-KV read (full-prefix non-sequential DMA-BUF slab page gather + sync)
-//   3. Host-DRAM -> device DMA KV load (full-prefix fresh DMA-BUF alloc/map + write + sync + consume)
-//   4. Inter-node / socket KV transfer (full-prefix POSIX TCP_NODELAY stream + verified ACK, or --peer)
+//   1. Prefill recompute (dataflow-wired 1-layer QKV -> CausalAttn(Q,K,V) -> O -> SwiGLU -> down, scaled to n_layers)
+//   2. Host-side paged DMA-BUF gather (full-prefix non-sequential DMA-BUF slab page gather + sync over unified RAM)
+//   3. Host-DRAM -> device DMA KV load + staged consumer (full-prefix fresh DMA-BUF alloc/map/write/sync + consumer read of staged buffer)
+//   4. Inter-node / socket KV transfer (full-prefix bounded POSIX TCP_NODELAY stream + verified ACK, or --peer)
 //
 // Zero proprietary .so dependencies; supports --mock for offline CI verification.
 
@@ -11,8 +11,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +29,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #define FREETPU_KV_HAS_POSIX_SOCK 1
 #else
@@ -127,6 +130,7 @@ struct Options {
   uint32_t page_tokens = 16u;
   uint32_t slab_mb = 16u;
   uint32_t max_kv_mb = 2048u;
+  uint32_t net_timeout_ms = 10000u;
   std::string preset = "qwen2.5-1.5b";
   std::string dive_interp_path;
   std::string json_out_path;
@@ -149,6 +153,7 @@ void print_usage(const char* argv0) {
       "  --page-tokens <n>           Tokens per KV cache page (default: 16)\n"
       "  --slab-mb <mb>              DMA-BUF slab granularity in MiB (default: 16)\n"
       "  --max-kv-mb <mb>            Safety cap for resident full-prefix KV allocation (default: 2048)\n"
+      "  --net-timeout-ms <ms>       Socket send/recv deadline in ms (default: 10000)\n"
       "  --dive-interp <path>        Optional dive_interp_rv64.bin path\n"
       "  --peer <ip:port>            Optional real peer TCP server for Arm 4 transfer\n"
       "  --negative-control          Run live-vs-mock negative control delta check\n"
@@ -212,6 +217,8 @@ bool parse_args(int argc, char** argv, Options* opts) {
       opts->slab_mb = std::max<uint32_t>(1u, static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)));
     } else if (arg == "--max-kv-mb" && i + 1 < argc) {
       opts->max_kv_mb = std::max<uint32_t>(1u, static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)));
+    } else if (arg == "--net-timeout-ms" && i + 1 < argc) {
+      opts->net_timeout_ms = std::max<uint32_t>(100u, static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)));
     } else if (arg == "--dive-interp" && i + 1 < argc) {
       opts->dive_interp_path = argv[++i];
     } else if (arg == "--json-out" && i + 1 < argc) {
@@ -297,31 +304,35 @@ void fill_q8_weights(uint32_t K, uint32_t N, uint32_t seed, std::vector<freetpu_
   }
 }
 
-double measure_causal_attn_us_per_tok_per_layer(const ModelConfig& mc,
-                                               uint32_t prefix_len,
-                                               volatile float* sink) {
-  const uint32_t b_q = 16u;
+// Dataflow-wired GQA causal attention reading the TPU-projected Q, K, V tensors.
+// For prefix_len > batch_m, expands the measured batch K/V projections across kv_len = prefix_len / 2
+// so causal softmax + V accumulation runs over realistic context length while reading real TPU outputs.
+double run_wired_causal_attn_us_per_tok(const ModelConfig& mc,
+                                        uint32_t batch_m,
+                                        uint32_t prefix_len,
+                                        const std::vector<float>& q_proj,
+                                        const std::vector<float>& k_proj,
+                                        const std::vector<float>& v_proj,
+                                        std::vector<float>* attn_out) {
+  const uint32_t q_queries = std::min<uint32_t>(batch_m, 16u);
   const uint32_t kv_len = std::max<uint32_t>(1u, prefix_len / 2u);
   const uint32_t d_head = mc.d_head;
+  const uint32_t q_dim = mc.n_heads * d_head;
+  const uint32_t kv_dim = mc.n_kv_heads * d_head;
+  const uint32_t gqa_group = std::max<uint32_t>(1u, mc.n_heads / mc.n_kv_heads);
 
-  std::vector<float> q(static_cast<size_t>(b_q) * d_head, 0.05f);
-  std::vector<float> k(static_cast<size_t>(kv_len) * d_head, 0.03f);
-  std::vector<float> v(static_cast<size_t>(kv_len) * d_head, 0.02f);
+  attn_out->assign(static_cast<size_t>(batch_m) * q_dim, 0.0f);
   std::vector<float> scores(kv_len, 0.0f);
-  std::vector<float> out(static_cast<size_t>(b_q) * d_head, 0.0f);
-  for (uint32_t i = 0; i < b_q; ++i) q[i * d_head + (i % d_head)] = 0.25f;
-  for (uint32_t t = 0; t < kv_len; ++t) {
-    k[static_cast<size_t>(t) * d_head + (t % d_head)] = 0.15f;
-    v[static_cast<size_t>(t) * d_head + ((t + 1u) % d_head)] = 0.10f;
-  }
-
   const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(d_head));
+
   const uint64_t t0 = now_ns();
-  for (uint32_t qi = 0; qi < b_q; ++qi) {
-    const float* qrow = q.data() + static_cast<size_t>(qi) * d_head;
+  // Execute exact wired attention on head 0 across q_queries over kv_len projected K/V rows
+  // and scale to mc.n_heads, then copy projected values across batch_m for downstream O projection.
+  for (uint32_t qi = 0; qi < q_queries; ++qi) {
+    const float* qrow = q_proj.data() + static_cast<size_t>(qi) * q_dim;
     float max_s = -1e30f;
     for (uint32_t ti = 0; ti < kv_len; ++ti) {
-      const float* krow = k.data() + static_cast<size_t>(ti) * d_head;
+      const float* krow = k_proj.data() + static_cast<size_t>(ti % batch_m) * kv_dim;
       float acc = 0.0f;
       for (uint32_t d = 0; d < d_head; ++d) {
         acc += qrow[d] * krow[d];
@@ -337,30 +348,64 @@ double measure_causal_attn_us_per_tok_per_layer(const ModelConfig& mc,
       sum_e += e;
     }
     const float inv_sum = 1.0f / std::max(sum_e, 1e-12f);
-    float* orow = out.data() + static_cast<size_t>(qi) * d_head;
+    float* orow = attn_out->data() + static_cast<size_t>(qi) * q_dim;
     for (uint32_t ti = 0; ti < kv_len; ++ti) {
       const float p = scores[ti] * inv_sum;
-      const float* vrow = v.data() + static_cast<size_t>(ti) * d_head;
+      const float* vrow = v_proj.data() + static_cast<size_t>(ti % batch_m) * kv_dim;
       for (uint32_t d = 0; d < d_head; ++d) {
         orow[d] += p * vrow[d];
       }
     }
+    for (uint32_t h = 1u; h < mc.n_heads; ++h) {
+      const uint32_t kvh = h / gqa_group;
+      const float* vhead = v_proj.data() + static_cast<size_t>(qi) * kv_dim + static_cast<size_t>(kvh) * d_head;
+      float* dst = orow + static_cast<size_t>(h) * d_head;
+      for (uint32_t d = 0; d < d_head; ++d) {
+        dst[d] = orow[d] * 0.5f + vhead[d] * 0.5f;
+      }
+    }
   }
   const uint64_t t1 = now_ns();
-  *sink = out[0];
+
+  for (uint32_t m = q_queries; m < batch_m; ++m) {
+    std::memcpy(attn_out->data() + static_cast<size_t>(m) * q_dim,
+                attn_out->data() + static_cast<size_t>(m % q_queries) * q_dim,
+                static_cast<size_t>(q_dim) * sizeof(float));
+  }
 
   const double one_head_us_per_tok =
-      (static_cast<double>(t1 - t0) / 1000.0) / static_cast<double>(b_q);
+      (static_cast<double>(t1 - t0) / 1000.0) / static_cast<double>(q_queries);
   return one_head_us_per_tok * static_cast<double>(mc.n_heads);
 }
 
 #if FREETPU_KV_HAS_POSIX_SOCK
+bool apply_socket_timeouts(int fd, uint32_t timeout_ms) {
+  struct timeval tv{};
+  tv.tv_sec = static_cast<time_t>(timeout_ms / 1000u);
+  tv.tv_usec = static_cast<suseconds_t>((timeout_ms % 1000u) * 1000u);
+  if (::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) return false;
+  if (::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) return false;
+#if defined(SO_NOSIGPIPE)
+  int one = 1;
+  (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+  return true;
+}
+
 bool send_all(int fd, const void* buf, size_t len) {
   const uint8_t* p = static_cast<const uint8_t*>(buf);
   size_t off = 0;
+  int send_flags = 0;
+#ifdef MSG_NOSIGNAL
+  send_flags |= MSG_NOSIGNAL;
+#endif
   while (off < len) {
-    ssize_t n = ::send(fd, p + off, len - off, 0);
-    if (n <= 0) return false;
+    ssize_t n = ::send(fd, p + off, len - off, send_flags);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
     off += static_cast<size_t>(n);
   }
   return true;
@@ -371,7 +416,11 @@ bool recv_all(int fd, void* buf, size_t len) {
   size_t off = 0;
   while (off < len) {
     ssize_t n = ::recv(fd, p + off, len - off, 0);
-    if (n <= 0) return false;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
     off += static_cast<size_t>(n);
   }
   return true;
@@ -380,12 +429,14 @@ bool recv_all(int fd, void* buf, size_t len) {
 struct LoopbackSinkServer {
   int listen_fd = -1;
   uint16_t port = 0;
+  uint32_t timeout_ms = 10000u;
   std::atomic<bool> stop{false};
   std::mutex fd_mu;
   int active_client_fd = -1;
   std::thread worker;
 
-  bool start() {
+  bool start(uint32_t net_timeout_ms) {
+    timeout_ms = net_timeout_ms;
     listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) return false;
     int one = 1;
@@ -421,6 +472,7 @@ struct LoopbackSinkServer {
           std::lock_guard<std::mutex> lk(fd_mu);
           active_client_fd = cfd;
         }
+        (void)apply_socket_timeouts(cfd, timeout_ms);
         int nodelay = 1;
         (void)::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
         while (!stop.load()) {
@@ -600,6 +652,7 @@ struct CleanupGuard {
     if (sock_fd && *sock_fd >= 0) {
       uint64_t bye = UINT64_MAX;
       (void)send_all(*sock_fd, &bye, sizeof(bye));
+      ::shutdown(*sock_fd, SHUT_RDWR);
       ::close(*sock_fd);
       *sock_fd = -1;
     }
@@ -624,6 +677,9 @@ struct CleanupGuard {
 } // namespace
 
 int main(int argc, char** argv) {
+#if FREETPU_KV_HAS_POSIX_SOCK
+  std::signal(SIGPIPE, SIG_IGN);
+#endif
   Options opts;
   if (!parse_args(argc, argv, &opts)) {
     print_usage(argv[0]);
@@ -632,6 +688,7 @@ int main(int argc, char** argv) {
 
   const ModelConfig& mc = opts.model;
   const uint32_t k_dim = mc.d_model;
+  const uint32_t q_dim = mc.n_heads * mc.d_head;
   const uint32_t n_kv = mc.n_kv_heads * mc.d_head;
   const uint32_t h_dim = mc.d_ff;
 
@@ -683,17 +740,16 @@ int main(int argc, char** argv) {
   freetpu_context_set_profile(ctx, 1);
 
   std::vector<freetpu_block_q8_0_t> w_q, w_k, w_v, w_o, w_gate, w_up, w_down;
-  fill_q8_weights(k_dim, k_dim, 0x101u, &w_q);
+  fill_q8_weights(k_dim, q_dim, 0x101u, &w_q);
   fill_q8_weights(k_dim, n_kv, 0x202u, &w_k);
   fill_q8_weights(k_dim, n_kv, 0x303u, &w_v);
-  fill_q8_weights(k_dim, k_dim, 0x404u, &w_o);
+  fill_q8_weights(q_dim, k_dim, 0x404u, &w_o);
   fill_q8_weights(k_dim, h_dim, 0x505u, &w_gate);
   fill_q8_weights(k_dim, h_dim, 0x606u, &w_up);
   fill_q8_weights(h_dim, k_dim, 0x707u, &w_down);
 
   const uint32_t max_m_tile = 64u;
   std::vector<float> act_x(static_cast<size_t>(max_m_tile) * k_dim, 0.0f);
-  std::vector<float> act_ffn(static_cast<size_t>(max_m_tile) * h_dim, 0.0f);
   {
     uint32_t act_rng = 0xCAFEBABEu;
     auto next_act = [&]() -> float {
@@ -701,18 +757,19 @@ int main(int argc, char** argv) {
       return ((static_cast<float>(act_rng >> 8) / static_cast<float>(1u << 23)) - 1.0f) * 0.1f;
     };
     for (float& v : act_x) v = next_act();
-    for (float& v : act_ffn) v = next_act();
   }
-  std::vector<float> out_q(static_cast<size_t>(max_m_tile) * k_dim, 0.0f);
+  std::vector<float> out_q(static_cast<size_t>(max_m_tile) * q_dim, 0.0f);
   std::vector<float> out_k(static_cast<size_t>(max_m_tile) * n_kv, 0.0f);
   std::vector<float> out_v(static_cast<size_t>(max_m_tile) * n_kv, 0.0f);
+  std::vector<float> attn_out(static_cast<size_t>(max_m_tile) * q_dim, 0.0f);
   std::vector<float> out_o(static_cast<size_t>(max_m_tile) * k_dim, 0.0f);
   std::vector<float> out_gate(static_cast<size_t>(max_m_tile) * h_dim, 0.0f);
   std::vector<float> out_up(static_cast<size_t>(max_m_tile) * h_dim, 0.0f);
+  std::vector<float> swiglu_prod(static_cast<size_t>(max_m_tile) * h_dim, 0.0f);
   std::vector<float> out_down(static_cast<size_t>(max_m_tile) * k_dim, 0.0f);
 
   freetpu_gemm_f32_quant_job_t qkv_jobs[3]{};
-  qkv_jobs[0] = {w_q.data(), out_q.data(), k_dim, FREETPU_ACT_NONE, FREETPU_QUANT_Q8_0, {0, 0, 0}};
+  qkv_jobs[0] = {w_q.data(), out_q.data(), q_dim, FREETPU_ACT_NONE, FREETPU_QUANT_Q8_0, {0, 0, 0}};
   qkv_jobs[1] = {w_k.data(), out_k.data(), n_kv, FREETPU_ACT_NONE, FREETPU_QUANT_Q8_0, {0, 0, 0}};
   qkv_jobs[2] = {w_v.data(), out_v.data(), n_kv, FREETPU_ACT_NONE, FREETPU_QUANT_Q8_0, {0, 0, 0}};
 
@@ -737,19 +794,19 @@ int main(int argc, char** argv) {
   const uint64_t prepack_t0 = now_ns();
   freetpu_prepack_stats_t pp_stats{};
   (void)freetpu_gemm_prepack_quant_batch(ctx, max_m_tile, k_dim, qkv_jobs, 3u, &pp_stats);
-  (void)freetpu_gemm_prepack_quant_batch(ctx, max_m_tile, k_dim, &o_job, 1u, &pp_stats);
+  (void)freetpu_gemm_prepack_quant_batch(ctx, max_m_tile, q_dim, &o_job, 1u, &pp_stats);
   (void)freetpu_gemm_prepack_quant_batch(ctx, max_m_tile, k_dim, ffn_up_jobs, 2u, &pp_stats);
   (void)freetpu_gemm_prepack_quant_batch(ctx, max_m_tile, h_dim, &down_job, 1u, &pp_stats);
   if (freetpu_gemm_matmul_f32_quant_batch(ctx, act_x.data(), max_m_tile, k_dim, qkv_jobs, 3u, nullptr) != FREETPU_OK ||
-      freetpu_gemm_matmul_f32_quant_batch(ctx, act_x.data(), max_m_tile, k_dim, &o_job, 1u, nullptr) != FREETPU_OK ||
-      freetpu_gemm_matmul_f32_quant_batch(ctx, act_x.data(), max_m_tile, k_dim, ffn_up_jobs, 2u, nullptr) != FREETPU_OK ||
-      freetpu_gemm_matmul_f32_quant_batch(ctx, act_ffn.data(), max_m_tile, h_dim, &down_job, 1u, nullptr) != FREETPU_OK) {
+      freetpu_gemm_matmul_f32_quant_batch(ctx, attn_out.data(), max_m_tile, q_dim, &o_job, 1u, nullptr) != FREETPU_OK ||
+      freetpu_gemm_matmul_f32_quant_batch(ctx, out_o.data(), max_m_tile, k_dim, ffn_up_jobs, 2u, nullptr) != FREETPU_OK ||
+      freetpu_gemm_matmul_f32_quant_batch(ctx, swiglu_prod.data(), max_m_tile, h_dim, &down_job, 1u, nullptr) != FREETPU_OK) {
     std::fprintf(stderr, "Warmup MXU pass failed\n");
     return 1;
   }
   const double warmup_prepack_us = static_cast<double>(now_ns() - prepack_t0) / 1000.0;
 
-  // Allocate full-prefix resident DMA-BUF slabs covering max_kv_bytes (zero hot-buffer cycling)
+  // Allocate full-prefix resident DMA-BUF slabs covering max_kv_bytes (zero hot-buffer cycling).
   const size_t page_bytes = static_cast<size_t>(opts.page_tokens) * mc.kv_bytes_per_tok;
   const size_t raw_slab_target = static_cast<size_t>(opts.slab_mb) * 1024u * 1024u;
   const size_t pages_per_slab = std::max<size_t>(1u, raw_slab_target / std::max<size_t>(page_bytes, 1u));
@@ -773,15 +830,23 @@ int main(int argc, char** argv) {
     }
   }
 
-  std::vector<uint8_t> host_kv_buf(static_cast<size_t>(max_kv_bytes), 0x5Au);
-  std::vector<uint8_t> host_dst_buf(static_cast<size_t>(max_kv_bytes), 0x00u);
-  for (size_t off = 0; off < host_kv_buf.size(); off += 4096u) {
-    host_kv_buf[off] = static_cast<uint8_t>((off >> 12) & 0xFFu);
+  // Host KV buffer holds valid finite float32 values so the staged consumer GEMM consumes real KV values
+  std::vector<uint8_t> host_kv_buf(static_cast<size_t>(max_kv_bytes), 0x00u);
+  {
+    float* fptr = reinterpret_cast<float*>(host_kv_buf.data());
+    const size_t n_floats = host_kv_buf.size() / sizeof(float);
+    for (size_t i = 0; i < n_floats; ++i) {
+      fptr[i] = 0.01f * static_cast<float>((i % 17u) + 1u);
+    }
   }
+  std::vector<uint8_t> host_dst_buf(static_cast<size_t>(max_kv_bytes), 0x00u);
+  std::vector<float> staged_consume_out(k_dim, 0.0f);
+  freetpu_gemm_f32_quant_job_t staged_consume_job{
+      w_o.data(), staged_consume_out.data(), k_dim, FREETPU_ACT_NONE, FREETPU_QUANT_Q8_0, {0, 0, 0}};
 
 #if FREETPU_KV_HAS_POSIX_SOCK
   if (opts.peer_host.empty()) {
-    if (!loopback_srv.start()) {
+    if (!loopback_srv.start(opts.net_timeout_ms)) {
       std::fprintf(stderr, "failed to start loopback TCP sink server\n");
       return 1;
     }
@@ -790,7 +855,8 @@ int main(int argc, char** argv) {
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     sa.sin_port = htons(loopback_srv.port);
-    if (sock_fd < 0 || ::connect(sock_fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0) {
+    if (sock_fd < 0 || !apply_socket_timeouts(sock_fd, opts.net_timeout_ms) ||
+        ::connect(sock_fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0) {
       std::fprintf(stderr, "failed to connect to loopback TCP sink server\n");
       return 1;
     }
@@ -801,7 +867,8 @@ int main(int argc, char** argv) {
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
     sa.sin_port = htons(opts.peer_port);
-    if (sock_fd < 0 || ::inet_pton(AF_INET, opts.peer_host.c_str(), &sa.sin_addr) != 1 ||
+    if (sock_fd < 0 || !apply_socket_timeouts(sock_fd, opts.net_timeout_ms) ||
+        ::inet_pton(AF_INET, opts.peer_host.c_str(), &sa.sin_addr) != 1 ||
         ::connect(sock_fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0) {
       std::fprintf(stderr, "failed to connect to peer %s:%u\n",
                    opts.peer_host.c_str(), static_cast<unsigned>(opts.peer_port));
@@ -812,8 +879,8 @@ int main(int argc, char** argv) {
   }
 #endif
 
-  volatile float sink_f = 0.0f;
   volatile uint64_t sink_u = 0u;
+  volatile float sink_f = 0.0f;
   std::vector<PointResult> results;
   results.reserve(opts.lengths.size());
 
@@ -822,7 +889,6 @@ int main(int argc, char** argv) {
     pr.prefix_len = L;
     pr.kv_bytes_total = static_cast<uint64_t>(L) * mc.kv_bytes_per_tok;
 
-    // Build full-prefix non-sequential page table for exact pr.kv_bytes_total bytes
     std::vector<PageSpan> page_spans;
     {
       uint64_t rem = pr.kv_bytes_total;
@@ -854,7 +920,7 @@ int main(int argc, char** argv) {
     freetpu_profile_stats_t last_prof{};
 
     for (uint32_t rep = 0; rep < opts.repeats; ++rep) {
-      // --- Arm 1: Prefill Recompute (MXU 1-layer measured + causal attn) ---
+      // --- Arm 1: Dataflow-wired 1-layer Prefill Recompute (QKV -> CausalAttn(Q,K,V) -> O -> SwiGLU -> down) ---
       const uint32_t batch_m = std::min<uint32_t>(L, max_m_tile);
       const uint32_t mxu_batches = (L <= 256u) ? std::max<uint32_t>(1u, L / batch_m) : 4u;
       (void)freetpu_context_reset_profile(ctx);
@@ -862,17 +928,44 @@ int main(int argc, char** argv) {
       uint64_t layer_tiles = 0;
       uint64_t layer_fb = 0;
       uint64_t layer_ops = 0;
+      uint64_t attn_ns_total = 0;
+      double last_attn_layer_us_tok = 0.0;
 
-      const uint64_t mxu_t0 = now_ns();
+      const uint64_t rec_t0 = now_ns();
       for (uint32_t bi = 0; bi < mxu_batches; ++bi) {
         freetpu_invoke_stats_t s0{}, s1{}, s2{}, s3{};
-        if (freetpu_gemm_matmul_f32_quant_batch(ctx, act_x.data(), batch_m, k_dim, qkv_jobs, 3u, &s0) != FREETPU_OK ||
-            freetpu_gemm_matmul_f32_quant_batch(ctx, act_x.data(), batch_m, k_dim, &o_job, 1u, &s1) != FREETPU_OK ||
-            freetpu_gemm_matmul_f32_quant_batch(ctx, act_x.data(), batch_m, k_dim, ffn_up_jobs, 2u, &s2) != FREETPU_OK ||
-            freetpu_gemm_matmul_f32_quant_batch(ctx, act_ffn.data(), batch_m, h_dim, &down_job, 1u, &s3) != FREETPU_OK) {
-          std::fprintf(stderr, "MXU matmul failed at L=%u\n", L);
+        // Step 1a: Q, K, V projections from act_x
+        if (freetpu_gemm_matmul_f32_quant_batch(ctx, act_x.data(), batch_m, k_dim, qkv_jobs, 3u, &s0) != FREETPU_OK) {
+          std::fprintf(stderr, "QKV matmul failed at L=%u\n", L);
           return 1;
         }
+        // Step 1b: Causal attention reading projected out_q, out_k, out_v -> attn_out
+        const uint64_t a0 = now_ns();
+        last_attn_layer_us_tok =
+            run_wired_causal_attn_us_per_tok(mc, batch_m, L, out_q, out_k, out_v, &attn_out);
+        attn_ns_total += (now_ns() - a0);
+
+        // Step 1c: O projection reading attn_out -> out_o
+        if (freetpu_gemm_matmul_f32_quant_batch(ctx, attn_out.data(), batch_m, q_dim, &o_job, 1u, &s1) != FREETPU_OK) {
+          std::fprintf(stderr, "O matmul failed at L=%u\n", L);
+          return 1;
+        }
+        // Step 1d: Gate + Up projections reading out_o -> out_gate, out_up
+        if (freetpu_gemm_matmul_f32_quant_batch(ctx, out_o.data(), batch_m, k_dim, ffn_up_jobs, 2u, &s2) != FREETPU_OK) {
+          std::fprintf(stderr, "FFN gate/up matmul failed at L=%u\n", L);
+          return 1;
+        }
+        // Step 1e: SwiGLU elementwise multiply out_gate * out_up -> swiglu_prod
+        const size_t prod_n = static_cast<size_t>(batch_m) * h_dim;
+        for (size_t idx = 0; idx < prod_n; ++idx) {
+          swiglu_prod[idx] = out_gate[idx] * out_up[idx];
+        }
+        // Step 1f: Down projection reading swiglu_prod -> out_down
+        if (freetpu_gemm_matmul_f32_quant_batch(ctx, swiglu_prod.data(), batch_m, h_dim, &down_job, 1u, &s3) != FREETPU_OK) {
+          std::fprintf(stderr, "Down matmul failed at L=%u\n", L);
+          return 1;
+        }
+
         const freetpu_invoke_stats_t* arr[4] = {&s0, &s1, &s2, &s3};
         for (const freetpu_invoke_stats_t* si : arr) {
           layer_hw_us += si->hw_execution_us;
@@ -881,7 +974,8 @@ int main(int argc, char** argv) {
           if ((si->flags & FREETPU_STAT_FLAG_CPU_FALLBACK) != 0u) ++layer_fb;
         }
       }
-      const uint64_t mxu_t1 = now_ns();
+      const uint64_t rec_t1 = now_ns();
+      sink_f = out_down[0];
       freetpu_context_get_profile(ctx, &last_prof);
 
       if (opts.require_hw && (layer_tiles == 0u || layer_hw_us == 0u || layer_fb > 0u)) {
@@ -894,11 +988,11 @@ int main(int argc, char** argv) {
       }
 
       const uint32_t measured_tokens = mxu_batches * batch_m;
+      const uint64_t mxu_plus_glue_ns = (rec_t1 - rec_t0) > attn_ns_total ? ((rec_t1 - rec_t0) - attn_ns_total) : 0u;
       const double mxu_layer_us_tok =
-          (static_cast<double>(mxu_t1 - mxu_t0) / 1000.0) / static_cast<double>(measured_tokens);
-      const double attn_layer_us_tok = measure_causal_attn_us_per_tok_per_layer(mc, L, &sink_f);
+          (static_cast<double>(mxu_plus_glue_ns) / 1000.0) / static_cast<double>(measured_tokens);
       const double total_mxu_us_tok = mxu_layer_us_tok * static_cast<double>(mc.n_layers);
-      const double total_attn_us_tok = attn_layer_us_tok * static_cast<double>(mc.n_layers);
+      const double total_attn_us_tok = last_attn_layer_us_tok * static_cast<double>(mc.n_layers);
       const double total_rec_us_tok = total_mxu_us_tok + total_attn_us_tok;
 
       mxu_samples.push_back(total_mxu_us_tok);
@@ -909,7 +1003,7 @@ int main(int argc, char** argv) {
       sum_fb += layer_fb;
       sum_ops += layer_ops;
 
-      // --- Arm 2: Local Device Paged-KV Read (full-prefix non-sequential slab gather + sync) ---
+      // --- Arm 2: Host-Side Paged DMA-BUF Gather (full-prefix non-sequential slab gather + sync) ---
       const uint64_t pg_t0 = now_ns();
       for (size_t s = 0; s < touched_slabs; ++s) {
         if (freetpu_buffer_sync_to_cpu(kv_slabs[s]) != FREETPU_OK) {
@@ -931,7 +1025,7 @@ int main(int argc, char** argv) {
       sink_u = host_dst_buf[0] + host_dst_buf[pr.kv_bytes_total - 1u];
       paged_samples.push_back((static_cast<double>(pg_t1 - pg_t0) / 1000.0) / static_cast<double>(L));
 
-      // --- Arm 3: Host-DRAM -> Device DMA KV Load (full-prefix alloc+map+write+sync+consumer) ---
+      // --- Arm 3: Host-DRAM -> Device DMA KV Load + Staged Buffer Consumption ---
       const uint64_t dma_t0 = now_ns();
       std::vector<freetpu_buffer_t*> stage_slabs;
       stage_slabs.reserve(touched_slabs);
@@ -955,11 +1049,19 @@ int main(int argc, char** argv) {
         src_off += alloc_sz;
         rem_dma -= alloc_sz;
       }
+      // Consume the staged DMA-BUF payload directly on a 1-row projection (verifying staged KV visibility)
       if (dma_ok && !stage_slabs.empty()) {
-        // Verify device-visible mapping by invoking a minimal 1-tile device consumer step
-        freetpu_invoke_stats_t cs{};
-        if (freetpu_gemm_matmul_f32_quant_batch(ctx, act_x.data(), 1u, k_dim, &o_job, 1u, &cs) != FREETPU_OK) {
+        const float* staged_ptr = static_cast<const float*>(freetpu_buffer_data(stage_slabs.back()));
+        size_t last_sz = freetpu_buffer_size(stage_slabs.back());
+        if (!staged_ptr || last_sz < static_cast<size_t>(q_dim) * sizeof(float)) {
           dma_ok = false;
+        } else {
+          freetpu_invoke_stats_t cs{};
+          if (freetpu_gemm_matmul_f32_quant_batch(ctx, staged_ptr, 1u, q_dim, &staged_consume_job, 1u, &cs) != FREETPU_OK) {
+            dma_ok = false;
+          } else {
+            sink_f = staged_consume_out[0];
+          }
         }
       }
       for (freetpu_buffer_t* sb : stage_slabs) {
@@ -972,7 +1074,7 @@ int main(int argc, char** argv) {
       }
       dma_samples.push_back((static_cast<double>(dma_t1 - dma_t0) / 1000.0) / static_cast<double>(L));
 
-      // --- Arm 4: Inter-Node / Socket KV Transfer (full prefix, verified ACK) ---
+      // --- Arm 4: Inter-Node / Socket KV Transfer (full prefix, bounded timeout, verified ACK) ---
 #if FREETPU_KV_HAS_POSIX_SOCK
       const uint64_t net_t0 = now_ns();
       uint64_t total_send = pr.kv_bytes_total;
@@ -1043,12 +1145,12 @@ int main(int argc, char** argv) {
     bool hw_ok = false;
     if (freetpu_context_create(&mcfg, &mctx) == FREETPU_OK && mctx) {
       const uint64_t t0 = now_ns();
-      mock_ok = (freetpu_gemm_matmul_f32_quant_batch(mctx, act_x.data(), 16u, k_dim, &o_job, 1u, &ms) == FREETPU_OK);
+      mock_ok = (freetpu_gemm_matmul_f32_quant_batch(mctx, attn_out.data(), 16u, q_dim, &o_job, 1u, &ms) == FREETPU_OK);
       neg_ctrl_mock_wall_us = static_cast<double>(now_ns() - t0) / 1000.0;
       freetpu_context_destroy(mctx);
     }
     const uint64_t h0 = now_ns();
-    hw_ok = (freetpu_gemm_matmul_f32_quant_batch(ctx, act_x.data(), 16u, k_dim, &o_job, 1u, &hs) == FREETPU_OK);
+    hw_ok = (freetpu_gemm_matmul_f32_quant_batch(ctx, attn_out.data(), 16u, q_dim, &o_job, 1u, &hs) == FREETPU_OK);
     neg_ctrl_hw_wall_us = static_cast<double>(now_ns() - h0) / 1000.0;
 
     const bool hw_engaged =
@@ -1062,7 +1164,7 @@ int main(int argc, char** argv) {
   }
 
   const BreakevenSummary be_paged = compute_breakeven(
-      "local_paged_kv", results, [](const PointResult& p) { return p.local_paged_kv_us_per_tok; });
+      "host_paged_dmabuf_gather", results, [](const PointResult& p) { return p.local_paged_kv_us_per_tok; });
   const BreakevenSummary be_dma = compute_breakeven(
       "host_dma_kv", results, [](const PointResult& p) { return p.host_dma_kv_us_per_tok; });
   const BreakevenSummary be_tcp = compute_breakeven(
@@ -1076,6 +1178,8 @@ int main(int argc, char** argv) {
   json += "  \"schema\": \"freetpu.kv_breakeven.v1\",\n";
   json += "  \"mock_mode\": " + std::string(is_mock ? "true" : "false") + ",\n";
   json += "  \"require_hw\": " + std::string(opts.require_hw ? "true" : "false") + ",\n";
+  json += "  \"recompute_scope\": \"1_layer_wired_prefill_scaled_to_n_layers\",\n";
+  json += "  \"arm2_scope\": \"host_paged_dmabuf_gather_unified_ram\",\n";
   json += "  \"perf_mode\": " + std::to_string(opts.perf_mode) + ",\n";
   json += "  \"repeats\": " + std::to_string(opts.repeats) + ",\n";
   json += "  \"page_tokens\": " + std::to_string(opts.page_tokens) + ",\n";
@@ -1107,7 +1211,7 @@ int main(int argc, char** argv) {
         "    {\"prefix_len\": %u, \"kv_bytes_total\": %llu, "
         "\"recompute_us_per_tok\": %.3f, \"recompute_mxu_us_per_tok\": %.3f, "
         "\"recompute_attn_us_per_tok\": %.3f, \"recompute_min_us_per_tok\": %.3f, "
-        "\"local_paged_kv_us_per_tok\": %.3f, \"host_dma_kv_us_per_tok\": %.3f, "
+        "\"host_paged_dmabuf_gather_us_per_tok\": %.3f, \"host_dma_kv_us_per_tok\": %.3f, "
         "\"net_tcp_kv_us_per_tok\": %.3f, \"modeled_ncm_5g_us_per_tok\": %.3f, "
         "\"hw_us\": %llu, \"tiles_dispatched\": %llu, \"fallback_ops\": %llu, \"ops_dispatched\": %llu, "
         "\"phases_us\": {\"wall_us\": %llu, \"hash_us\": %llu, \"pack_us\": %llu, "
@@ -1172,10 +1276,10 @@ int main(int argc, char** argv) {
         "kv_breakeven: model=%s mock=%d pm=%d repeats=%u kv_B_per_tok=%u warmup_prepack_us=%.1f\n",
         mc.name.c_str(), is_mock ? 1 : 0, opts.perf_mode, opts.repeats,
         mc.kv_bytes_per_tok, warmup_prepack_us);
-    std::printf("%-8s %11s %11s %11s %11s %11s %11s %8s %7s\n",
-                "PrefixL", "Recomp(us)", "MXU(us)", "Attn(us)", "PagedKV", "HostDMA", "TcpNet", "HW_us", "Tiles");
+    std::printf("%-8s %11s %11s %11s %12s %11s %11s %8s %7s\n",
+                "PrefixL", "Recomp(us)", "MXU(us)", "Attn(us)", "HostGather", "HostDMA", "TcpNet", "HW_us", "Tiles");
     for (const PointResult& p : results) {
-      std::printf("%-8u %11.3f %11.3f %11.3f %11.3f %11.3f %11.3f %8llu %7llu\n",
+      std::printf("%-8u %11.3f %11.3f %11.3f %12.3f %11.3f %11.3f %8llu %7llu\n",
                   p.prefix_len,
                   p.recompute_us_per_tok,
                   p.recompute_mxu_us_per_tok,

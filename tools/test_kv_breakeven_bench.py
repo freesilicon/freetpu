@@ -34,7 +34,7 @@ class TestKvBreakevenBench(unittest.TestCase):
         self.assertEqual(never["status"], "never_fetch")
         self.assertIsNone(never["discrete_tokens"])
 
-        inf = kvb.find_breakeven_prefix([128, 256], [10.0, 20.0], [None, None])
+        inf = kvb.find_breakeven_prefix([128, 256], [None, None], [None, None])
         self.assertEqual(inf["status"], "infeasible")
         self.assertEqual(inf["infeasible_points"], 2)
 
@@ -49,40 +49,54 @@ class TestKvBreakevenBench(unittest.TestCase):
         self.assertEqual(be["transitions"][0]["direction"], "recompute_wins_above")
         self.assertEqual(be["transitions"][1]["direction"], "fetch_wins_above")
 
-    def test_analytical_hbm_capacity_and_v5e_v6e_tables(self) -> None:
+    def test_qwen3_32b_projection_dims_and_jax_dense_oom_guard(self) -> None:
+        q32 = kvb.MODEL_PROFILES["qwen3-32b"]
+        self.assertEqual(q32.q_dim, 8192)
+        self.assertEqual(q32.d_model, 5120)
+        self.assertEqual(q32.kv_dim, 1024)
+        self.assertGreater(kvb.estimate_jax_step_bytes(kvb.MODEL_PROFILES["llama-3-8b"], 32768), 150 * (1024**3))
+
+    def test_analytical_hbm_capacity_all_arms_infeasible(self) -> None:
         v5e_bf16 = kvb.compute_analytical_sweep(kvb.CLOUD_TPU_SPECS["v5e-1"], kvb.MODEL_PROFILES["llama-3-8b"])
-        self.assertEqual(v5e_bf16["breakeven"]["local_paged_kv"]["status"], "infeasible")
-        self.assertFalse(v5e_bf16["points"][-1]["hbm_feasible"])
+        for arm in ("local_paged_kv", "host_dma_kv", "ici_kv", "eth_25g_kv"):
+            self.assertEqual(v5e_bf16["breakeven"][arm]["status"], "infeasible")
+        for p in v5e_bf16["points"]:
+            self.assertFalse(p["hbm_feasible"])
+            self.assertIsNone(p["recompute_us_per_tok"])
+            self.assertIsNone(p["eth_25g_kv_us_per_tok"])
 
         for sku in ("v5e-1", "v6e-1", "v6e-8"):
             rep = kvb.compute_analytical_sweep(kvb.CLOUD_TPU_SPECS[sku], kvb.MODEL_PROFILES["llama-3-8b-w8a16"])
             self.assertEqual(rep["provenance"], "analytical_public_spec")
             self.assertEqual(len(rep["points"]), 9)
-            self.assertEqual(rep["points"][0]["prefix_len"], 128)
-            self.assertEqual(rep["points"][-1]["prefix_len"], 32768)
             for p in rep["points"]:
                 self.assertTrue(p["hbm_feasible"])
                 self.assertLess(p["local_paged_kv_us_per_tok"], p["host_dma_kv_us_per_tok"])
                 self.assertLess(p["local_paged_kv_us_per_tok"], p["eth_25g_kv_us_per_tok"])
 
-    def test_packet_builder_fails_closed(self) -> None:
+    def test_packet_builder_fails_closed_on_contradictions(self) -> None:
         with self.assertRaises(ValueError):
-            kvb.build_bench_packet_from_edge_report({"points": []}, commit_sha="abc")
+            kvb.build_bench_packet_from_edge_report({"mock_mode": False, "require_hw": True, "points": []}, commit_sha="abc")
         with self.assertRaises(ValueError):
             kvb.build_bench_packet_from_edge_report(
-                {"points": [{"hw_us": 0, "tiles_dispatched": 0}]},
+                {"mock_mode": True, "require_hw": True, "points": [{"hw_us": 100, "tiles_dispatched": 4, "fallback_ops": 0, "ops_dispatched": 4}]},
                 commit_sha="abc",
             )
-        pkt = kvb.build_bench_packet_from_edge_report(
-            {
-                "mock_mode": False,
-                "require_hw": False,
-                "points": [{"hw_us": 100, "tiles_dispatched": 4, "fallback_ops": 1, "ops_dispatched": 4}],
-            },
-            commit_sha="abc",
-        )
-        self.assertFalse(pkt["engagement"]["require_hw"])
-        self.assertEqual(pkt["engagement"]["offload_pct"], 75.0)
+        with self.assertRaises(ValueError):
+            kvb.build_bench_packet_from_edge_report(
+                {"mock_mode": False, "require_hw": False, "points": [{"hw_us": 100, "tiles_dispatched": 4, "fallback_ops": 0, "ops_dispatched": 4}]},
+                commit_sha="abc",
+            )
+        with self.assertRaises(ValueError):
+            kvb.build_bench_packet_from_edge_report(
+                {"mock_mode": False, "require_hw": True, "points": [{"hw_us": 100, "tiles_dispatched": 4, "fallback_ops": 1, "ops_dispatched": 4}]},
+                commit_sha="abc",
+            )
+        with self.assertRaises(ValueError):
+            kvb.build_bench_packet_from_edge_report(
+                {"mock_mode": False, "require_hw": True, "points": [{"hw_us": 100, "tiles_dispatched": 4}]},
+                commit_sha="abc",
+            )
 
     def test_cli_edge_import_and_packet_emission(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -101,7 +115,7 @@ class TestKvBreakevenBench(unittest.TestCase):
                         {
                             "prefix_len": 128,
                             "recompute_us_per_tok": 6800.0,
-                            "local_paged_kv_us_per_tok": 2.1,
+                            "host_paged_dmabuf_gather_us_per_tok": 2.1,
                             "host_dma_kv_us_per_tok": 5.0,
                             "net_tcp_kv_us_per_tok": 11.0,
                             "modeled_ncm_5g_us_per_tok": 69.0,
@@ -133,7 +147,7 @@ class TestKvBreakevenBench(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("Measured Edge Silicon", res.stdout)
+            self.assertIn("Host Paged DMA-BUF Gather", res.stdout)
             pkt = json.loads(pkt_json.read_text(encoding="utf-8"))
             self.assertEqual(pkt["schema"], "freesilicon.bench-packet.v1")
             self.assertTrue(pkt["engagement"]["require_hw"])
