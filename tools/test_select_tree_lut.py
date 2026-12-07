@@ -87,6 +87,34 @@ class TestSelectTree(unittest.TestCase):
         self.assertEqual(st.FP4_E2M1[7], np.float32(6.0))
         self.assertEqual(st.FP4_E2M1[15], np.float32(-6.0))
 
+    def test_packed_codebook4_and_cliff_bench(self):
+        rng = np.random.default_rng(43)
+        for name in ("iq4_nl", "nf4", "fp4_e2m1"):
+            for k in (0, 1, 17, 32, 257):
+                nb = 1 if k == 0 else (k + 31) // 32
+                raw = bytearray(rng.integers(0, 256, size=nb * 18, dtype=np.uint8).tobytes())
+                for off in range(0, len(raw), 18):
+                    raw[off:off + 2] = np.float16(0.025).tobytes()
+                ya = st.dequant_packed_codebook4_row(name, bytes(raw), k, tree=True)
+                yb = st.dequant_packed_codebook4_row(name, bytes(raw), k, tree=False)
+                self.assertEqual(ya.shape, (k,))
+                self.assertTrue(np.array_equal(ya, yb), (name, k))
+        self.assertTrue(st.classify_v5e_cliff(2304, 2304)["v5e_gather_cliff_zone"])
+        self.assertTrue(st.classify_v5e_cliff(2048, 2048)["v5e_gather_cliff_zone"])
+        self.assertFalse(st.classify_v5e_cliff(3072, 3072)["v5e_gather_cliff_zone"])
+        self.assertFalse(st.classify_v5e_cliff(6144, 6144)["v5e_gather_cliff_zone"])
+        script = st.format_jax_tpu_bench_script()
+        compile(script, "<jax_tpu_bench>", "exec")
+        self.assertIn("promise_in_bounds", script)
+        self.assertIn("lax.fori_loop", script)
+        self.assertIn("make_canonical_iq4xs_blocks", script)
+        self.assertIn("assert max_diff == 0.0", script)
+        self.assertIn("optimization_barrier", script)
+        self.assertIn("scalar IQ4_XS row0 mismatch", script)
+        self.assertIn("compiled.as_text()", script)
+        self.assertIn("2304", script)
+        self.assertIn("6144", script)
+
 
 if __name__ == "__main__":
     unittest.main()

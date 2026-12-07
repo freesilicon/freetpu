@@ -63,17 +63,23 @@ enum class QuantFormat {
     Q6_K,
     Q4_0,
     Q8_0,
-    IQ4_XS, // 16-entry codebook, branchless select-tree LUT (freetpu#43)
-    IQ4_NL, // 16-entry codebook, branchless select-tree LUT
-    NF4,    // 16-entry NormalFloat4 codebook, select-tree LUT
-    FP4,    // 16-entry OCP FP4 E2M1 codebook, select-tree LUT
+    IQ4_XS, // 16-entry codebook, branchless 4-bit select-tree LUT (freetpu#43)
+    IQ4_NL, // 16-entry codebook, branchless 4-bit select-tree LUT
+    NF4,    // 16-entry NormalFloat4 codebook, 4-bit select-tree LUT
+    FP4,    // 16-entry OCP FP4 E2M1 codebook, 4-bit select-tree LUT
 };
 
 const char* quant_format_name(QuantFormat fmt);
 int64_t quant_block_size(QuantFormat fmt);
 bool quant_has_min(QuantFormat fmt);
-// True for 4-bit codebook formats lowered via the branchless VREG
-// select-tree LUT instead of a dynamic gather (see select_tree_lut.hpp).
+// Index bit-width for scalar codebook quant formats (4 for IQ4_XS/IQ4_NL/NF4/FP4,
+// 0 for affine/dense formats). Narrower 2/3-bit scalar sub-lookups compose via
+// select_tree_f32() / emit_stablehlo_select_tree_lut() (see select_tree_lut.hpp).
+uint32_t quant_codebook_bits(QuantFormat fmt);
+// True for any scalar codebook format lowered via branchless select-tree LUT.
+bool quant_is_codebook(QuantFormat fmt);
+// True for 4-bit codebook formats lowered via the 15-select VREG select-tree LUT
+// instead of a dynamic gather (see select_tree_lut.hpp).
 bool quant_is_codebook4(QuantFormat fmt);
 
 enum class MemorySpace {

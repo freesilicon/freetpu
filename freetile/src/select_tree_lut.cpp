@@ -137,20 +137,25 @@ float fp16_to_f32(uint16_t h) {
     float out; std::memcpy(&out, &bits, 4); return out;
 }
 
-void dequant_iq4_nl_row(const void* blocks, uint32_t k, float* out, bool tree) {
+void dequant_packed_codebook4_row(Codebook4 cb, const void* blocks, uint32_t k,
+                                  float* out, bool tree) {
     if (k == 0) return;
-    if (!blocks || !out) throw std::invalid_argument("dequant_iq4_nl_row: null pointer");
+    if (!blocks || !out) throw std::invalid_argument("dequant_packed_codebook4_row: null pointer");
     const auto* raw = static_cast<const uint8_t*>(blocks);
-    const float* t = codebook4_table_f32(Codebook4::IQ4_NL).data();
+    const float* t = codebook4_table_f32(cb).data();
     const size_t nb = static_cast<size_t>((k - 1u) / 32u) + 1u;
     for (size_t b = 0; b < nb; ++b) {
-        const uint8_t* blk = raw + b * sizeof(BlockIq4Nl);
+        const uint8_t* blk = raw + b * sizeof(BlockCodebook4);
         const float d = fp16_to_f32(load_u16_le(blk));
         const size_t base = b * 32u;
         const uint32_t want = static_cast<uint32_t>(
             std::min<size_t>(32u, static_cast<size_t>(k) - base));
         dequant_subblock_nibble16(blk + 2u, d, want, t, tree, out + base);
     }
+}
+
+void dequant_iq4_nl_row(const void* blocks, uint32_t k, float* out, bool tree) {
+    dequant_packed_codebook4_row(Codebook4::IQ4_NL, blocks, k, out, tree);
 }
 
 void dequant_iq4_xs_row(const void* blocks, uint32_t k, float* out, bool tree) {
@@ -230,65 +235,134 @@ void iq4xs_dequant_matmul(const float* a_mk, const void* w_blocks_nk, float* c_m
     }
 }
 
-std::string emit_stablehlo_select_tree_lut4(const std::string& idx_ssa,
-                                            const std::vector<int64_t>& dims, Codebook4 cb,
-                                            int ssa_start, std::string* out_ssa,
-                                            int* next_ssa) {
-    if (idx_ssa.empty()) throw std::invalid_argument("emit_stablehlo_select_tree_lut4: idx_ssa empty");
-    if (ssa_start < 0 || ssa_start > std::numeric_limits<int>::max() - 64) {
-        throw std::invalid_argument("emit_stablehlo_select_tree_lut4: ssa_start out of range");
+const char* codebook_backend_name(CodebookTargetBackend backend) {
+    switch (backend) {
+        case CodebookTargetBackend::CLOUD_TPU_SELECT_TREE: return "cloud_tpu_select_tree";
+        case CodebookTargetBackend::ARM_SME2_LUTI4: return "arm_sme2_luti4";
+        case CodebookTargetBackend::QUALCOMM_HVX_VLUT: return "qualcomm_hvx_vlut";
+        case CodebookTargetBackend::POWERVR_VOLCANIC_SELECT_TREE: return "powervr_volcanic_select_tree";
     }
-    if (dims.empty()) throw std::invalid_argument("emit_stablehlo_select_tree_lut4: dims empty");
+    return "unknown";
+}
+
+CodebookDequantOp plan_codebook_dequant_op(QuantFormat fmt,
+                                           int64_t rows,
+                                           int64_t cols,
+                                           CodebookTargetBackend backend) {
+    const uint32_t bits = quant_codebook_bits(fmt);
+    if (bits == 0u) {
+        throw std::invalid_argument("plan_codebook_dequant_op: format is not a codebook quant");
+    }
+    if (rows <= 0 || cols <= 0) {
+        throw std::invalid_argument("plan_codebook_dequant_op: rows and cols must be positive");
+    }
+    const uint64_t ur = static_cast<uint64_t>(rows);
+    const uint64_t uc = static_cast<uint64_t>(cols);
+    if (ur > std::numeric_limits<size_t>::max() || uc > std::numeric_limits<size_t>::max()) {
+        throw std::overflow_error("plan_codebook_dequant_op: dimension exceeds size_t");
+    }
+    const size_t elems = checked_mul_size(static_cast<size_t>(ur), static_cast<size_t>(uc),
+                                          "plan_codebook_dequant_op: weight_elements overflow");
+    const size_t f32_bytes = checked_mul_size(elems, sizeof(float),
+                                              "plan_codebook_dequant_op: vmem_f32_bytes overflow");
+    CodebookDequantOp op;
+    op.format = fmt;
+    op.index_bits = bits;
+    op.select_ops = select_tree_select_count(bits);
+    op.block_size = quant_block_size(fmt);
+    op.rows = rows;
+    op.cols = cols;
+    op.backend = backend;
+    switch (backend) {
+        case CodebookTargetBackend::CLOUD_TPU_SELECT_TREE:
+            op.target_primitive = "stablehlo.select_tree";
+            break;
+        case CodebookTargetBackend::ARM_SME2_LUTI4:
+            op.target_primitive = (bits <= 2u) ? "sme2.luti2" : "sme2.luti4";
+            break;
+        case CodebookTargetBackend::QUALCOMM_HVX_VLUT:
+            op.target_primitive = "hvx.vlut";
+            break;
+        case CodebookTargetBackend::POWERVR_VOLCANIC_SELECT_TREE:
+            op.target_primitive = "volcanic.select_tree";
+            break;
+    }
+    op.weight_elements = elems;
+    op.vmem_f32_bytes = f32_bytes;
+    op.v5e_gather_cliff_zone = (elems <= kV5eGatherCliffMaxElems);
+    return op;
+}
+
+std::string emit_stablehlo_select_tree_lut(const std::string& idx_ssa,
+                                           const std::vector<int64_t>& dims,
+                                           const float* table,
+                                           uint32_t bits,
+                                           const char* label,
+                                           int ssa_start,
+                                           std::string* out_ssa,
+                                           int* next_ssa) {
+    if (idx_ssa.empty()) throw std::invalid_argument("emit_stablehlo_select_tree_lut: idx_ssa empty");
+    if (!table) throw std::invalid_argument("emit_stablehlo_select_tree_lut: table null");
+    if (bits == 0u || bits > 4u) {
+        throw std::invalid_argument("emit_stablehlo_select_tree_lut: bits must be 1..4");
+    }
+    if (ssa_start < 0 || ssa_start > std::numeric_limits<int>::max() - 64) {
+        throw std::invalid_argument("emit_stablehlo_select_tree_lut: ssa_start out of range");
+    }
+    if (dims.empty()) throw std::invalid_argument("emit_stablehlo_select_tree_lut: dims empty");
     size_t elems = 1;
     for (int64_t d : dims) {
-        if (d <= 0) throw std::invalid_argument("emit_stablehlo_select_tree_lut4: dims must be positive");
+        if (d <= 0) throw std::invalid_argument("emit_stablehlo_select_tree_lut: dims must be positive");
         const uint64_t ud = static_cast<uint64_t>(d);
         if (ud > std::numeric_limits<size_t>::max()) {
-            throw std::overflow_error("emit_stablehlo_select_tree_lut4: dimension exceeds size_t");
+            throw std::overflow_error("emit_stablehlo_select_tree_lut: dimension exceeds size_t");
         }
         elems = checked_mul_size(elems, static_cast<size_t>(ud),
-                                 "emit_stablehlo_select_tree_lut4: element count overflow");
+                                 "emit_stablehlo_select_tree_lut: element count overflow");
     }
-    (void)checked_mul_size(elems, sizeof(float), "emit_stablehlo_select_tree_lut4: byte extent overflow");
+    (void)checked_mul_size(elems, sizeof(float), "emit_stablehlo_select_tree_lut: byte extent overflow");
     const std::string ui32_t = tensor_type(dims, "ui32");
     const std::string pred_t = tensor_type(dims, "i1");
     const std::string f32_t = tensor_type(dims, "f32");
     auto body = classic_stream();
     int next = ssa_start;
     auto fresh = [&]() { return "%sel" + std::to_string(next++); };
-    body << "    // freetpu#43 branchless VREG select-tree LUT (" << codebook4_name(cb)
-         << "): 15 selects, 0 gather\n";
-    // Bit predicates b0..b3 = ((idx >> b) & 1) != 0.
+    const uint32_t n_entries = 1u << bits;
+    const uint32_t n_selects = select_tree_select_count(bits);
+    body << "    // freetpu#43 branchless VREG select-tree LUT ("
+         << (label ? label : "custom") << ", " << bits << "-bit): "
+         << n_selects << " selects, 0 gather\n";
+    // Bit predicates b0..b_{bits-1} = ((idx >> b) & 1) != 0.
     std::string pred[4];
     const std::string zero = fresh();
     const std::string one = fresh();
     body << "    " << zero << " = stablehlo.constant dense<0> : " << ui32_t << "\n";
     body << "    " << one << " = stablehlo.constant dense<1> : " << ui32_t << "\n";
-    for (int b = 0; b < 4; ++b) {
-        std::string bits = idx_ssa;
-        if (b > 0) {
+    for (uint32_t b = 0; b < bits; ++b) {
+        std::string shifted = idx_ssa;
+        if (b > 0u) {
             const std::string sh = fresh(), shamt = fresh();
             body << "    " << shamt << " = stablehlo.constant dense<" << b << "> : " << ui32_t << "\n";
             body << "    " << sh << " = stablehlo.shift_right_logical " << idx_ssa << ", " << shamt
                  << " : " << ui32_t << "\n";
-            bits = sh;
+            shifted = sh;
         }
         const std::string bitv = fresh();
-        body << "    " << bitv << " = stablehlo.and " << bits << ", " << one << " : " << ui32_t << "\n";
+        body << "    " << bitv << " = stablehlo.and " << shifted << ", " << one << " : " << ui32_t << "\n";
         pred[b] = fresh();
         body << "    " << pred[b] << " = stablehlo.compare NE, " << bitv << ", " << zero
              << ", UNSIGNED : (" << ui32_t << ", " << ui32_t << ") -> " << pred_t << "\n";
     }
-    // Leaves: 16 splat constants, then 8->4->2->1 selects.
-    const auto& table = codebook4_table_f32(cb);
+    // Leaves: 2^bits splat constants, then binary reduction of selects.
     std::vector<std::string> level;
-    for (int i = 0; i < 16; ++i) {
+    level.reserve(n_entries);
+    for (uint32_t i = 0; i < n_entries; ++i) {
         const std::string c = fresh();
-        body << "    " << c << " = stablehlo.constant dense<" << f32_literal(table[static_cast<size_t>(i)])
+        body << "    " << c << " = stablehlo.constant dense<" << f32_literal(table[i])
              << "> : " << f32_t << "\n";
         level.push_back(c);
     }
-    for (int b = 0; b < 4; ++b) {
+    for (uint32_t b = 0; b < bits; ++b) {
         std::vector<std::string> up;
         for (size_t i = 0; i + 1 < level.size(); i += 2) {
             const std::string s = fresh();
@@ -302,6 +376,15 @@ std::string emit_stablehlo_select_tree_lut4(const std::string& idx_ssa,
     if (out_ssa) *out_ssa = level[0];
     if (next_ssa) *next_ssa = next;
     return body.str();
+}
+
+std::string emit_stablehlo_select_tree_lut4(const std::string& idx_ssa,
+                                            const std::vector<int64_t>& dims, Codebook4 cb,
+                                            int ssa_start, std::string* out_ssa,
+                                            int* next_ssa) {
+    const auto& table = codebook4_table_f32(cb);
+    return emit_stablehlo_select_tree_lut(idx_ssa, dims, table.data(), 4u,
+                                          codebook4_name(cb), ssa_start, out_ssa, next_ssa);
 }
 
 size_t count_mlir_ops(const std::string& mlir, const std::string& needle) {

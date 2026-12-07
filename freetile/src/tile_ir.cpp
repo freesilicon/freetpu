@@ -238,9 +238,22 @@ bool quant_has_min(QuantFormat fmt) {
     return fmt == QuantFormat::Q4_K;
 }
 
+uint32_t quant_codebook_bits(QuantFormat fmt) {
+    switch (fmt) {
+        case QuantFormat::IQ4_XS:
+        case QuantFormat::IQ4_NL:
+        case QuantFormat::NF4:
+        case QuantFormat::FP4: return 4u;
+        default: return 0u;
+    }
+}
+
+bool quant_is_codebook(QuantFormat fmt) {
+    return quant_codebook_bits(fmt) > 0u;
+}
+
 bool quant_is_codebook4(QuantFormat fmt) {
-    return fmt == QuantFormat::IQ4_XS || fmt == QuantFormat::IQ4_NL ||
-           fmt == QuantFormat::NF4 || fmt == QuantFormat::FP4;
+    return quant_codebook_bits(fmt) == 4u;
 }
 
 const char* memory_space_name(MemorySpace space) {
@@ -400,8 +413,8 @@ bool TileKernel::validate(std::string* err) const {
                 return fail(err, "Quantized TileMatmul scale_dtype must be BF16 or F32");
             }
             const DType expected_w_dt =
-                quant_is_codebook4(matmul.quant)
-                    ? DType::U4 // codebook indices are unsigned 4-bit
+                quant_is_codebook(matmul.quant)
+                    ? DType::U4 // codebook indices are unsigned <= 4-bit (packed in U4 lanes)
                     : (matmul.quant == QuantFormat::Q4_K || matmul.quant == QuantFormat::Q4_0)
                           ? (matmul.unsigned_q4 ? DType::U4 : DType::S4)
                           : DType::S8;
@@ -590,7 +603,7 @@ bool plan_quant_matmul_kernel(ChipTarget target,
     }
 
     DType w_dt = DType::BF16;
-    if (quant_is_codebook4(fmt)) {
+    if (quant_is_codebook(fmt)) {
         w_dt = DType::U4; // unsigned codebook indices -> select-tree LUT
     } else if (fmt == QuantFormat::Q4_K || fmt == QuantFormat::Q4_0) {
         w_dt = unsigned_q4 ? DType::U4 : DType::S4;
@@ -631,7 +644,7 @@ bool plan_quant_matmul_kernel(ChipTarget target,
             cand.target = target;
             cand.preferred_lowering = (target == ChipTarget::BUENOS_A0)
                                           ? LoweringTarget::FREETPU_DGC0_HOOK
-                                          : (quant_is_codebook4(fmt)
+                                          : (quant_is_codebook(fmt)
                                                  ? LoweringTarget::STABLEHLO_SELECT_TREE
                                                  : LoweringTarget::MOSAIC_TPU_CUSTOM_CALL);
 

@@ -23,6 +23,8 @@
 // (7 selects) — see select_tree_f32(). Grid codebooks (IQ2_XXS/IQ3_XXS
 // style) apply the primitive per scalar sub-lookup.
 
+#include "freetile/tile_ir.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -118,13 +120,70 @@ void dequant_iq4_xs_row(const void* blocks, uint32_t k, float* out, bool use_sel
 void dequant_codebook4_row(Codebook4 cb, const uint8_t* nibbles, const float* scales32,
                            uint32_t k, float* out, bool use_select_tree);
 
+// Packed 18-byte / 32-weight codebook block (FP16 scale `d` + 16 split-nibble
+// bytes, wire-compatible with BlockIq4Nl and packed NF4/FP4/BOF4 layouts).
+using BlockCodebook4 = BlockIq4Nl;
+void dequant_packed_codebook4_row(Codebook4 cb, const void* blocks, uint32_t k,
+                                  float* out, bool use_select_tree);
+
 // C[MxN] = A[MxK] @ dequant(W)^T with W as N IQ4_XS rows of width K.
 // Accumulation is float, k-ascending, identical in both paths.
 void iq4xs_dequant_matmul(const float* a_mk, const void* w_blocks_nk, float* c_mn,
                           uint32_t m, uint32_t k, uint32_t n, bool use_select_tree);
 
+// --- Portable FreeTile `codebook_dequant` semantic IR op (freetpu#43) ------
+// Exposes one backend-neutral codebook dequantization descriptor that lowers
+// across Cloud TPU (branchless VREG select-tree), ARM SME2 (LUTI4), Qualcomm
+// HVX (vlut), and PowerVR Volcanic compute (register select-tree).
+enum class CodebookTargetBackend {
+    CLOUD_TPU_SELECT_TREE = 0,
+    ARM_SME2_LUTI4,
+    QUALCOMM_HVX_VLUT,
+    POWERVR_VOLCANIC_SELECT_TREE,
+};
+
+const char* codebook_backend_name(CodebookTargetBackend backend);
+
+// Cloud TPU v5e 16 MiB VMEM gather-cliff threshold characterized in #43:
+// weight tensors with <= 5.31M elements (e.g. 512^2, 1024^2, 2048^2, 2304^2)
+// hit the severe XLA gather cliff, whereas >= 9.44M (3072^2+) cross the 16 MiB
+// VMEM boundary and lower differently. Select-tree eliminates gather across all sizes.
+constexpr size_t kV5eGatherCliffMaxElems = 5310000u;
+
+struct CodebookDequantOp {
+    QuantFormat format = QuantFormat::IQ4_XS;
+    uint32_t index_bits = 4u;
+    uint32_t select_ops = 15u;
+    int64_t block_size = 32;
+    int64_t rows = 0;
+    int64_t cols = 0;
+    CodebookTargetBackend backend = CodebookTargetBackend::CLOUD_TPU_SELECT_TREE;
+    const char* target_primitive = "stablehlo.select_tree";
+    size_t weight_elements = 0;
+    size_t vmem_f32_bytes = 0;
+    bool v5e_gather_cliff_zone = false;
+};
+
+CodebookDequantOp plan_codebook_dequant_op(QuantFormat fmt,
+                                           int64_t rows,
+                                           int64_t cols,
+                                           CodebookTargetBackend backend = CodebookTargetBackend::CLOUD_TPU_SELECT_TREE);
+
 // --- IR emission -----------------------------------------------------------
-// Emits the select tree as StableHLO MLIR ops on tensor<dims x ui32> index
+// Generic 1..4-bit StableHLO select-tree LUT emitter on tensor<dims x ui32>
+// index SSA value `idx_ssa` over `table[0..2^bits)`. Emits exactly (2^bits - 1)
+// stablehlo.select ops (3 for 2-bit IQ2_XXS, 7 for 3-bit IQ3_XXS, 15 for 4-bit
+// IQ4_XS/IQ4_NL/NF4/FP4) and zero stablehlo.gather ops.
+std::string emit_stablehlo_select_tree_lut(const std::string& idx_ssa,
+                                           const std::vector<int64_t>& dims,
+                                           const float* table,
+                                           uint32_t bits,
+                                           const char* label,
+                                           int ssa_start,
+                                           std::string* out_ssa,
+                                           int* next_ssa = nullptr);
+
+// Emits the 4-bit select tree as StableHLO MLIR ops on tensor<dims x ui32> index
 // SSA value `idx_ssa` (e.g. "%arg0"), returning the MLIR text. The result
 // SSA name is written to *out_ssa, and if `next_ssa` is non-null, the next
 // unused SSA index is written to *next_ssa so callers can chain snippets in
