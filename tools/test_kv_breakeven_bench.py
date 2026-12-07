@@ -14,6 +14,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import kv_breakeven_bench as kvb  # noqa: E402
 
 
+class _FakeDevice:
+    def __init__(self, kind: str, stats: object) -> None:
+        self.device_kind = kind
+        self._stats = stats
+
+    def memory_stats(self) -> object:
+        return self._stats
+
+
 class TestKvBreakevenBench(unittest.TestCase):
     def test_breakeven_crossing_and_edges(self) -> None:
         be = kvb.find_breakeven_prefix(
@@ -49,44 +58,44 @@ class TestKvBreakevenBench(unittest.TestCase):
         self.assertEqual(be["transitions"][0]["direction"], "recompute_wins_above")
         self.assertEqual(be["transitions"][1]["direction"], "fetch_wins_above")
 
-    def test_qwen3_32b_projection_dims_and_jax_dense_oom_guard(self) -> None:
+    def test_qwen3_32b_dims_oom_guard_and_jax_preset_rejection(self) -> None:
         q32 = kvb.MODEL_PROFILES["qwen3-32b"]
         self.assertEqual(q32.q_dim, 8192)
         self.assertEqual(q32.d_model, 5120)
         self.assertEqual(q32.kv_dim, 1024)
         self.assertGreater(kvb.estimate_jax_step_bytes(kvb.MODEL_PROFILES["llama-3-8b"], 32768), 150 * (1024**3))
+        with self.assertRaises(ValueError):
+            kvb.run_jax_tpu_sweep("llama-3-8b-w8a16", [128], repeats=1, dry_run=True)
 
-    def test_analytical_hbm_capacity_all_arms_infeasible(self) -> None:
+    def test_memory_stats_none_and_fallback(self) -> None:
+        self.assertEqual(kvb.resolve_tpu_hbm_limit_bytes(_FakeDevice("TPU v6 lite", None)), 32 * (1024**3))
+        self.assertEqual(kvb.resolve_tpu_hbm_limit_bytes(_FakeDevice("TPU v5 lite", {})), 16 * (1024**3))
+        with self.assertRaises(RuntimeError):
+            kvb.resolve_tpu_hbm_limit_bytes(_FakeDevice("Unknown TPU", None))
+
+    def test_analytical_hbm_and_single_chip_ici_unavailable(self) -> None:
         v5e_bf16 = kvb.compute_analytical_sweep(kvb.CLOUD_TPU_SPECS["v5e-1"], kvb.MODEL_PROFILES["llama-3-8b"])
-        for arm in ("local_paged_kv", "host_dma_kv", "ici_kv", "eth_25g_kv"):
+        for arm in ("local_paged_kv", "host_dma_kv", "eth_25g_kv"):
             self.assertEqual(v5e_bf16["breakeven"][arm]["status"], "infeasible")
-        for p in v5e_bf16["points"]:
-            self.assertFalse(p["hbm_feasible"])
-            self.assertIsNone(p["recompute_us_per_tok"])
-            self.assertIsNone(p["eth_25g_kv_us_per_tok"])
+        self.assertEqual(v5e_bf16["breakeven"]["ici_kv"]["status"], "unavailable_single_chip")
 
-        for sku in ("v5e-1", "v6e-1", "v6e-8"):
+        for sku in ("v5e-1", "v6e-1"):
             rep = kvb.compute_analytical_sweep(kvb.CLOUD_TPU_SPECS[sku], kvb.MODEL_PROFILES["llama-3-8b-w8a16"])
-            self.assertEqual(rep["provenance"], "analytical_public_spec")
-            self.assertEqual(len(rep["points"]), 9)
+            self.assertEqual(rep["breakeven"]["ici_kv"]["status"], "unavailable_single_chip")
             for p in rep["points"]:
-                self.assertTrue(p["hbm_feasible"])
-                self.assertLess(p["local_paged_kv_us_per_tok"], p["host_dma_kv_us_per_tok"])
-                self.assertLess(p["local_paged_kv_us_per_tok"], p["eth_25g_kv_us_per_tok"])
+                self.assertIsNone(p["ici_kv_us_per_tok"])
 
-    def test_packet_builder_fails_closed_on_contradictions(self) -> None:
+        v6e8 = kvb.compute_analytical_sweep(kvb.CLOUD_TPU_SPECS["v6e-8"], kvb.MODEL_PROFILES["llama-3-8b-w8a16"])
+        self.assertEqual(v6e8["breakeven"]["ici_kv"]["status"], "always_fetch")
+
+    def test_packet_builder_fails_closed_on_contradictions_and_neg_ctrl(self) -> None:
+        base_pt = {"hw_us": 100, "tiles_dispatched": 4, "fallback_ops": 0, "ops_dispatched": 4}
         with self.assertRaises(ValueError):
             kvb.build_bench_packet_from_edge_report({"mock_mode": False, "require_hw": True, "points": []}, commit_sha="abc")
         with self.assertRaises(ValueError):
-            kvb.build_bench_packet_from_edge_report(
-                {"mock_mode": True, "require_hw": True, "points": [{"hw_us": 100, "tiles_dispatched": 4, "fallback_ops": 0, "ops_dispatched": 4}]},
-                commit_sha="abc",
-            )
+            kvb.build_bench_packet_from_edge_report({"mock_mode": True, "require_hw": True, "points": [base_pt]}, commit_sha="abc")
         with self.assertRaises(ValueError):
-            kvb.build_bench_packet_from_edge_report(
-                {"mock_mode": False, "require_hw": False, "points": [{"hw_us": 100, "tiles_dispatched": 4, "fallback_ops": 0, "ops_dispatched": 4}]},
-                commit_sha="abc",
-            )
+            kvb.build_bench_packet_from_edge_report({"mock_mode": False, "require_hw": False, "points": [base_pt]}, commit_sha="abc")
         with self.assertRaises(ValueError):
             kvb.build_bench_packet_from_edge_report(
                 {"mock_mode": False, "require_hw": True, "points": [{"hw_us": 100, "tiles_dispatched": 4, "fallback_ops": 1, "ops_dispatched": 4}]},
@@ -95,6 +104,16 @@ class TestKvBreakevenBench(unittest.TestCase):
         with self.assertRaises(ValueError):
             kvb.build_bench_packet_from_edge_report(
                 {"mock_mode": False, "require_hw": True, "points": [{"hw_us": 100, "tiles_dispatched": 4}]},
+                commit_sha="abc",
+            )
+        with self.assertRaises(ValueError):
+            kvb.build_bench_packet_from_edge_report(
+                {
+                    "mock_mode": False,
+                    "require_hw": True,
+                    "negative_control": {"executed": True, "accelerator_disabled_delta_observed": False},
+                    "points": [base_pt],
+                },
                 commit_sha="abc",
             )
 

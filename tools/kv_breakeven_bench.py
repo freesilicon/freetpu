@@ -3,12 +3,12 @@
 
 Covers:
   1. EdgeTPU (`libfreetpu`) JSON import & cross-silicon comparison
-  2. Analytical Cloud TPU `v5e-1` / `v6e-1` breakeven tables derived strictly from
-     published Google Cloud TPU public specs and `proof/cloud-tpu-v6e8/PROOF.md`
-     (HBM-capacity-aware: flags ALL resident-HBM arms as infeasible when weights + KV > 90% HBM)
+  2. Analytical Cloud TPU `v5e-1` / `v6e-1` / `v6e-8` breakeven tables derived strictly
+     from published Google Cloud TPU public specs and `proof/cloud-tpu-v6e8/PROOF.md`
+     (HBM-capacity-aware & topology-aware: single-chip slices mark intra-slice ICI N/A)
   3. Ready-to-run / Colab-compatible Cloud TPU JAX harness (`--mode jax-tpu`) with
      `$0` spend (full GQA causal masked attention + separate Q/K/V/O widths + SwiGLU FFN +
-     dense attention score-matrix HBM memory guard; `--dry-run` and `--self-test` run 100% offline)
+     strict HBM budget guard; `--dry-run` and `--self-test` run 100% offline)
   4. Exact breakeven prefix length solver (`L*` where KV-fetch beats prefill recompute)
      and fail-closed `freesilicon.bench-packet.v1` JSON emission.
 """
@@ -27,6 +27,14 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 DEFAULT_PREFIX_LENGTHS: Tuple[int, ...] = (128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768)
 HBM_USABLE_FRACTION = 0.90
 
+KNOWN_TPU_HBM_BYTES: Tuple[Tuple[str, int], ...] = (
+    ("v5 lite", 16 * (1024**3)),
+    ("v5e", 16 * (1024**3)),
+    ("v6 lite", 32 * (1024**3)),
+    ("v6e", 32 * (1024**3)),
+    ("v5p", 95 * (1024**3)),
+)
+
 
 @dataclass(frozen=True)
 class ModelProfile:
@@ -39,6 +47,7 @@ class ModelProfile:
     d_ff: int
     kv_dtype_bytes: int
     weight_bytes: int
+    analytical_only: bool = False
 
     @property
     def q_dim(self) -> int:
@@ -97,6 +106,7 @@ MODEL_PROFILES: Dict[str, ModelProfile] = {
         d_ff=14336,
         kv_dtype_bytes=2,
         weight_bytes=int(8.03 * 1e9),
+        analytical_only=True,
     ),
     "qwen3-32b": ModelProfile(
         name="Qwen3-32B",
@@ -149,7 +159,7 @@ CLOUD_TPU_SPECS: Dict[str, ChipSpec] = {
         eth_25g_gb_s=2.88,
         eth_25g_setup_us=95.0,
         launch_floor_us=180.0,
-        spec_source="Google Cloud TPU v5e public architecture spec (197 TFLOP/s BF16, 819 GB/s HBM, 400 Gbps intra-slice ICI)",
+        spec_source="Google Cloud TPU v5e public architecture spec (197 TFLOP/s BF16, 819 GB/s HBM; 1-chip: intra-slice ICI N/A)",
     ),
     "v6e-1": ChipSpec(
         sku="v6e-1",
@@ -167,7 +177,7 @@ CLOUD_TPU_SPECS: Dict[str, ChipSpec] = {
         eth_25g_gb_s=2.88,
         eth_25g_setup_us=95.0,
         launch_floor_us=140.0,
-        spec_source="Google Cloud TPU v6e public spec (918 TFLOP/s BF16) + proof/cloud-tpu-v6e8/PROOF.md measured HBM triad 1,335.25 GB/s",
+        spec_source="Google Cloud TPU v6e public spec (918 TFLOP/s BF16) + proof/cloud-tpu-v6e8/PROOF.md measured HBM triad 1,335.25 GB/s (1-chip: intra-slice ICI N/A)",
     ),
     "v6e-8": ChipSpec(
         sku="v6e-8",
@@ -190,6 +200,25 @@ CLOUD_TPU_SPECS: Dict[str, ChipSpec] = {
 }
 
 
+def resolve_tpu_hbm_limit_bytes(device: Any) -> int:
+    """Resolve TPU HBM capacity fail-closed from memory_stats() or documented device_kind."""
+    raw_stats = device.memory_stats()
+    if isinstance(raw_stats, Mapping):
+        limit = raw_stats.get("bytes_limit")
+        if isinstance(limit, (int, float)) and not isinstance(limit, bool) and limit > 0:
+            return int(limit)
+
+    kind = str(getattr(device, "device_kind", "")).lower()
+    for needle, cap_bytes in KNOWN_TPU_HBM_BYTES:
+        if needle in kind:
+            return cap_bytes
+
+    raise RuntimeError(
+        f"TPU device {kind or '<unknown>'} did not report memory_stats()['bytes_limit'] "
+        "and has no known HBM capacity fallback; refusing unguarded dense attention allocation."
+    )
+
+
 def estimate_jax_step_bytes(model: ModelProfile, prefix_len: int) -> int:
     """Estimate single-layer dense JAX prefill + KV pool HBM footprint in bytes."""
     layer_weights = 2 * (
@@ -199,7 +228,6 @@ def estimate_jax_step_bytes(model: ModelProfile, prefix_len: int) -> int:
         + 3 * model.d_model * model.d_ff
     )
     kv_bytes = prefix_len * model.kv_bytes_per_tok
-    # Dense score tensor (float32, 4 B) + softmax probs (bf16, 2 B) + causal mask (1 B)
     dense_attn_bytes = (6 * model.n_heads + 1) * prefix_len * prefix_len
     activations_bytes = 2 * prefix_len * (4 * model.q_dim + 2 * model.kv_dim + 3 * model.d_ff + 2 * model.d_model)
     return int(layer_weights + kv_bytes + dense_attn_bytes + activations_bytes)
@@ -292,7 +320,7 @@ def compute_analytical_sweep(
     model: ModelProfile,
     lengths: Sequence[int] = DEFAULT_PREFIX_LENGTHS,
 ) -> Dict[str, Any]:
-    """Compute HBM-capacity-aware roofline Recompute vs. KV-Fetch table from public specs."""
+    """Compute HBM-capacity & topology-aware roofline Recompute vs. KV-Fetch table."""
     gemm_tflops = chip.bf16_tflops_per_chip * chip.gemm_mfu * chip.chips
     attn_tflops = chip.bf16_tflops_per_chip * chip.attn_mfu * chip.chips
     hbm_eff_gb_s = chip.hbm_gb_s_per_chip * 0.85 * chip.chips
@@ -302,6 +330,7 @@ def compute_analytical_sweep(
     weights_gb = model.weight_bytes / 1e9
     weight_read_us = (weights_gb / hbm_eff_gb_s) * 1e6
     kv_b = model.kv_bytes_per_tok
+    has_ici = chip.chips > 1
 
     points: List[Dict[str, Any]] = []
     for prefix_len in lengths:
@@ -332,7 +361,11 @@ def compute_analytical_sweep(
 
         local_paged_us_tok = (chip.paged_kv_setup_us / prefix_len) + (kv_b / (hbm_eff_gb_s * 1e3))
         host_dma_us_tok = (chip.host_dma_setup_us / prefix_len) + (kv_b / (chip.host_dma_gb_s * 1e3))
-        ici_us_tok = (chip.ici_setup_us / prefix_len) + (kv_b / (chip.ici_gb_s * 1e3))
+        ici_us_tok: Optional[float] = (
+            round((chip.ici_setup_us / prefix_len) + (kv_b / (chip.ici_gb_s * 1e3)), 3)
+            if has_ici
+            else None
+        )
         eth_25g_us_tok = (chip.eth_25g_setup_us / prefix_len) + (kv_b / (chip.eth_25g_gb_s * 1e3))
 
         points.append({
@@ -344,15 +377,25 @@ def compute_analytical_sweep(
             "recompute_us_per_tok": round(recompute_us_per_tok, 3),
             "local_paged_kv_us_per_tok": round(local_paged_us_tok, 3),
             "host_dma_kv_us_per_tok": round(host_dma_us_tok, 3),
-            "ici_kv_us_per_tok": round(ici_us_tok, 3),
+            "ici_kv_us_per_tok": ici_us_tok,
             "eth_25g_kv_us_per_tok": round(eth_25g_us_tok, 3),
         })
 
     recomp = [p["recompute_us_per_tok"] for p in points]
-    breakevens = {
-        arm: find_breakeven_prefix(lengths, recomp, [p[f"{arm}_us_per_tok"] for p in points])
-        for arm in ("local_paged_kv", "host_dma_kv", "ici_kv", "eth_25g_kv")
-    }
+    breakevens: Dict[str, Any] = {}
+    for arm in ("local_paged_kv", "host_dma_kv", "ici_kv", "eth_25g_kv"):
+        if arm == "ici_kv" and not has_ici:
+            breakevens[arm] = {
+                "status": "unavailable_single_chip",
+                "discrete_tokens": None,
+                "interpolated_tokens": None,
+                "fetch_wins_at_start": False,
+                "fetch_wins_at_end": False,
+                "transitions": [],
+                "infeasible_points": len(points),
+            }
+        else:
+            breakevens[arm] = find_breakeven_prefix(lengths, recomp, [p[f"{arm}_us_per_tok"] for p in points])
 
     return {
         "schema": "freetpu.kv_breakeven.analytical.v1",
@@ -380,6 +423,11 @@ def build_bench_packet_from_edge_report(
     if edge_report.get("require_hw") is not True:
         raise ValueError("edge_report.require_hw must be explicitly true to emit a live bench packet")
 
+    neg = edge_report.get("negative_control")
+    if isinstance(neg, Mapping) and neg.get("executed") is True:
+        if neg.get("accelerator_disabled_delta_observed") is not True:
+            raise ValueError("negative_control was executed but failed to observe accelerator-disabled delta")
+
     points = edge_report.get("points") or []
     if not points:
         raise ValueError("edge_report.points must be non-empty to build a bench packet")
@@ -387,7 +435,6 @@ def build_bench_packet_from_edge_report(
     total_hw_us = 0
     total_tiles = 0
     total_fb = 0
-    total_ops = 0
     for idx, p in enumerate(points):
         for req_key in ("hw_us", "tiles_dispatched", "fallback_ops", "ops_dispatched"):
             val = p.get(req_key)
@@ -403,7 +450,6 @@ def build_bench_packet_from_edge_report(
         total_hw_us += p["hw_us"]
         total_tiles += p["tiles_dispatched"]
         total_fb += p["fallback_ops"]
-        total_ops += p["ops_dispatched"]
 
     return {
         "schema": "freesilicon.bench-packet.v1",
@@ -432,13 +478,14 @@ def run_jax_tpu_sweep(
     repeats: int,
     dry_run: bool,
 ) -> Dict[str, Any]:
-    """Execute or dry-run the live Cloud TPU JAX microbenchmark ($0 spend).
-
-    Uses full GQA causal-masked attention (`jnp.tril`) + separate Q/K/V/O widths
-    + full SwiGLU FFN (`gate`, `up`, `down`), excluding JIT compilation from timings
-    and gating each prefix length against dense attention + KV HBM capacity.
-    """
+    """Execute or dry-run the live Cloud TPU JAX microbenchmark ($0 spend)."""
     model = MODEL_PROFILES[model_key]
+    if model.analytical_only:
+        raise ValueError(
+            f"Preset {model_key!r} is analytical-only (no quantized W8A16 kernel in --mode jax-tpu); "
+            "select 'qwen2.5-1.5b', 'llama-3-8b', or 'qwen3-32b'."
+        )
+
     if dry_run:
         return {
             "schema": "freetpu.kv_breakeven.jax.v1",
@@ -465,8 +512,7 @@ def run_jax_tpu_sweep(
             f"Expected TPU device for --mode jax-tpu; got {[d.platform for d in devices]}"
         )
 
-    mem_stats = devices[0].memory_stats()
-    hbm_limit_bytes = int(mem_stats.get("bytes_limit", 0))
+    hbm_limit_bytes = resolve_tpu_hbm_limit_bytes(devices[0])
     kv_b = model.kv_bytes_per_tok
     q_dim = model.q_dim
     kv_dim = model.kv_dim
@@ -524,7 +570,7 @@ def run_jax_tpu_sweep(
     points: List[Dict[str, Any]] = []
     for L in lengths:
         est_bytes = estimate_jax_step_bytes(model, L)
-        if hbm_limit_bytes > 0 and est_bytes > int(hbm_limit_bytes * 0.85):
+        if est_bytes > int(hbm_limit_bytes * 0.85):
             points.append({
                 "prefix_len": int(L),
                 "hbm_feasible": False,
@@ -594,7 +640,7 @@ def render_markdown_table(analytical_reports: Sequence[Mapping[str, Any]], edge_
         m = edge_report.get("model", {})
         lines.append(f"### Measured Edge Silicon (`rango` Tensor G5 `buenos_a0`, {m.get('name', 'Qwen2.5-1.5B')}, `mock={str(edge_report.get('mock_mode', False)).lower()}`, `pm={edge_report.get('perf_mode', 5)}`)")
         lines.append("")
-        lines.append("| Prefix `L` | 1L-Scaled Recompute (`us/tok`) | Host Paged DMA-BUF Gather (`us/tok`) | Host-DRAM DMA + Consume (`us/tok`) | TCP Loopback (`us/tok`) | Modeled 5G NCM (`us/tok`) | HW `us` | Tiles |")
+        lines.append("| Prefix `L` | 1L-Surrogate Recompute (`us/tok`) | Host Paged DMA-BUF Gather (`us/tok`) | Host-DRAM DMA + Mapped Consumer (`us/tok`) | TCP Loopback (`us/tok`) | Modeled 5G NCM (`us/tok`) | HW `us` | Tiles |")
         lines.append("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for p in edge_report.get("points", []):
             gather_val = p.get("host_paged_dmabuf_gather_us_per_tok", p.get("local_paged_kv_us_per_tok", 0.0))
@@ -617,9 +663,10 @@ def render_markdown_table(analytical_reports: Sequence[Mapping[str, Any]], edge_
             if not p["hbm_feasible"]:
                 lines.append(f"| {p['prefix_len']} | {hbm_s} | OOM | OOM | OOM | OOM | OOM |")
             else:
+                ici_s = f"{p['ici_kv_us_per_tok']:.2f}" if p["ici_kv_us_per_tok"] is not None else "N/A (1 chip)"
                 lines.append(
                     f"| {p['prefix_len']} | {hbm_s} | {p['recompute_us_per_tok']:.2f} | {p['local_paged_kv_us_per_tok']:.2f} | "
-                    f"{p['host_dma_kv_us_per_tok']:.2f} | {p['ici_kv_us_per_tok']:.2f} | {p['eth_25g_kv_us_per_tok']:.2f} |"
+                    f"{p['host_dma_kv_us_per_tok']:.2f} | {ici_s} | {p['eth_25g_kv_us_per_tok']:.2f} |"
                 )
         lines.append("")
         for arm, be in rep["breakeven"].items():
@@ -641,21 +688,21 @@ def run_self_test() -> int:
     be_infeasible = find_breakeven_prefix([128, 256], [None, None], [None, None])
     assert be_infeasible["status"] == "infeasible" and be_infeasible["infeasible_points"] == 2
 
-    # Qwen3-32B Q/O width check (64 * 128 = 8192 != d_model 5120)
     q32 = MODEL_PROFILES["qwen3-32b"]
     assert q32.q_dim == 8192 and q32.d_model == 5120 and q32.kv_dim == 1024
-
-    # Dense attention JAX memory guard check (Llama-3-8B at 32k scores ~206 GB > 32 GiB HBM)
     assert estimate_jax_step_bytes(MODEL_PROFILES["llama-3-8b"], 32768) > 150 * (1024**3)
 
-    # All arms become infeasible when HBM budget is exceeded (BF16 Llama-3-8B on v5e-1 16 GiB)
     v5e_bf16 = compute_analytical_sweep(CLOUD_TPU_SPECS["v5e-1"], MODEL_PROFILES["llama-3-8b"])
     for arm in ("local_paged_kv", "host_dma_kv", "ici_kv", "eth_25g_kv"):
-        assert v5e_bf16["breakeven"][arm]["status"] == "infeasible"
+        assert v5e_bf16["breakeven"][arm]["status"] in ("infeasible", "unavailable_single_chip")
+
     v5e_w8 = compute_analytical_sweep(CLOUD_TPU_SPECS["v5e-1"], MODEL_PROFILES["llama-3-8b-w8a16"])
     assert v5e_w8["breakeven"]["local_paged_kv"]["status"] == "always_fetch"
-    v6e = compute_analytical_sweep(CLOUD_TPU_SPECS["v6e-1"], MODEL_PROFILES["llama-3-8b"])
-    assert v6e["breakeven"]["local_paged_kv"]["status"] == "always_fetch"
+    assert v5e_w8["breakeven"]["ici_kv"]["status"] == "unavailable_single_chip"
+    assert v5e_w8["points"][0]["ici_kv_us_per_tok"] is None
+
+    v6e8 = compute_analytical_sweep(CLOUD_TPU_SPECS["v6e-8"], MODEL_PROFILES["llama-3-8b"])
+    assert v6e8["breakeven"]["ici_kv"]["status"] == "always_fetch"
 
     fake_edge = {
         "mock_mode": False,

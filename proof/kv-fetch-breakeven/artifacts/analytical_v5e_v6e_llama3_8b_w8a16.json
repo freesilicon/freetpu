@@ -20,7 +20,7 @@
         "eth_25g_gb_s": 2.88,
         "eth_25g_setup_us": 95.0,
         "launch_floor_us": 180.0,
-        "spec_source": "Google Cloud TPU v5e public architecture spec (197 TFLOP/s BF16, 819 GB/s HBM, 400 Gbps intra-slice ICI)"
+        "spec_source": "Google Cloud TPU v5e public architecture spec (197 TFLOP/s BF16, 819 GB/s HBM; 1-chip: intra-slice ICI N/A)"
       },
       "model": {
         "name": "Llama-3-8B-W8A16",
@@ -38,7 +38,7 @@
           "recompute_us_per_tok": 130.722,
           "local_paged_kv_us_per_tok": 0.54,
           "host_dma_kv_us_per_tok": 9.13,
-          "ici_kv_us_per_tok": 3.55,
+          "ici_kv_us_per_tok": null,
           "eth_25g_kv_us_per_tok": 46.253
         },
         {
@@ -50,7 +50,7 @@
           "recompute_us_per_tok": 130.506,
           "local_paged_kv_us_per_tok": 0.364,
           "host_dma_kv_us_per_tok": 8.661,
-          "ici_kv_us_per_tok": 3.414,
+          "ici_kv_us_per_tok": null,
           "eth_25g_kv_us_per_tok": 45.882
         },
         {
@@ -62,7 +62,7 @@
           "recompute_us_per_tok": 131.127,
           "local_paged_kv_us_per_tok": 0.276,
           "host_dma_kv_us_per_tok": 8.426,
-          "ici_kv_us_per_tok": 3.345,
+          "ici_kv_us_per_tok": null,
           "eth_25g_kv_us_per_tok": 45.697
         },
         {
@@ -74,7 +74,7 @@
           "recompute_us_per_tok": 132.898,
           "local_paged_kv_us_per_tok": 0.232,
           "host_dma_kv_us_per_tok": 8.309,
-          "ici_kv_us_per_tok": 3.311,
+          "ici_kv_us_per_tok": null,
           "eth_25g_kv_us_per_tok": 45.604
         },
         {
@@ -86,7 +86,7 @@
           "recompute_us_per_tok": 136.703,
           "local_paged_kv_us_per_tok": 0.21,
           "host_dma_kv_us_per_tok": 8.251,
-          "ici_kv_us_per_tok": 3.294,
+          "ici_kv_us_per_tok": null,
           "eth_25g_kv_us_per_tok": 45.557
         },
         {
@@ -98,7 +98,7 @@
           "recompute_us_per_tok": 144.446,
           "local_paged_kv_us_per_tok": 0.199,
           "host_dma_kv_us_per_tok": 8.221,
-          "ici_kv_us_per_tok": 3.285,
+          "ici_kv_us_per_tok": null,
           "eth_25g_kv_us_per_tok": 45.534
         },
         {
@@ -110,7 +110,7 @@
           "recompute_us_per_tok": 159.997,
           "local_paged_kv_us_per_tok": 0.194,
           "host_dma_kv_us_per_tok": 8.207,
-          "ici_kv_us_per_tok": 3.281,
+          "ici_kv_us_per_tok": null,
           "eth_25g_kv_us_per_tok": 45.523
         },
         {
@@ -122,7 +122,7 @@
           "recompute_us_per_tok": 191.131,
           "local_paged_kv_us_per_tok": 0.191,
           "host_dma_kv_us_per_tok": 8.199,
-          "ici_kv_us_per_tok": 3.279,
+          "ici_kv_us_per_tok": null,
           "eth_25g_kv_us_per_tok": 45.517
         },
         {
@@ -134,7 +134,7 @@
           "recompute_us_per_tok": 253.417,
           "local_paged_kv_us_per_tok": 0.19,
           "host_dma_kv_us_per_tok": 8.196,
-          "ici_kv_us_per_tok": 3.278,
+          "ici_kv_us_per_tok": null,
           "eth_25g_kv_us_per_tok": 45.514
         }
       ],
@@ -158,13 +158,13 @@
           "infeasible_points": 0
         },
         "ici_kv": {
-          "status": "always_fetch",
-          "discrete_tokens": 128,
-          "interpolated_tokens": 128.0,
-          "fetch_wins_at_start": true,
-          "fetch_wins_at_end": true,
+          "status": "unavailable_single_chip",
+          "discrete_tokens": null,
+          "interpolated_tokens": null,
+          "fetch_wins_at_start": false,
+          "fetch_wins_at_end": false,
           "transitions": [],
-          "infeasible_points": 0
+          "infeasible_points": 9
         },
         "eth_25g_kv": {
           "status": "always_fetch",
@@ -196,7 +196,7 @@
         "eth_25g_gb_s": 2.88,
         "eth_25g_setup_us": 95.0,
         "launch_floor_us": 140.0,
-        "spec_source": "Google Cloud TPU v6e public spec (918 TFLOP/s BF16) + proof/cloud-tpu-v6e8/PROOF.md measured HBM triad 1,335.25 GB/s"
+        "spec_source": "Google Cloud TPU v6e public spec (918 TFLOP/s BF16) + proof/cloud-tpu-v6e8/PROOF.md measured HBM triad 1,335.25 GB/s (1-chip: intra-slice ICI N/A)"
       },
       "model": {
         "name": "Llama-3-8B-W8A16",
@@ -214,7 +214,7 @@
           "recompute_us_per_tok": 56.473,
           "local_paged_kv_us_per_tok": 0.428,
           "host_dma_kv_us_per_tok": 4.877,
-          "ici_kv_us_per_tok": 1.506,
+          "ici_kv_us_per_tok": null,
           "eth_25g_kv_us_per_tok": 46.253
         },
         {
@@ -226,7 +226,7 @@
           "recompute_us_per_tok": 28.393,
           "local_paged_kv_us_per_tok": 0.272,
           "host_dma_kv_us_per_tok": 4.487,
-          "ici_kv_us_per_tok": 1.408,
+          "ici_kv_us_per_tok": null,
           "eth_25g_kv_us_per_tok": 45.882
         },
         {
@@ -238,7 +238,7 @@
           "recompute_us_per_tok": 26.034,
           "local_paged_kv_us_per_tok": 0.194,
           "host_dma_kv_us_per_tok": 4.291,
-          "ici_kv_us_per_tok": 1.36,
+          "ici_kv_us_per_tok": null,
           "eth_25g_kv_us_per_tok": 45.697
         },
         {
@@ -250,7 +250,7 @@
           "recompute_us_per_tok": 26.315,
           "local_paged_kv_us_per_tok": 0.155,
           "host_dma_kv_us_per_tok": 4.194,
-          "ici_kv_us_per_tok": 1.335,
+          "ici_kv_us_per_tok": null,
           "eth_25g_kv_us_per_tok": 45.604
         },
         {
@@ -262,7 +262,7 @@
           "recompute_us_per_tok": 27.082,
           "local_paged_kv_us_per_tok": 0.135,
           "host_dma_kv_us_per_tok": 4.145,
-          "ici_kv_us_per_tok": 1.323,
+          "ici_kv_us_per_tok": null,
           "eth_25g_kv_us_per_tok": 45.557
         },
         {
@@ -274,7 +274,7 @@
           "recompute_us_per_tok": 28.719,
           "local_paged_kv_us_per_tok": 0.125,
           "host_dma_kv_us_per_tok": 4.12,
-          "ici_kv_us_per_tok": 1.317,
+          "ici_kv_us_per_tok": null,
           "eth_25g_kv_us_per_tok": 45.534
         },
         {
@@ -286,7 +286,7 @@
           "recompute_us_per_tok": 32.043,
           "local_paged_kv_us_per_tok": 0.12,
           "host_dma_kv_us_per_tok": 4.108,
-          "ici_kv_us_per_tok": 1.314,
+          "ici_kv_us_per_tok": null,
           "eth_25g_kv_us_per_tok": 45.523
         },
         {
@@ -298,7 +298,7 @@
           "recompute_us_per_tok": 38.719,
           "local_paged_kv_us_per_tok": 0.118,
           "host_dma_kv_us_per_tok": 4.102,
-          "ici_kv_us_per_tok": 1.312,
+          "ici_kv_us_per_tok": null,
           "eth_25g_kv_us_per_tok": 45.517
         },
         {
@@ -310,7 +310,7 @@
           "recompute_us_per_tok": 52.082,
           "local_paged_kv_us_per_tok": 0.117,
           "host_dma_kv_us_per_tok": 4.099,
-          "ici_kv_us_per_tok": 1.311,
+          "ici_kv_us_per_tok": null,
           "eth_25g_kv_us_per_tok": 45.514
         }
       ],
@@ -334,13 +334,13 @@
           "infeasible_points": 0
         },
         "ici_kv": {
-          "status": "always_fetch",
-          "discrete_tokens": 128,
-          "interpolated_tokens": 128.0,
-          "fetch_wins_at_start": true,
-          "fetch_wins_at_end": true,
+          "status": "unavailable_single_chip",
+          "discrete_tokens": null,
+          "interpolated_tokens": null,
+          "fetch_wins_at_start": false,
+          "fetch_wins_at_end": false,
           "transitions": [],
-          "infeasible_points": 0
+          "infeasible_points": 9
         },
         "eth_25g_kv": {
           "status": "crossing",
