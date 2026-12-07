@@ -25,17 +25,17 @@
 | `64x1536x1536` (`151M MAC`) | `PM=0` (`0`, `0x0b,0x03,0x01,1`, `38.4 MHz`) | `10,101` | `12.190` | `0.23 GB/s` | `29.8 GOPS` | `41.4 mW` | baseline |
 | **`64x1536x1536`** (`151M MAC`) | **`PM=5` + FW WL** (`1`, `0x00,0x19,0x0d,1`) | **`307`** | **`0.674`** | **`7.69 GB/s`** | **`983.6 GOPS`** | **`177.2 mW`** | **`32.9x` hw / `18.1x` wall (`5.55 TOPS/W`)** |
 
-In `openbuenos_selftest`, `PM=0 -> PM=5` on `1x2048x2048` measured `4075 -> 150 us hw` (`27.2x`, `27.96 GB/s`) and `6724 -> 395 us wall` (`17.0x`); `64x1536x1536` INT8 hit **`304 us hw` (`993.4 GOPS`)**.
+In `freetpu_selftest`, `PM=0 -> PM=5` on `1x2048x2048` measured `4075 -> 150 us hw` (`27.2x`, `27.96 GB/s`) and `6724 -> 395 us wall` (`17.0x`); `64x1536x1536` INT8 hit **`304 us hw` (`993.4 GOPS`)**.
 
 ---
 
-## 2. Runtime & ISA Engineering (`libopenbuenos` + `ggml-edgetpu` + Chaining)
+## 2. Runtime & ISA Engineering (`libfreetpu` + `ggml-edgetpu` + Chaining)
 
-1. **`M=64` Batched Prefill Large-Tile ISA** ([`ob_gemm_emitter.cpp`](../libopenbuenos/src/ob_gemm_emitter.cpp), [`ob_gemm.cpp`](../libopenbuenos/src/ob_gemm.cpp)):
+1. **`M=64` Batched Prefill Large-Tile ISA** ([`freetpu_gemm_emitter.cpp`](../libfreetpu/src/freetpu_gemm_emitter.cpp), [`freetpu_gemm.cpp`](../libfreetpu/src/freetpu_gemm.cpp)):
    - Clean-room C++17 synthesizer for `M=64, K in {512,576,1024,1536}, N in [128..1536]` step `32` (`K+N <= 3072`, separated from `M=1` weights via `pack_fmt`), cutting `Qwen2.5` `pp128` `Q`/`O` from `144` tiles down to **`2` tiles/proj** and `SmolLM2` `pp64` to `7` tiles/layer.
-   - Host test parity (`openbuenos_host_test`): **16/16 suites PASS**, **92/92 bit-exact** (`81/81` + `6/6 lt_1x` + `5/5 lt_64x`), `verify-android` clean.
-2. **Native `Q4_0` + Shared-`A` Batched Async Ring** ([`openbuenos.h`](../libopenbuenos/include/openbuenos.h), [`ggml-edgetpu.cpp`](../llama-cpp-edgetpu/ggml-edgetpu.cpp)):
-   - Added `ob_gemm_matmul_f32_quant_batch` supporting mixed `Q4_0`/`Q8_0` weights directly from mmap'd GGUF pointers into `O(1)` strided-hash `ext[2]` DMA-BUF LRU caches (`<= 4096` weight entries + `<= 256` pooled DMA-BUFs to prevent `RLIMIT_NOFILE=32768` `EMFILE` on `M > 1` prefill).
+   - Host test parity (`freetpu_host_test`): **16/16 suites PASS**, **92/92 bit-exact** (`81/81` + `6/6 lt_1x` + `5/5 lt_64x`), `verify-android` clean.
+2. **Native `Q4_0` + Shared-`A` Batched Async Ring** ([`freetpu.h`](../libfreetpu/include/freetpu.h), [`ggml-edgetpu.cpp`](../llama-cpp-edgetpu/ggml-edgetpu.cpp)):
+   - Added `freetpu_gemm_matmul_f32_quant_batch` supporting mixed `Q4_0`/`Q8_0` weights directly from mmap'd GGUF pointers into `O(1)` strided-hash `ext[2]` DMA-BUF LRU caches (`<= 4096` weight entries + `<= 256` pooled DMA-BUFs to prevent `RLIMIT_NOFILE=32768` `EMFILE` on `M > 1` prefill).
    - Shared-`A` batching pipelines sibling `Q/K/V` and `up/gate` projections concurrently across 16 async credits (`q4_qkv_1x576` `3`-branch `Q4_0`: `122 us hw / 487 us wall`; `q4_gate_up_64x576x1536`: `282 us hw / 2.31 ms wall`; `q4_prefill_64x1536x1536`: `307 us hw / 1.06 ms wall`), plus post-`MUL_MAT` 1D bias `ADD` inside unified `EDGETPU` graph splits.
    - Retry multiplier schedule tuned to `{1.25x, 1.5x, 2.0x, 4.0x, 4.0x}` (`1.0x` initial `scale_d`), resolving all marginal `test-backend-ops` `src1=[0,1]` and batched `N` NMSE edge cases.
 3. **Zero-DRAM Multi-Op `0xa40` Chaining & `W8A16(BF16)` Spec** ([`chained_fusion_and_w8a16_spec.md`](isa-gemm/chained_fusion_and_w8a16_spec.md)):
@@ -94,5 +94,5 @@ Measured across 18 standalone single-test runs (`-p 128 -n 0`, `-p 512 -n 0`, `-
 
 Pure Tensor G5 silicon (`hw_us`) is already **`1.77x–1.80x` faster than 4-thread ARM64 CPU on `pp512`**. Closing the remaining `2.3x–5.3x` `wall_us / hw_us` host-CPU gap requires:
 1. **Eliminate Host-Side CPU & DMA-BUF Churn**: Fix `pool_hits=0 / pool_misses=180..332` via persistent tensor-bound activation DMA-BUFs across graph evals and move `a_mk` quantization / `c_mn` FP32 accumulation onto ARM64 NEON + multi-threaded worker dispatch (projected to push `Qwen2.5-1.5B` `pp512` well past `250–300 t/s` end-to-end vs CPU `202 t/s` and slash total SoC `mJ/tok` >2x).
-2. **Integrate Verified `0xa40` Multi-Op Chaining + Native `W8A16(BF16)`**: Wire `fuse_swiglu_64` (`0x640 + 0x100 MUL`) and `fuse_qkv_64` / horizontal concat (`[W_Q; W_K; W_V]`, `[W_gate; W_up]`) directly into `ob_gemm_emitter.cpp` & `ggml-edgetpu.cpp` to cut decode VII round-trips ~3–5x.
+2. **Integrate Verified `0xa40` Multi-Op Chaining + Native `W8A16(BF16)`**: Wire `fuse_swiglu_64` (`0x640 + 0x100 MUL`) and `fuse_qkv_64` / horizontal concat (`[W_Q; W_K; W_V]`, `[W_gate; W_up]`) directly into `freetpu_gemm_emitter.cpp` & `ggml-edgetpu.cpp` to cut decode VII round-trips ~3–5x.
 3. **MoE & 7B–14B Readiness**: Implement `GGML_OP_MUL_MAT_ID` routed expert slice dispatch and single-copy weight residency for 16 GB Pixel targets under Android LMKD.

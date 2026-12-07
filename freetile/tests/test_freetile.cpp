@@ -121,8 +121,8 @@ int main() {
         CHECK_TRUE(freetile::plan_quant_matmul_kernel(
             freetile::ChipTarget::BUENOS_A0, 1, 1024, 1024, freetile::QuantFormat::Q8_0,
             freetile::DType::BF16, freetile::DType::BF16, false, &b0_k), "BUENOS_A0 plans TileKernel IR");
-        CHECK_TRUE(b0_k.preferred_lowering == freetile::LoweringTarget::OPENBUENOS_DGC0_HOOK,
-                   "BUENOS_A0 selects OPENBUENOS_DGC0_HOOK");
+        CHECK_TRUE(b0_k.preferred_lowering == freetile::LoweringTarget::FREETPU_DGC0_HOOK,
+                   "BUENOS_A0 selects FREETPU_DGC0_HOOK");
         bool threw = false;
         try {
             (void)freetile::emit_mosaic_kernel(b0_k);

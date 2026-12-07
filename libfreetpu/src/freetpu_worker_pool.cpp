@@ -1,4 +1,4 @@
-#include "ob_internal.h"
+#include "freetpu_internal.h"
 
 #include <algorithm>
 #include <cstdio>

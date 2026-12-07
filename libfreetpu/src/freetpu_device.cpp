@@ -1,4 +1,4 @@
-#include "ob_internal.h"
+#include "freetpu_internal.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -20,34 +20,83 @@
 
 namespace ob {
 
+FdSafeCacheCaps compute_fd_safe_cache_caps(rlim_t nofile,
+                                           uint32_t requested_graph_cache_capacity) {
+  FdSafeCacheCaps caps{};
+  caps.graph_cache_capacity = requested_graph_cache_capacity;
+  caps.pool_max_count = kDefaultBufferPoolMaxCount;
+  caps.weight_cache_default_max_entries = kDefaultWeightCacheMaxEntries;
+
+  if (nofile == RLIM_INFINITY) {
+    return caps;
+  }
+
+  // Each cached DGC0 graph holds up to 4 DMA-BUF FDs (scratch, vm_ir, reg_cmd,
+  // and optional params). Reserve process + context baseline FDs outside caches.
+  constexpr rlim_t kMaxFdsPerCachedGraph = 4u;
+
+  if (nofile >= 1024u && nofile <= 2048u) {
+    // Preserve historical <= 2048 limits (96 graphs + 48 pool + 256 weights <= 688 FDs).
+    caps.graph_cache_capacity = std::min<uint32_t>(requested_graph_cache_capacity, 96u);
+    caps.pool_max_count = 48u;
+    caps.weight_cache_default_max_entries = 256u;
+    return caps;
+  }
+
+  // Scale graph/pool/headroom caps below 8192 so neither consumes an outsized
+  // share of the FD table, and keep full defaults once nofile >= 8192 (with
+  // weight_cache_default_max_entries clamped to the remaining FD budget).
+  const bool below_1024 = (nofile < 1024u);
+  const rlim_t max_graph = below_1024 ? std::max<rlim_t>(4u, nofile / 16u) : (nofile / 16u);
+  const rlim_t max_pool =
+      below_1024
+          ? std::min<rlim_t>(48u, std::max<rlim_t>(4u, nofile / 16u))
+          : std::min<rlim_t>(static_cast<rlim_t>(kDefaultBufferPoolMaxCount), nofile / 32u);
+  const rlim_t max_weight =
+      below_1024 ? 256u : static_cast<rlim_t>(kDefaultWeightCacheMaxEntries);
+  const rlim_t headroom =
+      std::clamp<rlim_t>(nofile / 4u, below_1024 ? 16u : 512u, 2048u);
+
+  caps.graph_cache_capacity = static_cast<uint32_t>(
+      std::min<rlim_t>(static_cast<rlim_t>(requested_graph_cache_capacity), max_graph));
+  caps.pool_max_count = static_cast<size_t>(max_pool);
+
+  const rlim_t reserved =
+      headroom + static_cast<rlim_t>(caps.graph_cache_capacity) * kMaxFdsPerCachedGraph +
+      static_cast<rlim_t>(caps.pool_max_count);
+  const rlim_t avail = (nofile > reserved) ? (nofile - reserved) : 1u;
+  caps.weight_cache_default_max_entries = static_cast<size_t>(std::min<rlim_t>(max_weight, avail));
+  return caps;
+}
+
 namespace {
 
 // Pre-allocate one 4 KiB inner-DIVE Execute command DMA-BUF per credit slot.
-ob_status_t init_credit_slots(ob_context* ctx) {
+freetpu_status_t init_credit_slots(freetpu_context* ctx) {
   for (uint32_t i = 0; i < ctx->credit_size; ++i) {
     ctx->credits[i] = CreditSlot{};
-    ob_status_t st = ob_buffer_alloc(ctx, 4096u,
-                                     OB_BUF_BIDIRECTIONAL | OB_BUF_NO_POOL | OB_BUF_ZERO_INIT,
+    freetpu_status_t st = freetpu_buffer_alloc(ctx, 4096u,
+                                     FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_NO_POOL | FREETPU_BUF_ZERO_INIT,
                                      &ctx->credits[i].exec_cmd_buf);
-    if (st != OB_OK) {
+    if (st != FREETPU_OK) {
       for (uint32_t j = 0; j < i; ++j) {
-        ob_buffer_free(ctx->credits[j].exec_cmd_buf);
+        freetpu_buffer_free(ctx->credits[j].exec_cmd_buf);
         ctx->credits[j].exec_cmd_buf = nullptr;
       }
       return st;
     }
   }
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-void destroy_credit_slots(ob_context* ctx) {
-  for (uint32_t i = 0; i < OB_MAX_CREDITS; ++i) {
-    for (ob_buffer* rb : ctx->credits[i].retired_bufs) {
-      if (rb) ob_buffer_free(rb);
+void destroy_credit_slots(freetpu_context* ctx) {
+  for (uint32_t i = 0; i < FREETPU_MAX_CREDITS; ++i) {
+    for (freetpu_buffer* rb : ctx->credits[i].retired_bufs) {
+      if (rb) freetpu_buffer_free(rb);
     }
     ctx->credits[i].retired_bufs.clear();
     if (ctx->credits[i].exec_cmd_buf) {
-      ob_buffer_free(ctx->credits[i].exec_cmd_buf);
+      freetpu_buffer_free(ctx->credits[i].exec_cmd_buf);
       ctx->credits[i].exec_cmd_buf = nullptr;
     }
     ctx->credits[i].state = CreditSlot::FREE;
@@ -57,7 +106,7 @@ void destroy_credit_slots(ob_context* ctx) {
   ctx->inflight_count = 0;
 }
 
-uint64_t device_now_ns(const ob_context* ctx) {
+uint64_t device_now_ns(const freetpu_context* ctx) {
   if (ctx && ctx->test_hooks && ctx->test_hooks->now_ns) {
     return ctx->test_hooks->now_ns(ctx->test_hooks->user_data);
   }
@@ -69,18 +118,18 @@ uint64_t add_ns_saturated(uint64_t base_ns, uint64_t delta_ns) {
   return (delta_ns > kMaxU64 - base_ns) ? kMaxU64 : (base_ns + delta_ns);
 }
 
-bool has_transport_hooks(const ob_context* ctx) {
+bool has_transport_hooks(const freetpu_context* ctx) {
   return ctx && ctx->test_hooks &&
          (ctx->test_hooks->submit_cmd != nullptr ||
           ctx->test_hooks->pop_resp != nullptr ||
           ctx->test_hooks->poll_fds != nullptr);
 }
 
-bool use_transport_path(const ob_context* ctx) {
+bool use_transport_path(const freetpu_context* ctx) {
   return ctx && (!ctx->mock_mode || has_transport_hooks(ctx));
 }
 
-uint32_t alloc_seq_locked(ob_context* ctx) {
+uint32_t alloc_seq_locked(freetpu_context* ctx) {
   // buenos.ko requires seq >> 32 == 0 (32-bit sequence number).
   // Skip any sequence number still held by an IN_FLIGHT slot across 31-bit wrap.
   for (uint32_t attempt = 0u; attempt <= ctx->credit_size; ++attempt) {
@@ -100,7 +149,7 @@ uint32_t alloc_seq_locked(ob_context* ctx) {
   return s;
 }
 
-int device_ioctl_submit_cmd_locked(ob_context* ctx,
+int device_ioctl_submit_cmd_locked(freetpu_context* ctx,
                                    const void* outer_buf,
                                    size_t outer_len,
                                    uint32_t seq,
@@ -129,7 +178,7 @@ int device_ioctl_submit_cmd_locked(ob_context* ctx,
 #endif
 }
 
-int device_ioctl_pop_resp_locked(ob_context* ctx,
+int device_ioctl_pop_resp_locked(freetpu_context* ctx,
                                  uint8_t resp_buf[LITEBUF_VII_RESPONSE_BYTES],
                                  uint64_t* out_seq,
                                  uint16_t* out_code,
@@ -164,7 +213,7 @@ int device_ioctl_pop_resp_locked(ob_context* ctx,
 //   0  = popped and stashed another slot's response (caller should keep draining)
 //  -1  = queue empty (ENOENT / EAGAIN)
 //  -2  = fatal ioctl error (out_err populated)
-int pop_and_demux_one_locked(ob_context* ctx,
+int pop_and_demux_one_locked(freetpu_context* ctx,
                              bool has_target,
                              uint32_t target_seq,
                              struct litebuf_vii_parsed_response* target_resp,
@@ -208,24 +257,24 @@ int pop_and_demux_one_locked(ob_context* ctx,
       slot.vii_resp_code = r_code;
       if (r_code != 0) {
         slot.state = CreditSlot::FAILED;
-        slot.error_status = OB_ERR_FW_ERROR;
+        slot.error_status = FREETPU_ERR_FW_ERROR;
         slot.error_msg = "Firmware returned non-zero VII code=" + std::to_string(r_code);
       } else if (!parsed.valid) {
         slot.state = CreditSlot::FAILED;
-        slot.error_status = OB_ERR_FW_ERROR;
+        slot.error_status = FREETPU_ERR_FW_ERROR;
         slot.error_msg = "Invalid ViiResponse Litebuf payload";
       } else if (parsed.response_type == LITEBUF_VII_RESP_ERROR) {
         slot.state = CreditSlot::FAILED;
-        slot.error_status = OB_ERR_FW_ERROR;
+        slot.error_status = FREETPU_ERR_FW_ERROR;
         slot.error_msg = "ViiResponse ERROR code=" + std::to_string(parsed.error_code);
       } else if (parsed.response_type != LITEBUF_VII_RESP_EXECUTE) {
         slot.state = CreditSlot::FAILED;
-        slot.error_status = OB_ERR_FW_ERROR;
+        slot.error_status = FREETPU_ERR_FW_ERROR;
         slot.error_msg = "Unexpected ViiResponse type=" + std::to_string(parsed.response_type);
       } else {
         slot.state = CreditSlot::COMPLETED;
         slot.hw_execution_us = parsed.execution_us;
-        slot.error_status = OB_OK;
+        slot.error_status = FREETPU_OK;
       }
       return 0;
     }
@@ -233,12 +282,12 @@ int pop_and_demux_one_locked(ob_context* ctx,
   return 0;
 }
 
-ob_status_t poll_eventfds_locked(ob_context* ctx, uint64_t deadline_ns,
+freetpu_status_t poll_eventfds_locked(freetpu_context* ctx, uint64_t deadline_ns,
                                  std::string* err) {
   uint64_t now_ns = device_now_ns(ctx);
   if (now_ns >= deadline_ns) {
     if (err) *err = "Timed out waiting for VII response";
-    return OB_ERR_TIMEOUT;
+    return FREETPU_ERR_TIMEOUT;
   }
   const uint64_t rem_ns = deadline_ns - now_ns;
   constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
@@ -281,44 +330,44 @@ ob_status_t poll_eventfds_locked(ob_context* ctx, uint64_t deadline_ns,
     }
 #else
     if (err) *err = "Hardware poll requires Linux/Android";
-    return OB_ERR_UNSUPPORTED;
+    return FREETPU_ERR_UNSUPPORTED;
 #endif
   }
 
   if (prc < 0) {
-    if (poll_errno == EINTR) return OB_OK;
+    if (poll_errno == EINTR) return FREETPU_OK;
     if (err) *err = "poll(resp_efd) failed errno=" + std::to_string(poll_errno);
-    return OB_ERR_IOCTL;
+    return FREETPU_ERR_IOCTL;
   }
   if (prc == 0) {
     if (device_now_ns(ctx) >= deadline_ns) {
       if (err) *err = "poll(resp_efd) timed out";
-      return OB_ERR_TIMEOUT;
+      return FREETPU_ERR_TIMEOUT;
     }
-    return OB_OK;  // Clock has not reached deadline_ns yet; caller re-probes & continues
+    return FREETPU_OK;  // Clock has not reached deadline_ns yet; caller re-probes & continues
   }
   if (err_ready) {
     if (err) *err = "EdgeTPU fatal error eventfd signaled";
-    return OB_ERR_DEVICE;
+    return FREETPU_ERR_DEVICE;
   }
   (void)resp_ready;
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t device_release_fw_wakelock_locked(ob_context* ctx, uint32_t timeout_ms) {
-  if (!ctx || !ctx->fw_wakelock_held) return OB_OK;
+freetpu_status_t device_release_fw_wakelock_locked(freetpu_context* ctx, uint32_t timeout_ms) {
+  if (!ctx || !ctx->fw_wakelock_held) return FREETPU_OK;
   uint8_t outer_wl[64]{};
   size_t wl_len = litebuf_build_vii_wakelock(
       outer_wl, sizeof(outer_wl), 0,
       ctx->fw_wakelock_core, ctx->fw_wakelock_mem, ctx->fw_wakelock_bitset);
-  if (wl_len == 0u) return OB_ERR_OVERFLOW;
+  if (wl_len == 0u) return FREETPU_ERR_OVERFLOW;
   if (ctx->test_hooks && ctx->test_hooks->on_wakelock_before_rpc) {
     ctx->test_hooks->on_wakelock_before_rpc(ctx, false, ctx->test_hooks->user_data);
   }
   struct litebuf_vii_parsed_response resp {};
   uint16_t code = 0;
-  ob_status_t st = device_submit_control(ctx, outer_wl, wl_len, &resp, &code, timeout_ms);
-  if (st == OB_OK) {
+  freetpu_status_t st = device_submit_control(ctx, outer_wl, wl_len, &resp, &code, timeout_ms);
+  if (st == FREETPU_OK) {
     ctx->fw_wakelock_held = false;
     ctx->fw_wakelock_core = 0u;
     ctx->fw_wakelock_mem = 0u;
@@ -327,10 +376,10 @@ ob_status_t device_release_fw_wakelock_locked(ob_context* ctx, uint32_t timeout_
   return st;
 }
 
-void collect_reapable_abandoned_slots_locked(ob_context* ctx,
+void collect_reapable_abandoned_slots_locked(freetpu_context* ctx,
                                              bool allow_mock_inflight,
                                              std::vector<CachedGraph*>* reaped_entries,
-                                             std::vector<ob_buffer*>* reaped_bufs) {
+                                             std::vector<freetpu_buffer*>* reaped_bufs) {
   for (uint32_t i = 0; i < ctx->credit_size; ++i) {
     CreditSlot& s = ctx->credits[i];
     const bool ready =
@@ -338,7 +387,7 @@ void collect_reapable_abandoned_slots_locked(ob_context* ctx,
          (allow_mock_inflight && s.state == CreditSlot::IN_FLIGHT));
     if (s.abandoned && ready) {
       if (s.graph_entry) reaped_entries->push_back(s.graph_entry);
-      for (ob_buffer* rb : s.retired_bufs) {
+      for (freetpu_buffer* rb : s.retired_bufs) {
         if (rb) reaped_bufs->push_back(rb);
       }
       s.retired_bufs.clear();
@@ -353,19 +402,19 @@ void collect_reapable_abandoned_slots_locked(ob_context* ctx,
   }
 }
 
-ob_status_t device_wait_handle_until(ob_context* ctx,
-                                     ob_exec_handle_t handle,
+freetpu_status_t device_wait_handle_until(freetpu_context* ctx,
+                                     freetpu_exec_handle_t handle,
                                      uint64_t deadline_ns,
-                                     ob_invoke_stats_t* out_stats);
+                                     freetpu_invoke_stats_t* out_stats);
 
 }  // namespace
 
-ob_status_t device_open(ob_context* ctx) {
+freetpu_status_t device_open(freetpu_context* ctx) {
   if (ctx->mock_mode) {
     ctx->credit_size =
-        (ctx->cfg.max_inflight > 0 && ctx->cfg.max_inflight <= OB_MAX_CREDITS)
+        (ctx->cfg.max_inflight > 0 && ctx->cfg.max_inflight <= FREETPU_MAX_CREDITS)
             ? ctx->cfg.max_inflight
-            : OB_MAX_CREDITS;
+            : FREETPU_MAX_CREDITS;
     ctx->fw_major = 1u;
     ctx->fw_minor = 1u;
     ctx->fw_vii = 3u;
@@ -378,16 +427,16 @@ ob_status_t device_open(ob_context* ctx) {
   if (ctx->tpu_fd < 0) {
     set_last_error(ctx, "open(" + ctx->device_path + ") failed errno=" +
                             std::to_string(errno));
-    return OB_ERR_DEVICE;
+    return FREETPU_ERR_DEVICE;
   }
   ctx->dma_heap_fd = ::open(ctx->dma_heap_path.c_str(), O_RDONLY | O_CLOEXEC);
 
-  uint64_t dev_credits = OB_MAX_CREDITS;
+  uint64_t dev_credits = FREETPU_MAX_CREDITS;
   if (::ioctl(ctx->tpu_fd, EDGETPU_GET_CREDIT_SIZE, &dev_credits) != 0) {
     dev_credits = 8u;  // AOSP fallback if ENOTTY
   }
-  if (dev_credits == 0u || dev_credits > OB_MAX_CREDITS) {
-    dev_credits = OB_MAX_CREDITS;
+  if (dev_credits == 0u || dev_credits > FREETPU_MAX_CREDITS) {
+    dev_credits = FREETPU_MAX_CREDITS;
   }
   uint32_t req_credits =
       (ctx->cfg.max_inflight > 0) ? ctx->cfg.max_inflight : static_cast<uint32_t>(dev_credits);
@@ -406,7 +455,7 @@ ob_status_t device_open(ob_context* ctx) {
   if (::ioctl(ctx->tpu_fd, EDGETPU_CREATE_GROUP, &attr) != 0) {
     set_last_error(ctx, "EDGETPU_CREATE_GROUP failed errno=" + std::to_string(errno));
     device_close(ctx);
-    return OB_ERR_IOCTL;
+    return FREETPU_ERR_IOCTL;
   }
 
   ctx->resp_efd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -414,7 +463,7 @@ ob_status_t device_open(ob_context* ctx) {
   if (ctx->resp_efd < 0 || ctx->err_efd < 0) {
     set_last_error(ctx, "eventfd creation failed errno=" + std::to_string(errno));
     device_close(ctx);
-    return OB_ERR_DEVICE;
+    return FREETPU_ERR_DEVICE;
   }
 
   struct edgetpu_event_register ev0 {
@@ -423,7 +472,7 @@ ob_status_t device_open(ob_context* ctx) {
     set_last_error(ctx, "EDGETPU_SET_EVENTFD(RESPDATA) failed errno=" +
                             std::to_string(errno));
     device_close(ctx);
-    return OB_ERR_IOCTL;
+    return FREETPU_ERR_IOCTL;
   }
   struct edgetpu_event_register ev1 {
       EDGETPU_EVENT_FATAL_ERROR, static_cast<__u32>(ctx->err_efd)};
@@ -433,7 +482,7 @@ ob_status_t device_open(ob_context* ctx) {
     set_last_error(ctx, "EDGETPU_ACQUIRE_WAKE_LOCK failed errno=" +
                             std::to_string(errno));
     device_close(ctx);
-    return OB_ERR_IOCTL;
+    return FREETPU_ERR_IOCTL;
   }
   ctx->wake_locked = true;
 
@@ -445,19 +494,19 @@ ob_status_t device_open(ob_context* ctx) {
     ctx->fw_kci = fw.kci_version;
   }
 
-  ob_status_t st = init_credit_slots(ctx);
-  if (st != OB_OK) {
+  freetpu_status_t st = init_credit_slots(ctx);
+  if (st != FREETPU_OK) {
     device_close(ctx);
     return st;
   }
-  return OB_OK;
+  return FREETPU_OK;
 #else
   set_last_error(ctx, "Hardware /dev/edgetpu-soc requires Linux/Android (use mock_mode=1 on host)");
-  return OB_ERR_UNSUPPORTED;
+  return FREETPU_ERR_UNSUPPORTED;
 #endif
 }
 
-void device_release_fw_wakelock(ob_context* ctx) {
+void device_release_fw_wakelock(freetpu_context* ctx) {
   if (!ctx) return;
   std::lock_guard<std::mutex> wlk(ctx->wakelock_mu);
   uint32_t timeout_ms = 0u;
@@ -468,7 +517,7 @@ void device_release_fw_wakelock(ob_context* ctx) {
   (void)device_release_fw_wakelock_locked(ctx, timeout_ms);
 }
 
-void device_sync_fw_wakelock(ob_context* ctx) {
+void device_sync_fw_wakelock(freetpu_context* ctx) {
   if (!ctx) return;
   std::lock_guard<std::mutex> wlk(ctx->wakelock_mu);
   for (int iter = 0; iter < 64; ++iter) {
@@ -490,7 +539,7 @@ void device_sync_fw_wakelock(ob_context* ctx) {
 
     if (!want_wl) {
       if (!ctx->fw_wakelock_held) return;
-      if (device_release_fw_wakelock_locked(ctx, timeout_ms) != OB_OK) {
+      if (device_release_fw_wakelock_locked(ctx, timeout_ms) != FREETPU_OK) {
         return;  // Keep held state intact when firmware release fails
       }
       continue;
@@ -504,7 +553,7 @@ void device_sync_fw_wakelock(ob_context* ctx) {
     }
 
     if (ctx->fw_wakelock_held) {
-      if (device_release_fw_wakelock_locked(ctx, timeout_ms) != OB_OK) {
+      if (device_release_fw_wakelock_locked(ctx, timeout_ms) != FREETPU_OK) {
         return;  // Keep existing held tuple intact if release fails
       }
     }
@@ -520,9 +569,9 @@ void device_sync_fw_wakelock(ob_context* ctx) {
 
     struct litebuf_vii_parsed_response resp {};
     uint16_t code = 0;
-    ob_status_t st = device_submit_control(
+    freetpu_status_t st = device_submit_control(
         ctx, outer_wl, wl_len, &resp, &code, timeout_ms);
-    if (st != OB_OK) return;
+    if (st != FREETPU_OK) return;
 
     ctx->fw_wakelock_held = true;
     ctx->fw_wakelock_core = core_ps;
@@ -532,7 +581,7 @@ void device_sync_fw_wakelock(ob_context* ctx) {
   }
 }
 
-void device_close(ob_context* ctx) {
+void device_close(freetpu_context* ctx) {
   if (!ctx) return;
   device_release_fw_wakelock(ctx);
 #if defined(__linux__)
@@ -562,14 +611,14 @@ void device_close(ob_context* ctx) {
   destroy_credit_slots(ctx);
 }
 
-ob_status_t device_submit_control(ob_context* ctx,
+freetpu_status_t device_submit_control(freetpu_context* ctx,
                                   const void* outer_buf,
                                   size_t outer_len,
                                   struct litebuf_vii_parsed_response* parsed_out,
                                   uint16_t* resp_code_out,
                                   uint32_t timeout_ms) {
   if (!ctx || !outer_buf || outer_len < LITEBUF_HEADER_SIZE + sizeof(struct litebuf_vii_command_root)) {
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
   if (parsed_out) std::memset(parsed_out, 0, sizeof(*parsed_out));
   if (resp_code_out) *resp_code_out = 0;
@@ -586,7 +635,7 @@ ob_status_t device_submit_control(ob_context* ctx,
     if (hdr.schema_id != LITEBUF_SCHEMA_RUNTIME_MESSAGES ||
         hdr.root_offset + sizeof(root) > outer_len) {
       set_last_error(ctx, "Mock control submit received malformed outer Litebuf header");
-      return OB_ERR_INVALID_ARG;
+      return FREETPU_ERR_INVALID_ARG;
     }
     std::memcpy(&root, p + hdr.root_offset, sizeof(root));
     if (parsed_out) {
@@ -604,13 +653,13 @@ ob_status_t device_submit_control(ob_context* ctx,
         parsed_out->response_type = LITEBUF_VII_RESP_VOID_OK;
       }
     }
-    return OB_OK;
+    return FREETPU_OK;
   }
 
 #if !defined(__linux__)
   if (!has_transport_hooks(ctx)) {
     (void)timeout_ms;
-    return OB_ERR_UNSUPPORTED;
+    return FREETPU_ERR_UNSUPPORTED;
   }
 #endif
 
@@ -627,7 +676,7 @@ ob_status_t device_submit_control(ob_context* ctx,
       if (device_now_ns(ctx) >= deadline_ns) {
         set_last_error(ctx, "EDGETPU_VII_LITEBUF_COMMAND(seq=" + std::to_string(seq) +
                                 ") timed out on EINTR");
-        return OB_ERR_TIMEOUT;
+        return FREETPU_ERR_TIMEOUT;
       }
       continue;
     }
@@ -637,13 +686,13 @@ ob_status_t device_submit_control(ob_context* ctx,
       int drc = pop_and_demux_one_locked(ctx, false, 0u, nullptr, nullptr, &drain_err);
       if (drc == -2) {
         set_last_error(ctx, drain_err);
-        return OB_ERR_IOCTL;
+        return FREETPU_ERR_IOCTL;
       }
       const uint64_t now_ns = device_now_ns(ctx);
       if (now_ns >= deadline_ns) {
         set_last_error(ctx, "EDGETPU_VII_LITEBUF_COMMAND(seq=" + std::to_string(seq) +
                                 ") timed out on EAGAIN (queue full)");
-        return OB_ERR_BUSY;
+        return FREETPU_ERR_BUSY;
       }
       if (drc == 0) {
         continue;
@@ -651,21 +700,21 @@ ob_status_t device_submit_control(ob_context* ctx,
       const uint64_t slice_deadline_ns =
           std::min<uint64_t>(deadline_ns, add_ns_saturated(now_ns, 1000000ULL));
       std::string perr;
-      ob_status_t pst = poll_eventfds_locked(ctx, slice_deadline_ns, &perr);
-      if (pst == OB_ERR_IOCTL || pst == OB_ERR_DEVICE || pst == OB_ERR_UNSUPPORTED) {
+      freetpu_status_t pst = poll_eventfds_locked(ctx, slice_deadline_ns, &perr);
+      if (pst == FREETPU_ERR_IOCTL || pst == FREETPU_ERR_DEVICE || pst == FREETPU_ERR_UNSUPPORTED) {
         set_last_error(ctx, perr);
         return pst;
       }
       if (device_now_ns(ctx) >= deadline_ns) {
         set_last_error(ctx, "EDGETPU_VII_LITEBUF_COMMAND(seq=" + std::to_string(seq) +
                                 ") timed out on EAGAIN (queue full)");
-        return OB_ERR_BUSY;
+        return FREETPU_ERR_BUSY;
       }
       continue;
     }
     set_last_error(ctx, "EDGETPU_VII_LITEBUF_COMMAND(seq=" + std::to_string(seq) +
                             ") failed errno=" + std::to_string(ioctl_errno));
-    return OB_ERR_IOCTL;
+    return FREETPU_ERR_IOCTL;
   }
 
   while (true) {
@@ -679,69 +728,69 @@ ob_status_t device_submit_control(ob_context* ctx,
       if (code != 0) {
         set_last_error(ctx, "Firmware returned non-zero VII response code=" +
                                 std::to_string(code));
-        return OB_ERR_FW_ERROR;
+        return FREETPU_ERR_FW_ERROR;
       }
       if (!parsed.valid) {
         set_last_error(ctx, "Invalid ViiResponse Litebuf payload");
-        return OB_ERR_FW_ERROR;
+        return FREETPU_ERR_FW_ERROR;
       }
       if (parsed.response_type == LITEBUF_VII_RESP_ERROR) {
         set_last_error(ctx, "ViiResponse ERROR code=" +
                                 std::to_string(parsed.error_code));
-        return OB_ERR_FW_ERROR;
+        return FREETPU_ERR_FW_ERROR;
       }
-      return OB_OK;
+      return FREETPU_OK;
     }
     if (rc == 0) {
       continue;  // Stashed an unrelated async slot response; keep draining
     }
     if (rc == -2) {
       set_last_error(ctx, err);
-      return OB_ERR_IOCTL;
+      return FREETPU_ERR_IOCTL;
     }
 
-    ob_status_t pst = poll_eventfds_locked(ctx, deadline_ns, &err);
-    if (pst != OB_OK) {
+    freetpu_status_t pst = poll_eventfds_locked(ctx, deadline_ns, &err);
+    if (pst != FREETPU_OK) {
       set_last_error(ctx, err);
       return pst;
     }
   }
 }
 
-ob_status_t device_submit_execute_async(ob_context* ctx,
+freetpu_status_t device_submit_execute_async(freetpu_context* ctx,
                                         CachedGraph* entry,
-                                        ob_buffer* const* inputs,
+                                        freetpu_buffer* const* inputs,
                                         uint32_t num_inputs,
-                                        ob_buffer* const* outputs,
+                                        freetpu_buffer* const* outputs,
                                         uint32_t num_outputs,
-                                        ob_exec_handle_t* out_handle,
-                                        const ob_buffer* override_params) {
-  if (!ctx || !entry || !out_handle) return OB_ERR_INVALID_ARG;
+                                        freetpu_exec_handle_t* out_handle,
+                                        const freetpu_buffer* override_params) {
+  if (!ctx || !entry || !out_handle) return FREETPU_ERR_INVALID_ARG;
   *out_handle = 0;
 
   if (num_inputs != entry->parsed.input_sizes.size() ||
       num_outputs != entry->parsed.output_sizes.size()) {
     set_last_error(ctx, "Input/output tensor count mismatch against .dgc0 executable");
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
 
-  struct litebuf_dive_buffer_slice in_slices[OB_MAX_GRAPH_IO]{};
-  struct litebuf_dive_buffer_slice out_slices[OB_MAX_GRAPH_IO]{};
+  struct litebuf_dive_buffer_slice in_slices[FREETPU_MAX_GRAPH_IO]{};
+  struct litebuf_dive_buffer_slice out_slices[FREETPU_MAX_GRAPH_IO]{};
 
   for (uint32_t i = 0; i < num_inputs; ++i) {
-    if (!inputs || !inputs[i] || inputs[i]->ctx != ctx) return OB_ERR_INVALID_ARG;
+    if (!inputs || !inputs[i] || inputs[i]->ctx != ctx) return FREETPU_ERR_INVALID_ARG;
     if (inputs[i]->requested_size < entry->parsed.input_sizes[i]) {
       set_last_error(ctx, "Input buffer[" + std::to_string(i) + "] smaller than .dgc0 requirement");
-      return OB_ERR_INVALID_ARG;
+      return FREETPU_ERR_INVALID_ARG;
     }
     in_slices[i].address = inputs[i]->slab.iova;
     in_slices[i].size_bytes = entry->parsed.input_sizes[i];
   }
   for (uint32_t i = 0; i < num_outputs; ++i) {
-    if (!outputs || !outputs[i] || outputs[i]->ctx != ctx) return OB_ERR_INVALID_ARG;
+    if (!outputs || !outputs[i] || outputs[i]->ctx != ctx) return FREETPU_ERR_INVALID_ARG;
     if (outputs[i]->requested_size < entry->parsed.output_sizes[i]) {
       set_last_error(ctx, "Output buffer[" + std::to_string(i) + "] smaller than .dgc0 requirement");
-      return OB_ERR_INVALID_ARG;
+      return FREETPU_ERR_INVALID_ARG;
     }
     out_slices[i].address = outputs[i]->slab.iova;
     out_slices[i].size_bytes = entry->parsed.output_sizes[i];
@@ -749,7 +798,7 @@ ob_status_t device_submit_execute_async(ob_context* ctx,
 
   struct litebuf_dive_buffer_slice param_slice {};
   uint32_t param_count = 0;
-  const ob_buffer* pbuf = override_params ? override_params : entry->params_buf;
+  const freetpu_buffer* pbuf = override_params ? override_params : entry->params_buf;
   if (entry->parsed.has_params && pbuf) {
     param_slice.address = pbuf->slab.iova;
     param_slice.size_bytes = entry->parsed.ext_params.size;
@@ -764,12 +813,12 @@ ob_status_t device_submit_execute_async(ob_context* ctx,
       param_count ? &param_slice : nullptr, param_count);
   if (inner_exec_len == 0u) {
     set_last_error(ctx, "Failed to serialize inner DIVE Execute Litebuf");
-    return OB_ERR_OVERFLOW;
+    return FREETPU_ERR_OVERFLOW;
   }
 
   const bool use_transport = use_transport_path(ctx);
   std::vector<CachedGraph*> reaped_entries;
-  std::vector<ob_buffer*> reaped_bufs;
+  std::vector<freetpu_buffer*> reaped_bufs;
   {
     std::lock_guard<std::mutex> lk(ctx->vii_mu);
     if (use_transport) {
@@ -793,15 +842,15 @@ ob_status_t device_submit_execute_async(ob_context* ctx,
       graph_entry_unref_locked(ctx, ge);
     }
   }
-  for (ob_buffer* rb : reaped_bufs) {
-    ob_buffer_free(rb);
+  for (freetpu_buffer* rb : reaped_bufs) {
+    freetpu_buffer_free(rb);
   }
 
   std::lock_guard<std::mutex> lk(ctx->vii_mu);
   if (ctx->inflight_count >= ctx->credit_size) {
     set_last_error(ctx, "All VII execution credits occupied (max_inflight=" +
                             std::to_string(ctx->credit_size) + ")");
-    return OB_ERR_BUSY;
+    return FREETPU_ERR_BUSY;
   }
 
   // Find a FREE credit slot
@@ -813,11 +862,11 @@ ob_status_t device_submit_execute_async(ob_context* ctx,
     }
   }
   if (!slot || !slot->exec_cmd_buf) {
-    return OB_ERR_BUSY;
+    return FREETPU_ERR_BUSY;
   }
 
-  ob_status_t wst = ob_buffer_write(slot->exec_cmd_buf, inner_exec, inner_exec_len, 0u);
-  if (wst != OB_OK) return wst;
+  freetpu_status_t wst = freetpu_buffer_write(slot->exec_cmd_buf, inner_exec, inner_exec_len, 0u);
+  if (wst != FREETPU_OK) return wst;
 
   uint8_t cluster = (ctx->cfg.cluster_id != 0u) ? ctx->cfg.cluster_id : entry->parsed.cluster_id;
   uint8_t outer_exec[128]{};
@@ -833,7 +882,7 @@ ob_status_t device_submit_execute_async(ob_context* ctx,
       LITEBUF_CORE_SESSION_NONE, ctx->cfg.priority);
   if (outer_exec_len == 0u) {
     set_last_error(ctx, "Failed to serialize outer VII Execute Litebuf");
-    return OB_ERR_OVERFLOW;
+    return FREETPU_ERR_OVERFLOW;
   }
 
   const uint32_t seq = alloc_seq_locked(ctx);
@@ -842,7 +891,7 @@ ob_status_t device_submit_execute_async(ob_context* ctx,
   if (use_transport) {
 #if !defined(__linux__)
     if (!has_transport_hooks(ctx)) {
-      return OB_ERR_UNSUPPORTED;
+      return FREETPU_ERR_UNSUPPORTED;
     }
 #endif
     while (true) {
@@ -853,15 +902,15 @@ ob_status_t device_submit_execute_async(ob_context* ctx,
       if (ioctl_errno == EINTR) continue;
       if (ioctl_errno == EAGAIN) {
         set_last_error(ctx, "EDGETPU_VII_LITEBUF_COMMAND returned EAGAIN (queue full)");
-        return OB_ERR_BUSY;
+        return FREETPU_ERR_BUSY;
       }
       set_last_error(ctx, "EDGETPU_VII_LITEBUF_COMMAND(seq=" + std::to_string(seq) +
                               ") failed errno=" + std::to_string(ioctl_errno));
-      return OB_ERR_IOCTL;
+      return FREETPU_ERR_IOCTL;
     }
   }
 
-  const ob_exec_handle_t handle = ctx->next_exec_handle++;
+  const freetpu_exec_handle_t handle = ctx->next_exec_handle++;
   slot->state = CreditSlot::IN_FLIGHT;
   slot->abandoned = false;
   slot->handle = handle;
@@ -871,28 +920,28 @@ ob_status_t device_submit_execute_async(ob_context* ctx,
   slot->complete_time_ns = 0;
   slot->hw_execution_us = ctx->mock_mode ? 380u : 0u;
   slot->vii_resp_code = 0;
-  slot->error_status = OB_OK;
+  slot->error_status = FREETPU_OK;
   slot->error_msg.clear();
   ctx->inflight_count += 1u;
 
   *out_handle = handle;
-  return OB_OK;
+  return FREETPU_OK;
 }
 
 namespace {
 
-ob_status_t device_wait_handle_until(ob_context* ctx,
-                                     ob_exec_handle_t handle,
+freetpu_status_t device_wait_handle_until(freetpu_context* ctx,
+                                     freetpu_exec_handle_t handle,
                                      uint64_t deadline_ns,
-                                     ob_invoke_stats_t* out_stats) {
-  if (!ctx || handle == 0u) return OB_ERR_INVALID_ARG;
+                                     freetpu_invoke_stats_t* out_stats) {
+  if (!ctx || handle == 0u) return FREETPU_ERR_INVALID_ARG;
 
   const bool use_transport = use_transport_path(ctx);
   CachedGraph* completed_entry = nullptr;
   std::vector<CachedGraph*> reaped_entries;
-  std::vector<ob_buffer*> retired_to_free;
-  ob_status_t result = OB_OK;
-  ob_invoke_stats_t stats {};
+  std::vector<freetpu_buffer*> retired_to_free;
+  freetpu_status_t result = FREETPU_OK;
+  freetpu_invoke_stats_t stats {};
 
   {
     std::lock_guard<std::mutex> lk(ctx->vii_mu);
@@ -905,20 +954,20 @@ ob_status_t device_wait_handle_until(ob_context* ctx,
       }
     }
     if (!slot) {
-      set_last_error(ctx, "Unknown or already-completed ob_exec_handle_t");
-      return OB_ERR_NOT_FOUND;
+      set_last_error(ctx, "Unknown or already-completed freetpu_exec_handle_t");
+      return FREETPU_ERR_NOT_FOUND;
     }
 
     if (!use_transport) {
       slot->complete_time_ns = device_now_ns(ctx);
       slot->state = CreditSlot::COMPLETED;
       slot->vii_resp_code = 0;
-      slot->error_status = OB_OK;
+      slot->error_status = FREETPU_OK;
     } else {
 #if !defined(__linux__)
       if (!has_transport_hooks(ctx)) {
         (void)deadline_ns;
-        return OB_ERR_UNSUPPORTED;
+        return FREETPU_ERR_UNSUPPORTED;
       }
 #endif
       const uint64_t wait_start_ns = device_now_ns(ctx);
@@ -947,7 +996,7 @@ ob_status_t device_wait_handle_until(ob_context* ctx,
         }
         if (rc == -2) {
           set_last_error(ctx, err);
-          return OB_ERR_IOCTL;
+          return FREETPU_ERR_IOCTL;
         }
         if (slot->state != CreditSlot::IN_FLIGHT) break;
 
@@ -972,8 +1021,8 @@ ob_status_t device_wait_handle_until(ob_context* ctx,
 
         used_poll = true;
         ctx->prof.poll_waits += 1u;
-        ob_status_t pst = poll_eventfds_locked(ctx, deadline_ns, &err);
-        if (pst != OB_OK) {
+        freetpu_status_t pst = poll_eventfds_locked(ctx, deadline_ns, &err);
+        if (pst != FREETPU_OK) {
           set_last_error(ctx, err);
           return pst;
         }
@@ -1000,11 +1049,11 @@ ob_status_t device_wait_handle_until(ob_context* ctx,
     stats.seq = slot->seq;
     stats.model_handle = completed_entry ? completed_entry->model_handle : 0u;
     stats.vii_resp_code = slot->vii_resp_code;
-    stats.flags = ctx->mock_mode ? static_cast<uint16_t>(OB_STAT_FLAG_MOCK) : static_cast<uint16_t>(0u);
+    stats.flags = ctx->mock_mode ? static_cast<uint16_t>(FREETPU_STAT_FLAG_MOCK) : static_cast<uint16_t>(0u);
     stats.tiles_dispatched = 1u;
 
-    result = (slot->state == CreditSlot::COMPLETED) ? OB_OK : slot->error_status;
-    if (result != OB_OK && !slot->error_msg.empty()) {
+    result = (slot->state == CreditSlot::COMPLETED) ? FREETPU_OK : slot->error_status;
+    if (result != FREETPU_OK && !slot->error_msg.empty()) {
       set_last_error(ctx, slot->error_msg);
     }
 
@@ -1029,8 +1078,8 @@ ob_status_t device_wait_handle_until(ob_context* ctx,
       graph_entry_unref_locked(ctx, ge);
     }
   }
-  for (ob_buffer* rb : retired_to_free) {
-    if (rb) ob_buffer_free(rb);
+  for (freetpu_buffer* rb : retired_to_free) {
+    if (rb) freetpu_buffer_free(rb);
   }
 
   if (out_stats) *out_stats = stats;
@@ -1039,32 +1088,32 @@ ob_status_t device_wait_handle_until(ob_context* ctx,
 
 }  // namespace
 
-ob_status_t device_wait_handle(ob_context* ctx,
-                               ob_exec_handle_t handle,
+freetpu_status_t device_wait_handle(freetpu_context* ctx,
+                               freetpu_exec_handle_t handle,
                                uint32_t timeout_ms,
-                               ob_invoke_stats_t* out_stats) {
-  if (!ctx || handle == 0u) return OB_ERR_INVALID_ARG;
+                               freetpu_invoke_stats_t* out_stats) {
+  if (!ctx || handle == 0u) return FREETPU_ERR_INVALID_ARG;
   const uint32_t wait_ms = (timeout_ms > 0u) ? timeout_ms : ctx->cfg.timeout_ms;
   const uint64_t deadline_ns =
       add_ns_saturated(device_now_ns(ctx), static_cast<uint64_t>(wait_ms) * 1000000ULL);
   return device_wait_handle_until(ctx, handle, deadline_ns, out_stats);
 }
 
-bool device_try_wait_handle(ob_context* ctx,
-                            ob_exec_handle_t handle,
-                            ob_status_t* out_status,
-                            ob_invoke_stats_t* out_stats) {
+bool device_try_wait_handle(freetpu_context* ctx,
+                            freetpu_exec_handle_t handle,
+                            freetpu_status_t* out_status,
+                            freetpu_invoke_stats_t* out_stats) {
   if (!ctx || handle == 0u) {
-    if (out_status) *out_status = OB_ERR_INVALID_ARG;
+    if (out_status) *out_status = FREETPU_ERR_INVALID_ARG;
     return true;
   }
 
   const bool use_transport = use_transport_path(ctx);
   CachedGraph* completed_entry = nullptr;
   std::vector<CachedGraph*> reaped_entries;
-  std::vector<ob_buffer*> retired_to_free;
-  ob_status_t result = OB_OK;
-  ob_invoke_stats_t stats {};
+  std::vector<freetpu_buffer*> retired_to_free;
+  freetpu_status_t result = FREETPU_OK;
+  freetpu_invoke_stats_t stats {};
 
   {
     std::lock_guard<std::mutex> lk(ctx->vii_mu);
@@ -1077,8 +1126,8 @@ bool device_try_wait_handle(ob_context* ctx,
       }
     }
     if (!slot) {
-      set_last_error(ctx, "Unknown or already-completed ob_exec_handle_t");
-      if (out_status) *out_status = OB_ERR_NOT_FOUND;
+      set_last_error(ctx, "Unknown or already-completed freetpu_exec_handle_t");
+      if (out_status) *out_status = FREETPU_ERR_NOT_FOUND;
       return true;
     }
 
@@ -1086,7 +1135,7 @@ bool device_try_wait_handle(ob_context* ctx,
       slot->complete_time_ns = device_now_ns(ctx);
       slot->state = CreditSlot::COMPLETED;
       slot->vii_resp_code = 0;
-      slot->error_status = OB_OK;
+      slot->error_status = FREETPU_OK;
     } else {
 #if !defined(__linux__)
       if (!has_transport_hooks(ctx)) {
@@ -1126,11 +1175,11 @@ bool device_try_wait_handle(ob_context* ctx,
     stats.seq = slot->seq;
     stats.model_handle = completed_entry ? completed_entry->model_handle : 0u;
     stats.vii_resp_code = slot->vii_resp_code;
-    stats.flags = ctx->mock_mode ? static_cast<uint16_t>(OB_STAT_FLAG_MOCK) : static_cast<uint16_t>(0u);
+    stats.flags = ctx->mock_mode ? static_cast<uint16_t>(FREETPU_STAT_FLAG_MOCK) : static_cast<uint16_t>(0u);
     stats.tiles_dispatched = 1u;
 
-    result = (slot->state == CreditSlot::COMPLETED) ? OB_OK : slot->error_status;
-    if (result != OB_OK && !slot->error_msg.empty()) {
+    result = (slot->state == CreditSlot::COMPLETED) ? FREETPU_OK : slot->error_status;
+    if (result != FREETPU_OK && !slot->error_msg.empty()) {
       set_last_error(ctx, slot->error_msg);
     }
 
@@ -1154,8 +1203,8 @@ bool device_try_wait_handle(ob_context* ctx,
       graph_entry_unref_locked(ctx, ge);
     }
   }
-  for (ob_buffer* rb : retired_to_free) {
-    if (rb) ob_buffer_free(rb);
+  for (freetpu_buffer* rb : retired_to_free) {
+    if (rb) freetpu_buffer_free(rb);
   }
 
   if (out_stats) *out_stats = stats;
@@ -1163,16 +1212,16 @@ bool device_try_wait_handle(ob_context* ctx,
   return true;
 }
 
-ob_status_t device_wait_all(ob_context* ctx, uint32_t timeout_ms) {
-  if (!ctx) return OB_ERR_INVALID_ARG;
+freetpu_status_t device_wait_all(freetpu_context* ctx, uint32_t timeout_ms) {
+  if (!ctx) return FREETPU_ERR_INVALID_ARG;
   const uint32_t wait_ms = (timeout_ms > 0u) ? timeout_ms : ctx->cfg.timeout_ms;
   const uint64_t deadline_ns =
       add_ns_saturated(device_now_ns(ctx), static_cast<uint64_t>(wait_ms) * 1000000ULL);
 
-  ob_status_t first_err = OB_OK;
-  std::vector<ob_exec_handle_t> skipped_handles;
+  freetpu_status_t first_err = FREETPU_OK;
+  std::vector<freetpu_exec_handle_t> skipped_handles;
   while (true) {
-    ob_exec_handle_t next_handle = 0;
+    freetpu_exec_handle_t next_handle = 0;
     {
       std::lock_guard<std::mutex> lk(ctx->vii_mu);
       // Prefer already-finished slots before blocking on IN_FLIGHT slots.
@@ -1195,13 +1244,13 @@ ob_status_t device_wait_all(ob_context* ctx, uint32_t timeout_ms) {
     if (ctx->test_hooks && ctx->test_hooks->on_wait_all_before_wait) {
       ctx->test_hooks->on_wait_all_before_wait(ctx, next_handle, ctx->test_hooks->user_data);
     }
-    ob_status_t st = device_wait_handle_until(ctx, next_handle, deadline_ns, nullptr);
-    if (st == OB_ERR_NOT_FOUND) {
+    freetpu_status_t st = device_wait_handle_until(ctx, next_handle, deadline_ns, nullptr);
+    if (st == FREETPU_ERR_NOT_FOUND) {
       // Another waiter concurrently harvested this handle; not an error.
       continue;
     }
-    if (st != OB_OK) {
-      if (first_err == OB_OK) first_err = st;
+    if (st != FREETPU_OK) {
+      if (first_err == FREETPU_OK) first_err = st;
       // Do not re-select stalled/failed IN_FLIGHT handles; preserve DMA ownership intact.
       skipped_handles.push_back(next_handle);
     }
@@ -1209,12 +1258,12 @@ ob_status_t device_wait_all(ob_context* ctx, uint32_t timeout_ms) {
   return first_err;
 }
 
-bool device_attach_inflight_buffers(ob_context* ctx,
-                                    ob_exec_handle_t handle,
-                                    std::initializer_list<ob_buffer*> bufs) {
+bool device_attach_inflight_buffers(freetpu_context* ctx,
+                                    freetpu_exec_handle_t handle,
+                                    std::initializer_list<freetpu_buffer*> bufs) {
   if (!ctx || handle == 0u) return false;
   CachedGraph* reaped_entry = nullptr;
-  std::vector<ob_buffer*> reaped_bufs;
+  std::vector<freetpu_buffer*> reaped_bufs;
   {
     std::lock_guard<std::mutex> lk(ctx->vii_mu);
     CreditSlot* slot = nullptr;
@@ -1227,7 +1276,7 @@ bool device_attach_inflight_buffers(ob_context* ctx,
     }
     if (!slot) return false;
     slot->abandoned = true;
-    for (ob_buffer* b : bufs) {
+    for (freetpu_buffer* b : bufs) {
       if (!b) continue;
       if (std::find(slot->retired_bufs.begin(), slot->retired_bufs.end(), b) ==
           slot->retired_bufs.end()) {
@@ -1252,8 +1301,8 @@ bool device_attach_inflight_buffers(ob_context* ctx,
     std::lock_guard<std::mutex> clk(ctx->cache_mu);
     graph_entry_unref_locked(ctx, reaped_entry);
   }
-  for (ob_buffer* rb : reaped_bufs) {
-    if (rb) ob_buffer_free(rb);
+  for (freetpu_buffer* rb : reaped_bufs) {
+    if (rb) freetpu_buffer_free(rb);
   }
   return true;
 }
@@ -1316,7 +1365,7 @@ static constexpr ObPowerProfile kObPowerProfiles[6] = {
     {0x01u, 0x19u, 0x15u, 0x02u},
 };
 
-void apply_perf_mode_to_cfg(ob_config_t* cfg, uint32_t perf_mode, uint8_t* out_fw_prio) {
+void apply_perf_mode_to_cfg(freetpu_config_t* cfg, uint32_t perf_mode, uint8_t* out_fw_prio) {
   if (!cfg) return;
   if (perf_mode > 5u) perf_mode = 5u;
   cfg->perf_mode = static_cast<uint8_t>(perf_mode);
@@ -1331,13 +1380,31 @@ void apply_perf_mode_to_cfg(ob_config_t* cfg, uint32_t perf_mode, uint8_t* out_f
 
 extern "C" {
 
-ob_config_t ob_config_default(void) {
-  ob_config_t cfg {};
-  cfg.struct_size = static_cast<uint32_t>(sizeof(ob_config_t));
+int freetpu_is_available(void) {
+#if defined(__linux__)
+  const int tpu_fd = ::open("/dev/edgetpu-soc", O_RDWR | O_CLOEXEC);
+  if (tpu_fd < 0) {
+    return 0;
+  }
+  ::close(tpu_fd);
+  const int heap_fd = ::open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+  if (heap_fd < 0) {
+    return 0;
+  }
+  ::close(heap_fd);
+  return 1;
+#else
+  return 0;
+#endif
+}
+
+freetpu_config_t freetpu_config_default(void) {
+  freetpu_config_t cfg {};
+  cfg.struct_size = static_cast<uint32_t>(sizeof(freetpu_config_t));
   cfg.mock_mode = 0;
   cfg.device_path = "/dev/edgetpu-soc";
   cfg.dma_heap_path = "/dev/dma_heap/system";
-  cfg.max_inflight = OB_MAX_CREDITS;
+  cfg.max_inflight = FREETPU_MAX_CREDITS;
   cfg.graph_cache_capacity = ob::kDefaultGraphCacheCapacity;
   cfg.buffer_pool_max_bytes = static_cast<uint32_t>(ob::kDefaultBufferPoolMaxBytes);
   cfg.timeout_ms = ob::kDefaultTimeoutMs;
@@ -1347,12 +1414,12 @@ ob_config_t ob_config_default(void) {
   return cfg;
 }
 
-ob_status_t ob_context_create(const ob_config_t* config, ob_context_t** out_ctx) {
-  if (!out_ctx) return OB_ERR_INVALID_ARG;
+freetpu_status_t freetpu_context_create(const freetpu_config_t* config, freetpu_context_t** out_ctx) {
+  if (!out_ctx) return FREETPU_ERR_INVALID_ARG;
   *out_ctx = nullptr;
 
-  const ob_config_t def = ob_config_default();
-  ob_config_t eff = def;
+  const freetpu_config_t def = freetpu_config_default();
+  freetpu_config_t eff = def;
   uint8_t fw_prio = kObPowerProfiles[5].fw_priority;
   if (config) {
     eff.mock_mode = config->mock_mode;
@@ -1362,7 +1429,7 @@ ob_status_t ob_context_create(const ob_config_t* config, ob_context_t** out_ctx)
     if (config->graph_cache_capacity > 0u) eff.graph_cache_capacity = config->graph_cache_capacity;
     if (config->buffer_pool_max_bytes > 0u) eff.buffer_pool_max_bytes = config->buffer_pool_max_bytes;
     if (config->timeout_ms > 0u) eff.timeout_ms = config->timeout_ms;
-    const bool from_default_struct = (config->struct_size == sizeof(ob_config_t));
+    const bool from_default_struct = (config->struct_size == sizeof(freetpu_config_t));
     if (config->perf_mode != 0u) {
       apply_perf_mode_to_cfg(&eff, config->perf_mode, &fw_prio);
     } else if (from_default_struct) {
@@ -1382,39 +1449,39 @@ ob_status_t ob_context_create(const ob_config_t* config, ob_context_t** out_ctx)
   }
   // Environment overrides take precedence over struct defaults for A/B benchmarking
   uint8_t env_pm = 0u;
-  if (read_env_u8("OPENBUENOS_PERF_MODE", &env_pm)) {
+  if (read_env_u8("FREETPU_PERF_MODE", &env_pm)) {
     apply_perf_mode_to_cfg(&eff, env_pm, &fw_prio);
   }
-  read_env_u8("OPENBUENOS_FW_PRIORITY", &fw_prio);
-  read_env_u8("OPENBUENOS_CORE_POWER_STATE", &eff.core_power_state);
-  read_env_u8("OPENBUENOS_MEM_POWER_STATE", &eff.mem_power_state);
-  read_env_u8("OPENBUENOS_QOS_CLASS", &eff.qos_class);
-  read_env_u8("OPENBUENOS_CLUSTER_ID", &eff.cluster_id);
-  read_env_u8("OPENBUENOS_PRIORITY", &eff.priority);
+  read_env_u8("FREETPU_FW_PRIORITY", &fw_prio);
+  read_env_u8("FREETPU_CORE_POWER_STATE", &eff.core_power_state);
+  read_env_u8("FREETPU_MEM_POWER_STATE", &eff.mem_power_state);
+  read_env_u8("FREETPU_QOS_CLASS", &eff.qos_class);
+  read_env_u8("FREETPU_CLUSTER_ID", &eff.cluster_id);
+  read_env_u8("FREETPU_PRIORITY", &eff.priority);
 
   bool wl_enabled = true;
   uint8_t env_wl = 1u;
-  if (read_env_u8("OPENBUENOS_WAKELOCK", &env_wl)) {
+  if (read_env_u8("FREETPU_WAKELOCK", &env_wl)) {
     wl_enabled = (env_wl != 0u);
   }
 
-  ob_context* ctx = new (std::nothrow) ob_context();
-  if (!ctx) return OB_ERR_NO_MEMORY;
+  freetpu_context* ctx = new (std::nothrow) freetpu_context();
+  if (!ctx) return FREETPU_ERR_NO_MEMORY;
 
   ctx->cfg = eff;
   ctx->fw_priority = fw_prio;
   ctx->fw_wakelock_enabled = wl_enabled;
-  ctx->profile_enabled = read_env_flag("OPENBUENOS_PROFILE", false);
-  ctx->verbose_enabled = read_env_flag("OPENBUENOS_VERBOSE", false);
-  ctx->strict_weight_hash = read_env_flag("OPENBUENOS_STRICT_WEIGHT_HASH", true);
-  ctx->large_tiles_enabled = !read_env_opt_in_one("OPENBUENOS_DISABLE_LARGE_TILES");
+  ctx->profile_enabled = read_env_flag("FREETPU_PROFILE", false);
+  ctx->verbose_enabled = read_env_flag("FREETPU_VERBOSE", false);
+  ctx->strict_weight_hash = read_env_flag("FREETPU_STRICT_WEIGHT_HASH", true);
+  ctx->large_tiles_enabled = !read_env_opt_in_one("FREETPU_DISABLE_LARGE_TILES");
   ctx->batched_large_tiles_enabled =
-      ctx->large_tiles_enabled && !read_env_opt_in_one("OPENBUENOS_DISABLE_BATCHED_LARGE_TILES");
-  ctx->horiz_fusion_enabled = !read_env_flag("OPENBUENOS_DISABLE_HORIZ_FUSION", false);
-  ctx->swiglu_chain_enabled = !read_env_flag("OPENBUENOS_DISABLE_SWIGLU_CHAIN", false);
-  ctx->swiglu_fast_chain_enabled = read_env_flag("OPENBUENOS_SWIGLU_FAST_CHAIN", false);
-  ctx->swiglu_prefill_enabled = read_env_flag("OPENBUENOS_SWIGLU_PREFILL", false);
-  if (const char* s = std::getenv("OPENBUENOS_SWIGLU_MAX_CREST"); s && s[0]) {
+      ctx->large_tiles_enabled && !read_env_opt_in_one("FREETPU_DISABLE_BATCHED_LARGE_TILES");
+  ctx->horiz_fusion_enabled = !read_env_flag("FREETPU_DISABLE_HORIZ_FUSION", false);
+  ctx->swiglu_chain_enabled = !read_env_flag("FREETPU_DISABLE_SWIGLU_CHAIN", false);
+  ctx->swiglu_fast_chain_enabled = read_env_flag("FREETPU_SWIGLU_FAST_CHAIN", false);
+  ctx->swiglu_prefill_enabled = read_env_flag("FREETPU_SWIGLU_PREFILL", false);
+  if (const char* s = std::getenv("FREETPU_SWIGLU_MAX_CREST"); s && s[0]) {
     char* end = nullptr;
     float v = std::strtof(s, &end);
     if (end != s && v >= 0.0f) {
@@ -1422,34 +1489,34 @@ ob_status_t ob_context_create(const ob_config_t* config, ob_context_t** out_ctx)
     }
   }
   uint32_t env_swap_slots = 1u;
-  if (read_env_u32("OPENBUENOS_PARAM_SWAP_SLOTS", &env_swap_slots)) {
+  if (read_env_u32("FREETPU_PARAM_SWAP_SLOTS", &env_swap_slots)) {
     if (env_swap_slots < 1u) env_swap_slots = 1u;
-    if (env_swap_slots > OB_MAX_CREDITS) env_swap_slots = OB_MAX_CREDITS;
+    if (env_swap_slots > FREETPU_MAX_CREDITS) env_swap_slots = FREETPU_MAX_CREDITS;
   }
   ctx->param_swap_slots = env_swap_slots;
   uint32_t env_spin_us = 450u;
-  if (read_env_u32("OPENBUENOS_SPIN_US", &env_spin_us)) {
+  if (read_env_u32("FREETPU_SPIN_US", &env_spin_us)) {
     if (env_spin_us > 10000u) env_spin_us = 10000u;
   }
   ctx->spin_us = env_spin_us;
   uint32_t env_threads = ob::kDefaultWorkerThreads;
-  if (read_env_u32("OPENBUENOS_THREADS", &env_threads)) {
+  if (read_env_u32("FREETPU_THREADS", &env_threads)) {
     if (env_threads < 1u) env_threads = 1u;
     if (env_threads > 16u) env_threads = 16u;
   }
   ctx->num_threads = env_threads;
   ctx->worker_pool.init(ctx->num_threads);
-  ctx->async_dequant_enabled = read_env_flag("OPENBUENOS_ASYNC_DEQUANT", true);
-  ctx->w8a16_mode = read_env_flag("OPENBUENOS_W8A16", false) ? 1u : 0u;
-#if defined(OPENBUENOS_FREETILE_DEFAULT_ON_VAL) && OPENBUENOS_FREETILE_DEFAULT_ON_VAL
+  ctx->async_dequant_enabled = read_env_flag("FREETPU_ASYNC_DEQUANT", true);
+  ctx->w8a16_mode = read_env_flag("FREETPU_W8A16", false) ? 1u : 0u;
+#if defined(FREETPU_FREETILE_DEFAULT_ON_VAL) && FREETPU_FREETILE_DEFAULT_ON_VAL
   const bool freetile_default = ob::freetile_is_compiled_in();
 #else
   const bool freetile_default = false;
 #endif
   ctx->freetile_enabled =
-      ob::freetile_is_compiled_in() && read_env_flag("OPENBUENOS_FREETILE", freetile_default);
+      ob::freetile_is_compiled_in() && read_env_flag("FREETPU_FREETILE", freetile_default);
   uint32_t env_max_out = ob::kDefaultMaxCachedOutlierCols;
-  if (read_env_u32("OPENBUENOS_MAX_OUTLIER_COLS", &env_max_out)) {
+  if (read_env_u32("FREETPU_MAX_OUTLIER_COLS", &env_max_out)) {
     if (env_max_out > 1024u) env_max_out = 1024u;
   }
   ctx->max_cached_outlier_cols = env_max_out;
@@ -1475,17 +1542,19 @@ ob_status_t ob_context_create(const ob_config_t* config, ob_context_t** out_ctx)
           }
         }
       }
-      if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur <= 2048u) {
-        ctx->cache_capacity = std::min<uint32_t>(ctx->cache_capacity, 96u);
-        ctx->pool_max_count = 48u;
-        ctx->weight_cache_default_max_entries = 256u;
+      if (rl.rlim_cur != RLIM_INFINITY) {
+        const ob::FdSafeCacheCaps fd_caps =
+            ob::compute_fd_safe_cache_caps(rl.rlim_cur, ctx->cache_capacity);
+        ctx->cache_capacity = fd_caps.graph_cache_capacity;
+        ctx->pool_max_count = fd_caps.pool_max_count;
+        ctx->weight_cache_default_max_entries = fd_caps.weight_cache_default_max_entries;
       }
     }
   }
 #endif
 
-  ob_status_t st = ob::device_open(ctx);
-  if (st != OB_OK) {
+  freetpu_status_t st = ob::device_open(ctx);
+  if (st != FREETPU_OK) {
     ob::buffer_pool_clear(ctx);
     delete ctx;
     return st;
@@ -1493,18 +1562,18 @@ ob_status_t ob_context_create(const ob_config_t* config, ob_context_t** out_ctx)
   ob::device_sync_fw_wakelock(ctx);
 
   *out_ctx = ctx;
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-void ob_context_destroy(ob_context_t* ctx) {
+void freetpu_context_destroy(freetpu_context_t* ctx) {
   if (!ctx) return;
   ob::device_wait_all(ctx, ctx->cfg.timeout_ms);
   if (ctx->profile_enabled || (ctx->verbose_enabled && (ctx->prof.calls > 0u || ctx->prof.swiglu_calls > 0u))) {
-    ob_profile_stats_t ps {};
-    if (ob_context_get_profile(ctx, &ps) == OB_OK) {
+    freetpu_profile_stats_t ps {};
+    if (freetpu_context_get_profile(ctx, &ps) == FREETPU_OK) {
       std::fprintf(
           stderr,
-          "libopenbuenos: profile calls=%llu tiles=%llu horiz_fusions=%llu horiz_saved=%llu "
+          "libfreetpu: profile calls=%llu tiles=%llu horiz_fusions=%llu horiz_saved=%llu "
           "swiglu_calls=%llu swiglu_chained=%llu swiglu_fb=%llu "
           "hw_us=%llu wall_us=%llu quant_us=%llu hash_us=%llu pack_us=%llu dma_sync_us=%llu "
           "submit_us=%llu wait_us=%llu dequant_us=%llu sat_retries=%llu spin_hits=%llu "
@@ -1554,60 +1623,60 @@ void ob_context_destroy(ob_context_t* ctx) {
   delete ctx;
 }
 
-const char* ob_status_string(ob_status_t status) {
+const char* freetpu_status_string(freetpu_status_t status) {
   switch (status) {
-    case OB_OK:              return "OB_OK";
-    case OB_ERR_INVALID_ARG: return "OB_ERR_INVALID_ARG";
-    case OB_ERR_NO_MEMORY:   return "OB_ERR_NO_MEMORY";
-    case OB_ERR_DEVICE:      return "OB_ERR_DEVICE";
-    case OB_ERR_IOCTL:       return "OB_ERR_IOCTL";
-    case OB_ERR_TIMEOUT:     return "OB_ERR_TIMEOUT";
-    case OB_ERR_BAD_DGC0:    return "OB_ERR_BAD_DGC0";
-    case OB_ERR_BUSY:        return "OB_ERR_BUSY";
-    case OB_ERR_NOT_FOUND:   return "OB_ERR_NOT_FOUND";
-    case OB_ERR_UNSUPPORTED: return "OB_ERR_UNSUPPORTED";
-    case OB_ERR_FW_ERROR:    return "OB_ERR_FW_ERROR";
-    case OB_ERR_OVERFLOW:    return "OB_ERR_OVERFLOW";
-    case OB_ERR_IO:          return "OB_ERR_IO";
-    default:                 return "OB_ERR_UNKNOWN";
+    case FREETPU_OK:              return "FREETPU_OK";
+    case FREETPU_ERR_INVALID_ARG: return "FREETPU_ERR_INVALID_ARG";
+    case FREETPU_ERR_NO_MEMORY:   return "FREETPU_ERR_NO_MEMORY";
+    case FREETPU_ERR_DEVICE:      return "FREETPU_ERR_DEVICE";
+    case FREETPU_ERR_IOCTL:       return "FREETPU_ERR_IOCTL";
+    case FREETPU_ERR_TIMEOUT:     return "FREETPU_ERR_TIMEOUT";
+    case FREETPU_ERR_BAD_DGC0:    return "FREETPU_ERR_BAD_DGC0";
+    case FREETPU_ERR_BUSY:        return "FREETPU_ERR_BUSY";
+    case FREETPU_ERR_NOT_FOUND:   return "FREETPU_ERR_NOT_FOUND";
+    case FREETPU_ERR_UNSUPPORTED: return "FREETPU_ERR_UNSUPPORTED";
+    case FREETPU_ERR_FW_ERROR:    return "FREETPU_ERR_FW_ERROR";
+    case FREETPU_ERR_OVERFLOW:    return "FREETPU_ERR_OVERFLOW";
+    case FREETPU_ERR_IO:          return "FREETPU_ERR_IO";
+    default:                 return "FREETPU_ERR_UNKNOWN";
   }
 }
 
-const char* ob_context_last_error(const ob_context_t* ctx) {
+const char* freetpu_context_last_error(const freetpu_context_t* ctx) {
   if (!ctx) return "";
   std::lock_guard<std::mutex> lk(ctx->err_mu);
   return ctx->last_error.c_str();
 }
 
-uint32_t ob_context_credit_size(const ob_context_t* ctx) {
+uint32_t freetpu_context_credit_size(const freetpu_context_t* ctx) {
   return ctx ? ctx->credit_size : 0u;
 }
 
-int ob_context_is_mock(const ob_context_t* ctx) {
+int freetpu_context_is_mock(const freetpu_context_t* ctx) {
   return (ctx && ctx->mock_mode) ? 1 : 0;
 }
 
-ob_status_t ob_context_set_perf_mode(ob_context_t* ctx, uint32_t perf_mode) {
-  if (!ctx || perf_mode > 5u) return OB_ERR_INVALID_ARG;
+freetpu_status_t freetpu_context_set_perf_mode(freetpu_context_t* ctx, uint32_t perf_mode) {
+  if (!ctx || perf_mode > 5u) return FREETPU_ERR_INVALID_ARG;
   {
     std::lock_guard<std::mutex> lk(ctx->vii_mu);
     apply_perf_mode_to_cfg(&ctx->cfg, perf_mode, &ctx->fw_priority);
   }
   ob::device_sync_fw_wakelock(ctx);
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t ob_context_set_profile(ob_context_t* ctx, int enable) {
-  if (!ctx) return OB_ERR_INVALID_ARG;
+freetpu_status_t freetpu_context_set_profile(freetpu_context_t* ctx, int enable) {
+  if (!ctx) return FREETPU_ERR_INVALID_ARG;
   std::lock_guard<std::mutex> lk(ctx->gemm_mu);
   ctx->profile_enabled = (enable != 0);
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t ob_context_get_profile(const ob_context_t* ctx, ob_profile_stats_t* out_profile) {
-  if (!ctx || !out_profile) return OB_ERR_INVALID_ARG;
+freetpu_status_t freetpu_context_get_profile(const freetpu_context_t* ctx, freetpu_profile_stats_t* out_profile) {
+  if (!ctx || !out_profile) return FREETPU_ERR_INVALID_ARG;
   std::memset(out_profile, 0, sizeof(*out_profile));
-  ob_context* mctx = const_cast<ob_context*>(ctx);
+  freetpu_context* mctx = const_cast<freetpu_context*>(ctx);
   {
     std::lock_guard<std::mutex> glk(mctx->gemm_mu);
     out_profile->quant_us = mctx->prof.quant_ns / 1000ULL;
@@ -1644,23 +1713,23 @@ ob_status_t ob_context_get_profile(const ob_context_t* ctx, ob_profile_stats_t* 
       out_profile->pool_misses = mctx->pool_misses;
     }
   }
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t ob_context_set_weight_cache_cap(ob_context_t* ctx, uint64_t cap_bytes) {
-  if (!ctx) return OB_ERR_INVALID_ARG;
+freetpu_status_t freetpu_context_set_weight_cache_cap(freetpu_context_t* ctx, uint64_t cap_bytes) {
+  if (!ctx) return FREETPU_ERR_INVALID_ARG;
   std::lock_guard<std::mutex> lk(ctx->gemm_mu);
   ctx->weight_cache_cap_bytes = cap_bytes;
   ctx->weight_cache_max_bytes = 0u;
   ob::weight_cache_evict_locked(ctx, 0u, nullptr, 0u);
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t ob_context_get_weight_cache_stats(const ob_context_t* ctx,
-                                              ob_weight_cache_stats_t* out_stats) {
-  if (!ctx || !out_stats) return OB_ERR_INVALID_ARG;
+freetpu_status_t freetpu_context_get_weight_cache_stats(const freetpu_context_t* ctx,
+                                              freetpu_weight_cache_stats_t* out_stats) {
+  if (!ctx || !out_stats) return FREETPU_ERR_INVALID_ARG;
   std::memset(out_stats, 0, sizeof(*out_stats));
-  ob_context* mctx = const_cast<ob_context*>(ctx);
+  freetpu_context* mctx = const_cast<freetpu_context*>(ctx);
   std::lock_guard<std::mutex> lk(mctx->gemm_mu);
   out_stats->hits = mctx->weight_cache_hits;
   out_stats->misses = mctx->weight_cache_misses;
@@ -1673,44 +1742,44 @@ ob_status_t ob_context_get_weight_cache_stats(const ob_context_t* ctx,
   const size_t entries = mctx->weight_cache_map.size();
   out_stats->entries = static_cast<uint32_t>(
       std::min<size_t>(entries, static_cast<size_t>(std::numeric_limits<uint32_t>::max())));
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t ob_context_reset_profile(ob_context_t* ctx) {
-  if (!ctx) return OB_ERR_INVALID_ARG;
+freetpu_status_t freetpu_context_reset_profile(freetpu_context_t* ctx) {
+  if (!ctx) return FREETPU_ERR_INVALID_ARG;
   std::lock_guard<std::mutex> glk(ctx->gemm_mu);
   std::lock_guard<std::mutex> vlk(ctx->vii_mu);
   ctx->prof = ob::ProfileCounters{};
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-int ob_context_get_freetile(const ob_context_t* ctx) {
+int freetpu_context_get_freetile(const freetpu_context_t* ctx) {
   if (!ctx) return 0;
   return ctx->freetile_enabled ? 1 : 0;
 }
 
-ob_status_t ob_context_set_freetile(ob_context_t* ctx, int enable) {
-  if (!ctx) return OB_ERR_INVALID_ARG;
+freetpu_status_t freetpu_context_set_freetile(freetpu_context_t* ctx, int enable) {
+  if (!ctx) return FREETPU_ERR_INVALID_ARG;
   if (enable != 0 && !ob::freetile_is_compiled_in()) {
-    ob::set_last_error(ctx, "FreeTile BUENOS_A0 emitter is not compiled into libopenbuenos");
-    return OB_ERR_UNSUPPORTED;
+    ob::set_last_error(ctx, "FreeTile BUENOS_A0 emitter is not compiled into libfreetpu");
+    return FREETPU_ERR_UNSUPPORTED;
   }
   std::lock_guard<std::mutex> lk(ctx->gemm_mu);
   ctx->freetile_enabled = (enable != 0);
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t ob_context_freetile_stats(const ob_context_t* ctx,
+freetpu_status_t freetpu_context_freetile_stats(const freetpu_context_t* ctx,
                                       uint64_t* out_emitted,
                                       uint64_t* out_fallbacks) {
-  if (!ctx) return OB_ERR_INVALID_ARG;
+  if (!ctx) return FREETPU_ERR_INVALID_ARG;
   if (out_emitted) {
     *out_emitted = ctx->freetile_emits.load(std::memory_order_relaxed);
   }
   if (out_fallbacks) {
     *out_fallbacks = ctx->freetile_fallbacks.load(std::memory_order_relaxed);
   }
-  return OB_OK;
+  return FREETPU_OK;
 }
 
 }  // extern "C"

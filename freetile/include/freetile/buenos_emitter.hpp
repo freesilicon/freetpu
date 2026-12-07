@@ -192,7 +192,7 @@ bool inspect_buenos_dgc0(const uint8_t* data,
 // Lowers a validated ChipTarget::BUENOS_A0 TileKernel directly into Tensor G5
 // (buenos_a0) 7-chunk VLIW descriptors, DIVE VM IR (ext[0]), packed parameters (ext[2]),
 // and (when opts.dive_interp is supplied) a complete 64-byte-aligned DGC0 executable.
-// Non-throwing variant safe for -fno-exceptions builds (e.g. libopenbuenos).
+// Non-throwing variant safe for -fno-exceptions builds (e.g. libfreetpu).
 bool try_emit_buenos_kernel(const TileKernel& kernel,
                             const BuenosEmitOptions& opts,
                             BuenosEmitResult* out_result,

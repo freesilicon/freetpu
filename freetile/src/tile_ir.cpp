@@ -643,7 +643,7 @@ bool plan_quant_matmul_kernel(ChipTarget target,
             cand.name = kname.str();
             cand.target = target;
             cand.preferred_lowering = (target == ChipTarget::BUENOS_A0)
-                                          ? LoweringTarget::OPENBUENOS_DGC0_HOOK
+                                          ? LoweringTarget::FREETPU_DGC0_HOOK
                                           : (quant_is_codebook(fmt)
                                                  ? LoweringTarget::STABLEHLO_SELECT_TREE
                                                  : LoweringTarget::MOSAIC_TPU_CUSTOM_CALL);

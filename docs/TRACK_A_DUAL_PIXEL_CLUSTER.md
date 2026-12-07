@@ -24,7 +24,7 @@ Upstream `ggml-org/llama.cpp` (`b12608`) treats `EDGETPU` as a host-accessible `
 ### 2.1 Build & Audit Android ARM64 Binaries
 
 ```bash
-make -C libopenbuenos host android verify
+make -C libfreetpu host android verify
 cd llama-cpp-edgetpu
 ./build.sh host
 ./build.sh android
@@ -36,7 +36,7 @@ Shared library: [libdl.so]
 Shared library: [libm.so]
 Shared library: [libc.so]
 ```
-Host mock verification (`OPENBUENOS_MOCK=1`): `test-backend-ops -b EDGETPU -o MUL_MAT` → **`327/327` PASS**.
+Host mock verification (`FREETPU_MOCK=1`): `test-backend-ops -b EDGETPU -o MUL_MAT` → **`327/327` PASS**.
 
 ### 2.2 Direct 5 Gbps USB-C CDC-NCM Link (Zero Wi-Fi Data)
 
@@ -46,19 +46,19 @@ Measured direct link: **`1.49 ms` min / `2.35 ms` avg** ping RTT (`0%` loss), **
 
 ### 2.3 Run `>16 GB` Model Across `2× Tensor G5` (`Qwen2.5-32B-Instruct-Q4_0`, `17.43 GiB`)
 
-Bound the per-node `ext[2]` DMA-BUF LRU weight cache (`OPENBUENOS_WEIGHT_CACHE_MB=128`, `OPENBUENOS_POOL_MB=64`) to stay comfortably below Android LMKD limits while holding `~9 GiB` of model weights per phone.
+Bound the per-node `ext[2]` DMA-BUF LRU weight cache (`FREETPU_WEIGHT_CACHE_MB=128`, `FREETPU_POOL_MB=64`) to stay comfortably below Android LMKD limits while holding `~9 GiB` of model weights per phone.
 
 Before starting `ggml-rpc-server` on Node 2, turn off Wi-Fi (and Wireless Debugging) in Android Settings so only the direct point-to-point USB-C `ncm0` link (`10.99.0.0/30`) is active.
 
 ```bash
 # Node 2 (mustang — bind RPC server to the dedicated USB-C NCM address):
-OPENBUENOS_VERBOSE=1 OPENBUENOS_WEIGHT_CACHE_MB=128 OPENBUENOS_WEIGHT_CACHE_ENTRIES=256 OPENBUENOS_POOL_MB=64 \
+FREETPU_VERBOSE=1 FREETPU_WEIGHT_CACHE_MB=128 FREETPU_WEIGHT_CACHE_ENTRIES=256 FREETPU_POOL_MB=64 \
 /data/local/tmp/llama-edgetpu-rpc/ggml-rpc-server -d EDGETPU -H 10.99.0.2 -p 50052 -t 4
 
 # Node 1 (rango — split 34/65 layers onto mustang EDGETPU, keep 31/65 layers on rango EDGETPU):
 # `--no-kv-offload` is optional (offloaded KV cache is supported via validated CPU fallback,
 # while `--no-kv-offload` keeps KV-cache RAM and attention on the coordinator).
-OPENBUENOS_VERBOSE=1 OPENBUENOS_WEIGHT_CACHE_MB=128 OPENBUENOS_WEIGHT_CACHE_ENTRIES=256 OPENBUENOS_POOL_MB=64 \
+FREETPU_VERBOSE=1 FREETPU_WEIGHT_CACHE_MB=128 FREETPU_WEIGHT_CACHE_ENTRIES=256 FREETPU_POOL_MB=64 \
 /data/local/tmp/llama-edgetpu-rpc/llama-completion \
   -m /data/local/tmp/llama-edgetpu/models/Qwen2.5-32B-Instruct-Q4_0.gguf \
   --rpc 10.99.0.2:50052 -ngl 34 --no-kv-offload -c 256 -b 64 -ub 64 -t 4 -no-cnv \
@@ -85,7 +85,7 @@ OPENBUENOS_VERBOSE=1 OPENBUENOS_WEIGHT_CACHE_MB=128 OPENBUENOS_WEIGHT_CACHE_ENTR
   - **Node 1 (`rango` `EDGETPU`)**: `calls=1881`, `slices=1881`, `emitter_slices=1881`, `cpu_fallback_slices=0`, `batched_groups=558`, `batched_ops=1116`, `bias_adds=1215`, `tiles=45817`, `tile_hits=45642` (`99.62%` graph cache hit), **`hw_us = 8,174,892` (`8.17 s` across 12 tokens ≈ `0.68 s/tok` pure TPU silicon per node)**, `wall_us = 479.75 s`.
   - **Node 2 (`mustang` `EDGETPU`)**: live `Q4_0` silicon dispatches (`5120×5120`: `hw_us = 3,763–3,786 µs`; `27648×5120`: `hw_us = 19,702–19,716 µs`).
   - **End-to-End Timing**: `load = 223.45 s` (`9.03 GiB` streamed over 5 Gbps USB-C NCM), `prompt eval = 0.06 t/s` (`5 tok`), `eval = 0.01 t/s` (`7 runs`).
-  - **Bottleneck Diagnosis**: With `OPENBUENOS_WEIGHT_CACHE_MB=128` protecting 16 GB LMKD, every token evicted and re-packed `Q4_0 → ext[2]` weights on CPU (`wall_us / hw_us = 58.7×`). Pure Tensor G5 silicon ran ~50× faster (`~0.68 s/tok` per node), directly motivating **single-copy pre-packed `ext[2]` residency** for fast 32B decode.
+  - **Bottleneck Diagnosis**: With `FREETPU_WEIGHT_CACHE_MB=128` protecting 16 GB LMKD, every token evicted and re-packed `Q4_0 → ext[2]` weights on CPU (`wall_us / hw_us = 58.7×`). Pure Tensor G5 silicon ran ~50× faster (`~0.68 s/tok` per node), directly motivating **single-copy pre-packed `ext[2]` residency** for fast 32B decode.
 
 ### 3.2 `Qwen2.5-1.5B-Q8_0` (`1.76 GiB`) Benchmark Matrix (`llama-bench -p 128 -n 32 -r 2 -t 4`, with optional `--no-kv-offload 1` for `RPC → EDGETPU` rows)
 

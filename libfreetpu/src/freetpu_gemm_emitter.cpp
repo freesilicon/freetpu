@@ -7,7 +7,7 @@
 // Synthesizes chunk[0..6], ext[0] (DIVE), and ext[2] (packed bias + weights) in
 // closed form matching the 81-model reference corpus bit-for-bit.
 
-#include "ob_internal.h"
+#include "freetpu_internal.h"
 
 #include <algorithm>
 #include <array>
@@ -31,11 +31,11 @@ namespace ob {
 
 namespace {
 
-constexpr uint32_t kActNone = OB_ACT_NONE;
-constexpr uint32_t kActRelu = OB_ACT_RELU;
-constexpr uint32_t kActRelu6 = OB_ACT_RELU6;
-constexpr uint32_t kActSilu = OB_ACT_SILU;
-constexpr uint32_t kActGelu = OB_ACT_GELU;
+constexpr uint32_t kActNone = FREETPU_ACT_NONE;
+constexpr uint32_t kActRelu = FREETPU_ACT_RELU;
+constexpr uint32_t kActRelu6 = FREETPU_ACT_RELU6;
+constexpr uint32_t kActSilu = FREETPU_ACT_SILU;
+constexpr uint32_t kActGelu = FREETPU_ACT_GELU;
 constexpr uint64_t kCompilerCl = 925724637ULL;
 constexpr const char* kAndroidDiveInterpPath =
     "/data/local/tmp/tpu_open_stack/dive_interp_rv64.bin";
@@ -44,7 +44,7 @@ std::string resolve_dive_interp_path(const char* explicit_path) {
   if (explicit_path && explicit_path[0]) {
     return std::string(explicit_path);
   }
-  const char* env_p = std::getenv("OPENBUENOS_DIVE_INTERP_PATH");
+  const char* env_p = std::getenv("FREETPU_DIVE_INTERP_PATH");
   if (env_p && env_p[0]) {
     return std::string(env_p);
   }
@@ -4572,7 +4572,7 @@ inline float eval_0x640_horner_scalar(float x_in,
   return y;
 }
 
-bool validate_gemm_shape(const ob_gemm_desc_t& d, std::string* err) {
+bool validate_gemm_shape(const freetpu_gemm_desc_t& d, std::string* err) {
   if (d.m_dim == 0u || d.k_dim == 0u || d.n_dim == 0u) {
     if (err) *err = "GEMM dimensions must be non-zero";
     return false;
@@ -4633,7 +4633,7 @@ bool is_lt_64x_shape(uint32_t M, uint32_t K, uint32_t N) {
   return is_lt_64x_shape_impl(M, K, N);
 }
 
-ob_status_t apply_mode_a_fusion_c5(std::vector<uint8_t>* chunk5,
+freetpu_status_t apply_mode_a_fusion_c5(std::vector<uint8_t>* chunk5,
                                    uint32_t activation,
                                    float s_mid,
                                    int32_t zp_mid,
@@ -4645,20 +4645,20 @@ ob_status_t apply_mode_a_fusion_c5(std::vector<uint8_t>* chunk5,
       s_mid <= 0.0f || s_out <= 0.0f || zp_mid < -128 || zp_mid > 127 ||
       zp_out < -128 || zp_out > 127) {
     if (err) *err = "Invalid arguments for Mode-A 0x640 fusion";
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
 
   size_t off640 = 0u, off_hdr = 0u;
   if (!locate_c5_640_and_hdr(*chunk5, &off640, &off_hdr) ||
       off640 + 208u > chunk5->size() || off_hdr + 320u > chunk5->size()) {
     if (err) *err = "Could not locate 0x640 + HDR_DATA in chunk[5]";
-    return OB_ERR_BAD_DGC0;
+    return FREETPU_ERR_BAD_DGC0;
   }
 
   const double min_val = act_min_val(activation);
   if ((min_val / static_cast<double>(s_out) + static_cast<double>(zp_out)) < -128.0) {
     if (err) *err = "Mode-A fused activation underflows int8 -128 (increase s_out or zp_out)";
-    return OB_ERR_UNSUPPORTED;
+    return FREETPU_ERR_UNSUPPORTED;
   }
 
   const double dom_lo = -11.1;
@@ -4676,7 +4676,7 @@ ob_status_t apply_mode_a_fusion_c5(std::vector<uint8_t>* chunk5,
   const float fclip_max = static_cast<float>(std::min(x_mid_hi, x_sat_hi));
   if (!(fclip_min < fclip_max)) {
     if (err) *err = "Degenerate Mode-A spline domain [fclip_min, fclip_max]";
-    return OB_ERR_UNSUPPORTED;
+    return FREETPU_ERR_UNSUPPORTED;
   }
 
   const double f_thresh = (-0.5 - static_cast<double>(zp_out)) * static_cast<double>(s_out);
@@ -4697,7 +4697,7 @@ ob_status_t apply_mode_a_fusion_c5(std::vector<uint8_t>* chunk5,
     double xl = 0.0, xr = 0.0;
     if (!find_negative_crossing_interval(activation, f_thresh, std::min<double>(fclip_min, -11.1), 0.0, &xl, &xr)) {
       if (err) *err = "Failed to locate negative crossing interval for Mode-A spline";
-      return OB_ERR_UNSUPPORTED;
+      return FREETPU_ERR_UNSUPPORTED;
     }
     if (xl <= static_cast<double>(fclip_min) + 1e-4) {
       fill_lin(fclip_min, xr, 3, bps);
@@ -4732,7 +4732,7 @@ ob_status_t apply_mode_a_fusion_c5(std::vector<uint8_t>* chunk5,
   for (int i = 0; i < 6; ++i) {
     if (!(bps[i] < bps[i + 1])) {
       if (err) *err = "Non-monotonic Mode-A spline breakpoints";
-      return OB_ERR_UNSUPPORTED;
+      return FREETPU_ERR_UNSUPPORTED;
     }
   }
 
@@ -4792,20 +4792,20 @@ ob_status_t apply_mode_a_fusion_c5(std::vector<uint8_t>* chunk5,
   set_bits_le(hdr_tail, 48u, 222u, 32u, fp32_bits_f(fclip_max));
   set_bits_le(hdr_tail, 48u, 259u, 32u, fp32_bits_f(fclip_min));
   set_bits_le(hdr_tail, 48u, 328u, 8u, 0u);
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t simulate_c5_mode_a_fused(const std::vector<uint8_t>& chunk5,
+freetpu_status_t simulate_c5_mode_a_fused(const std::vector<uint8_t>& chunk5,
                                      const uint8_t* u_mid,
                                      size_t count,
                                      int8_t* out_q8,
                                      std::string* err) {
-  if (!u_mid || !out_q8) return OB_ERR_INVALID_ARG;
+  if (!u_mid || !out_q8) return FREETPU_ERR_INVALID_ARG;
   size_t off640 = 0u, off_hdr = 0u;
   if (!locate_c5_640_and_hdr(chunk5, &off640, &off_hdr) ||
       off640 + 208u > chunk5.size() || off_hdr + 320u > chunk5.size()) {
     if (err) *err = "Could not locate 0x640 + HDR_DATA in chunk[5]";
-    return OB_ERR_BAD_DGC0;
+    return FREETPU_ERR_BAD_DGC0;
   }
 
   auto u32_to_f32 = [](uint32_t u) -> float {
@@ -4844,14 +4844,14 @@ ob_status_t simulate_c5_mode_a_fused(const std::vector<uint8_t>& chunk5,
     uint8_t u8 = static_cast<uint8_t>(static_cast<uint32_t>(yr));
     out_q8[i] = static_cast<int8_t>(u8);
   }
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t synthesize_gemm_parts(const ob_gemm_desc_t& desc,
+freetpu_status_t synthesize_gemm_parts(const freetpu_gemm_desc_t& desc,
                                   GemmSynthResult* out,
                                   std::string* err) {
-  if (!out) return OB_ERR_INVALID_ARG;
-  if (!validate_gemm_shape(desc, err)) return OB_ERR_UNSUPPORTED;
+  if (!out) return FREETPU_ERR_INVALID_ARG;
+  if (!validate_gemm_shape(desc, err)) return FREETPU_ERR_UNSUPPORTED;
 
   const uint32_t M = desc.m_dim;
   const uint32_t K = desc.k_dim;
@@ -4930,11 +4930,11 @@ ob_status_t synthesize_gemm_parts(const ob_gemm_desc_t& desc,
   }
 
   if (is_mode_a_act) {
-    ob_status_t fst = apply_mode_a_fusion_c5(&out->chunks[5], desc.activation,
+    freetpu_status_t fst = apply_mode_a_fusion_c5(&out->chunks[5], desc.activation,
                                              desc.s_out, desc.zp_out,
                                              desc.s_out, desc.zp_out,
                                              nullptr, err);
-    if (fst != OB_OK) return fst;
+    if (fst != FREETPU_OK) return fst;
   }
 
   out->ext0_dive = build_dive_ext0_clean(out->chunks, M, K, N);
@@ -4946,10 +4946,10 @@ ob_status_t synthesize_gemm_parts(const ob_gemm_desc_t& desc,
   } else {
     out->dive_scratch_size = compute_dive_scratch_size(M, N);
   }
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t build_dgc0_from_parts(const ob_gemm_desc_t& desc,
+freetpu_status_t build_dgc0_from_parts(const freetpu_gemm_desc_t& desc,
                                   const GemmSynthResult& parts,
                                   const uint8_t* dive_interp,
                                   size_t dive_interp_size,
@@ -4957,7 +4957,7 @@ ob_status_t build_dgc0_from_parts(const ob_gemm_desc_t& desc,
                                   std::string* err) {
   if (!dive_interp || dive_interp_size == 0u || !out_dgc0) {
     if (err) *err = "Missing external RV64 DIVE interpreter image (ext[1])";
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
 
   const uint32_t M = desc.m_dim;
@@ -5062,7 +5062,7 @@ ob_status_t build_dgc0_from_parts(const ob_gemm_desc_t& desc,
   if (total_sz > out_dgc0->size()) {
     out_dgc0->insert(out_dgc0->end(), static_cast<size_t>(total_sz - out_dgc0->size()), 0x0Au);
   }
-  return OB_OK;
+  return FREETPU_OK;
 }
 
 std::vector<uint8_t> pack_ext2_for_tile(uint32_t N, uint32_t K,
@@ -5132,7 +5132,7 @@ void pack_ext2_for_lt_64x_into(uint8_t* dst, uint32_t N, uint32_t K,
   }
 }
 
-ob_status_t build_dgc0_dyn_weights(const ob_gemm_desc_t& desc,
+freetpu_status_t build_dgc0_dyn_weights(const freetpu_gemm_desc_t& desc,
                                    const uint8_t* dive_interp,
                                    size_t dive_interp_size,
                                    std::vector<uint8_t>* out_dgc0,
@@ -5140,16 +5140,16 @@ ob_status_t build_dgc0_dyn_weights(const ob_gemm_desc_t& desc,
                                    std::string* err) {
   if (!dive_interp || dive_interp_size == 0u || !out_dgc0) {
     if (err) *err = "Missing external RV64 DIVE interpreter image (ext[1])";
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
 
-  ob_gemm_desc_t synth_desc = desc;
+  freetpu_gemm_desc_t synth_desc = desc;
   synth_desc.weights_nk = nullptr;
   synth_desc.packed_params = nullptr;
   synth_desc.packed_params_bytes = 0u;
   GemmSynthResult parts{};
-  ob_status_t st = synthesize_gemm_parts(synth_desc, &parts, err);
-  if (st != OB_OK) return st;
+  freetpu_status_t st = synthesize_gemm_parts(synth_desc, &parts, err);
+  if (st != FREETPU_OK) return st;
 
   const uint32_t M = desc.m_dim;
   const uint32_t K = desc.k_dim;
@@ -5571,19 +5571,19 @@ ob_status_t build_dgc0_dyn_weights(const ob_gemm_desc_t& desc,
   if (total_sz > out_dgc0->size()) {
     out_dgc0->insert(out_dgc0->end(), static_cast<size_t>(total_sz - out_dgc0->size()), 0x0Au);
   }
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t builtin_gemm_emitter_cb(const ob_gemm_desc_t* desc,
+freetpu_status_t builtin_gemm_emitter_cb(const freetpu_gemm_desc_t* desc,
                                     uint8_t* out_buf,
                                     size_t out_cap,
                                     size_t* out_size,
                                     void* user_data) {
-  if (!desc || !out_size || !user_data) return OB_ERR_INVALID_ARG;
-  ob_context* ctx = static_cast<ob_context*>(user_data);
+  if (!desc || !out_size || !user_data) return FREETPU_ERR_INVALID_ARG;
+  freetpu_context* ctx = static_cast<freetpu_context*>(user_data);
   if (ctx->builtin_dive_interp.empty()) {
     set_last_error(ctx, "Builtin GEMM emitter has no loaded RV64 DIVE interpreter image");
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
 
   ctx->last_emit_was_freetile = false;
@@ -5592,29 +5592,29 @@ ob_status_t builtin_gemm_emitter_cb(const ob_gemm_desc_t* desc,
 
   if (ctx->freetile_enabled) {
     std::string ft_err;
-    ob_status_t ft_st = freetile_try_emit_w8a8_dgc0(
+    freetpu_status_t ft_st = freetile_try_emit_w8a8_dgc0(
         *desc,
         ctx->builtin_dive_interp.data(),
         ctx->builtin_dive_interp.size(),
         &dgc0,
         &ft_err);
-    if (ft_st == OB_OK && !dgc0.empty()) {
+    if (ft_st == FREETPU_OK && !dgc0.empty()) {
       ctx->last_emit_was_freetile = true;
       *out_size = dgc0.size();
       if (!out_buf || out_cap < dgc0.size()) {
-        return OB_ERR_OVERFLOW;
+        return FREETPU_ERR_OVERFLOW;
       }
       ctx->freetile_emits.fetch_add(1u, std::memory_order_relaxed);
       std::memcpy(out_buf, dgc0.data(), dgc0.size());
-      return OB_OK;
+      return FREETPU_OK;
     }
     ctx->freetile_fallbacks.fetch_add(1u, std::memory_order_relaxed);
     dgc0.clear();
   }
 
   GemmSynthResult parts{};
-  ob_status_t st = synthesize_gemm_parts(*desc, &parts, &err);
-  if (st != OB_OK) {
+  freetpu_status_t st = synthesize_gemm_parts(*desc, &parts, &err);
+  if (st != FREETPU_OK) {
     if (!err.empty()) set_last_error(ctx, err);
     return st;
   }
@@ -5623,17 +5623,17 @@ ob_status_t builtin_gemm_emitter_cb(const ob_gemm_desc_t* desc,
                              ctx->builtin_dive_interp.data(),
                              ctx->builtin_dive_interp.size(),
                              &dgc0, &err);
-  if (st != OB_OK) {
+  if (st != FREETPU_OK) {
     if (!err.empty()) set_last_error(ctx, err);
     return st;
   }
 
   *out_size = dgc0.size();
   if (!out_buf || out_cap < dgc0.size()) {
-    return OB_ERR_OVERFLOW;
+    return FREETPU_ERR_OVERFLOW;
   }
   std::memcpy(out_buf, dgc0.data(), dgc0.size());
-  return OB_OK;
+  return FREETPU_OK;
 }
 
 // ---------------------------------------------------------------------------
@@ -6104,7 +6104,7 @@ Pkt build_m1_mul_csr_iters3_tail(uint32_t mask, uint32_t sram_gate, uint32_t sra
 }
 
 void synthesize_swiglu_1x_chunks(uint32_t K, uint32_t H, uint32_t N,
-                                 const ob_swiglu_int8_desc_t& d,
+                                 const freetpu_swiglu_int8_desc_t& d,
                                  uint32_t p_gate, uint32_t p_up, uint32_t p_down,
                                  std::array<std::vector<uint8_t>, 11>* out_chunks,
                                  uint32_t* out_field14) {
@@ -6819,7 +6819,7 @@ Pkt build_m64_silu_op20(uint32_t H, float s_gate) {
 }
 
 void synthesize_swiglu_64x_chunks(uint32_t K, uint32_t H, uint32_t N,
-                                  const ob_swiglu_int8_desc_t& d,
+                                  const freetpu_swiglu_int8_desc_t& d,
                                   uint32_t p_gate, uint32_t p_up, uint32_t p_down,
                                   std::array<std::vector<uint8_t>, 11>* out_chunks,
                                   uint32_t* out_field14) {
@@ -7415,18 +7415,18 @@ std::vector<uint8_t> pack_ext2_for_swiglu(uint32_t M, uint32_t K, uint32_t H, ui
   return out;
 }
 
-ob_status_t synthesize_swiglu_parts(const ob_swiglu_int8_desc_t& desc,
+freetpu_status_t synthesize_swiglu_parts(const freetpu_swiglu_int8_desc_t& desc,
                                     SwigluSynthResult* out,
                                     std::string* err) {
   ScopedFeTonearest fe_guard;
-  if (!out) return OB_ERR_INVALID_ARG;
+  if (!out) return FREETPU_ERR_INVALID_ARG;
   if (!is_swiglu_shape(desc.m_dim, desc.k_dim, desc.h_dim, desc.n_dim)) {
     if (err) *err = "Unsupported chained SwiGLU shape";
-    return OB_ERR_UNSUPPORTED;
+    return FREETPU_ERR_UNSUPPORTED;
   }
   if (!compute_swiglu_hw_multipliers(desc, nullptr, nullptr, nullptr, nullptr)) {
     if (err) *err = "All SwiGLU quantization scales, derived multipliers, and spline coefficients must be finite and strictly positive";
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
 
   const uint32_t M = desc.m_dim;
@@ -7451,20 +7451,20 @@ ob_status_t synthesize_swiglu_parts(const ob_swiglu_int8_desc_t& desc,
   out->ext0_dive = build_dive_ext0_11chunk(out->chunks, M, K, N, p_gate, p_up);
   const uint32_t mk_4k = static_cast<uint32_t>(align_up_u64(static_cast<uint64_t>(M) * K, 4096ULL));
   out->dive_scratch_size = 196608u + ((M == 64u) ? (2u * mk_4k) : 0u);
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t build_swiglu_dgc0(const ob_swiglu_int8_desc_t& desc,
+freetpu_status_t build_swiglu_dgc0(const freetpu_swiglu_int8_desc_t& desc,
                               const uint8_t* dive_interp,
                               size_t dive_interp_size,
                               std::vector<uint8_t>* out_dgc0,
                               SwigluSynthResult* out_parts,
                               std::string* err) {
-  if (!dive_interp || dive_interp_size == 0u || !out_dgc0) return OB_ERR_INVALID_ARG;
+  if (!dive_interp || dive_interp_size == 0u || !out_dgc0) return FREETPU_ERR_INVALID_ARG;
   SwigluSynthResult local_parts{};
   SwigluSynthResult* parts = out_parts ? out_parts : &local_parts;
-  ob_status_t st = synthesize_swiglu_parts(desc, parts, err);
-  if (st != OB_OK) return st;
+  freetpu_status_t st = synthesize_swiglu_parts(desc, parts, err);
+  if (st != FREETPU_OK) return st;
 
   // Deterministic unique hashes from ext[0] + prefix of ext[2]
   std::vector<uint8_t> hash_in;
@@ -7533,10 +7533,10 @@ ob_status_t build_swiglu_dgc0(const ob_swiglu_int8_desc_t& desc,
   std::memcpy(out_dgc0->data() + off0, parts->ext0_dive.data(), parts->ext0_dive.size());
   std::memcpy(out_dgc0->data() + off1, dive_interp, dive_interp_size);
   std::memcpy(out_dgc0->data() + off2, parts->ext2_params.data(), parts->ext2_params.size());
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-bool compute_swiglu_hw_multipliers(const ob_swiglu_int8_desc_t& d,
+bool compute_swiglu_hw_multipliers(const freetpu_swiglu_int8_desc_t& d,
                                    float* out_m_gate,
                                    float* out_m_up,
                                    float* out_m_mul,
@@ -7579,7 +7579,7 @@ bool compute_swiglu_hw_multipliers(const ob_swiglu_int8_desc_t& d,
 }
 
 void simulate_swiglu_hw_exact(const int8_t* x_mk,
-                              const ob_swiglu_int8_desc_t& d,
+                              const freetpu_swiglu_int8_desc_t& d,
                               int8_t* y_mn) {
   ScopedFeTonearest fe_guard;
   const uint32_t M = d.m_dim, K = d.k_dim, H = d.h_dim, N = d.n_dim;
@@ -7822,12 +7822,12 @@ Pkt build_w8a16_240_pkt(uint32_t K) {
 
 }  // namespace
 
-ob_status_t synthesize_w8a16_pt_1x_parts(uint32_t K, uint32_t N, float pt_scale,
+freetpu_status_t synthesize_w8a16_pt_1x_parts(uint32_t K, uint32_t N, float pt_scale,
                                          const int8_t* weights_nk,
                                          GemmSynthResult* out, std::string* err) {
   if (!out || !is_w8a16_pt_1x_shape(1u, K, N) || pt_scale <= 0.0f) {
     if (err) *err = "Unsupported W8A16 PT 1x shape or non-positive scale";
-    return OB_ERR_UNSUPPORTED;
+    return FREETPU_ERR_UNSUPPORTED;
   }
 
   const uint32_t k_iters = K / 512u;
@@ -8165,10 +8165,10 @@ ob_status_t synthesize_w8a16_pt_1x_parts(uint32_t K, uint32_t N, float pt_scale,
   out->ext0_dive = build_dive_ext0_clean(out->chunks, 1u, K, N, 7u);
   out->exec_field_14 = 16u * (2u * K + 4u * (N / 16u)) + 320u;
   out->dive_scratch_size = 192512u + 4u * (K + N);
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t build_dgc0_w8a16_pt_1x(uint32_t K, uint32_t N, float pt_scale,
+freetpu_status_t build_dgc0_w8a16_pt_1x(uint32_t K, uint32_t N, float pt_scale,
                                    const int8_t* weights_nk,
                                    const uint8_t* dive_interp,
                                    size_t dive_interp_size,
@@ -8176,11 +8176,11 @@ ob_status_t build_dgc0_w8a16_pt_1x(uint32_t K, uint32_t N, float pt_scale,
                                    std::string* err) {
   if (!dive_interp || dive_interp_size == 0u || !out_dgc0) {
     if (err) *err = "Missing external RV64 DIVE interpreter image (ext[1])";
-    return OB_ERR_INVALID_ARG;
+    return FREETPU_ERR_INVALID_ARG;
   }
   GemmSynthResult parts{};
-  ob_status_t st = synthesize_w8a16_pt_1x_parts(K, N, pt_scale, weights_nk, &parts, err);
-  if (st != OB_OK) return st;
+  freetpu_status_t st = synthesize_w8a16_pt_1x_parts(K, N, pt_scale, weights_nk, &parts, err);
+  if (st != FREETPU_OK) return st;
 
   std::vector<uint8_t> hash_in;
   hash_in.reserve(16u + parts.ext0_dive.size() + parts.ext2_params.size());
@@ -8270,40 +8270,40 @@ ob_status_t build_dgc0_w8a16_pt_1x(uint32_t K, uint32_t N, float pt_scale,
   if (total_sz > out_dgc0->size()) {
     out_dgc0->insert(out_dgc0->end(), static_cast<size_t>(total_sz - out_dgc0->size()), 0x0Au);
   }
-  return OB_OK;
+  return FREETPU_OK;
 }
 
 }  // namespace ob
 
 extern "C" {
 
-ob_status_t ob_gemm_extract_dive_interp_from_dgc0(const char* dgc0_path,
+freetpu_status_t freetpu_gemm_extract_dive_interp_from_dgc0(const char* dgc0_path,
                                                   uint8_t* out_buf,
                                                   size_t out_cap,
                                                   size_t* out_size) {
-  if (!dgc0_path || !dgc0_path[0] || !out_size) return OB_ERR_INVALID_ARG;
+  if (!dgc0_path || !dgc0_path[0] || !out_size) return FREETPU_ERR_INVALID_ARG;
   std::vector<uint8_t> raw;
   std::string err;
   if (!ob::read_entire_file(dgc0_path, &raw, &err)) {
-    return OB_ERR_IO;
+    return FREETPU_ERR_IO;
   }
   ob::ParsedDgc0 parsed{};
-  ob_status_t st = ob::parse_dgc0_buffer(raw.data(), raw.size(), &parsed, &err);
-  if (st != OB_OK) return st;
+  freetpu_status_t st = ob::parse_dgc0_buffer(raw.data(), raw.size(), &parsed, &err);
+  if (st != FREETPU_OK) return st;
 
   const size_t img_sz = static_cast<size_t>(parsed.ext_dive_image.size);
   const size_t img_off = static_cast<size_t>(parsed.ext_dive_image.offset);
   *out_size = img_sz;
   if (!out_buf || out_cap < img_sz) {
-    return OB_ERR_OVERFLOW;
+    return FREETPU_ERR_OVERFLOW;
   }
   std::memcpy(out_buf, raw.data() + img_off, img_sz);
-  return OB_OK;
+  return FREETPU_OK;
 }
 
-ob_status_t ob_gemm_register_builtin_emitter(ob_context_t* ctx,
+freetpu_status_t freetpu_gemm_register_builtin_emitter(freetpu_context_t* ctx,
                                              const char* dive_interp_path) {
-  if (!ctx) return OB_ERR_INVALID_ARG;
+  if (!ctx) return FREETPU_ERR_INVALID_ARG;
 
   std::string resolved_path = ob::resolve_dive_interp_path(dive_interp_path);
   const char* path = resolved_path.c_str();
@@ -8312,14 +8312,14 @@ ob_status_t ob_gemm_register_builtin_emitter(ob_context_t* ctx,
   std::string err;
   if (!ob::read_entire_file(path, &raw, &err)) {
     ob::set_last_error(ctx, "Failed loading RV64 DIVE interpreter (" + std::string(path) + "): " + err);
-    return OB_ERR_IO;
+    return FREETPU_ERR_IO;
   }
 
   std::vector<uint8_t> interp;
   if (raw.size() >= 16u && std::memcmp(raw.data() + 4u, "DGC0", 4u) == 0) {
     ob::ParsedDgc0 parsed{};
-    ob_status_t pst = ob::parse_dgc0_buffer(raw.data(), raw.size(), &parsed, &err);
-    if (pst != OB_OK) {
+    freetpu_status_t pst = ob::parse_dgc0_buffer(raw.data(), raw.size(), &parsed, &err);
+    if (pst != FREETPU_OK) {
       ob::set_last_error(ctx, "Failed extracting ext[1] from DGC0 (" + std::string(path) + "): " + err);
       return pst;
     }
@@ -8333,7 +8333,7 @@ ob_status_t ob_gemm_register_builtin_emitter(ob_context_t* ctx,
   if (interp.size() < 65536u) {
     ob::set_last_error(ctx, "RV64 DIVE interpreter image too small (" +
                                 std::to_string(interp.size()) + " B)");
-    return OB_ERR_BAD_DGC0;
+    return FREETPU_ERR_BAD_DGC0;
   }
 
   std::lock_guard<std::mutex> lk(ctx->gemm_mu);
@@ -8341,7 +8341,7 @@ ob_status_t ob_gemm_register_builtin_emitter(ob_context_t* ctx,
   ctx->gemm_emitter = ob::builtin_gemm_emitter_cb;
   ctx->gemm_emitter_user_data = ctx;
   ctx->builtin_emitter_active = true;
-  return OB_OK;
+  return FREETPU_OK;
 }
 
 }  // extern "C"

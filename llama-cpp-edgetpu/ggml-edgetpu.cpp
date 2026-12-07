@@ -60,19 +60,19 @@ struct edgetpu_env_config {
     uint64_t     mul_mat_id_max_bytes  = EDGETPU_DEFAULT_MUL_MAT_ID_MAX_MB * 1024ULL * 1024ULL;
     uint32_t     cache_cap             = EDGETPU_DEFAULT_CACHE_CAP;
     uint32_t     pool_max_bytes        = EDGETPU_DEFAULT_POOL_MAX_BYTES;
-    uint32_t     tile_max_m            = 0; // 0 -> inherit libopenbuenos tuned silicon defaults
+    uint32_t     tile_max_m            = 0; // 0 -> inherit libfreetpu tuned silicon defaults
     uint32_t     tile_max_k            = 0;
     uint32_t     tile_max_n            = 0;
-    uint8_t      core_power_state      = 0; // 0 -> libopenbuenos default / perf_mode
-    uint8_t      mem_power_state       = 0; // 0 -> libopenbuenos default / perf_mode
-    uint8_t      qos_class             = 0; // 0 -> libopenbuenos default / perf_mode
+    uint8_t      core_power_state      = 0; // 0 -> libfreetpu default / perf_mode
+    uint8_t      mem_power_state       = 0; // 0 -> libfreetpu default / perf_mode
+    uint8_t      qos_class             = 0; // 0 -> libfreetpu default / perf_mode
     uint8_t      cluster_id            = 0; // 0 -> .dgc0 default
     uint8_t      priority              = 0;
     bool         has_priority          = false;
-    uint8_t      perf_mode             = 0; // 0 -> libopenbuenos default, 1..5 = DVFS perf tier
+    uint8_t      perf_mode             = 0; // 0 -> libfreetpu default, 1..5 = DVFS perf tier
     bool         has_perf_mode         = false;
     bool         has_freetile          = false;
-    bool         freetile              = false; // OPENBUENOS_FREETILE=1 enables FreeTile BUENOS_A0 emitter
+    bool         freetile              = false; // FREETPU_FREETILE=1 enables FreeTile BUENOS_A0 emitter
     const char * dive_interp_path      = nullptr;
 };
 
@@ -102,43 +102,43 @@ static edgetpu_env_config load_env_config() {
     cfg.mock_mode = true;
 #endif
 
-    if (const char * v = std::getenv("OPENBUENOS_MOCK")) {
+    if (const char * v = std::getenv("FREETPU_MOCK")) {
         cfg.mock_mode = (std::atoi(v) != 0);
     }
-    if (const char * v = std::getenv("OPENBUENOS_VERBOSE")) {
+    if (const char * v = std::getenv("FREETPU_VERBOSE")) {
         cfg.verbose = std::atoi(v);
     }
-    if (const char * v = std::getenv("OPENBUENOS_PACKED_Q8")) {
+    if (const char * v = std::getenv("FREETPU_PACKED_Q8")) {
         cfg.packed_q8 = (std::atoi(v) != 0);
     }
-    if (const char * v = std::getenv("OPENBUENOS_BATCH_SIBLINGS")) {
+    if (const char * v = std::getenv("FREETPU_BATCH_SIBLINGS")) {
         cfg.batch_siblings = (std::atoi(v) != 0);
     }
-    if (const char * v = std::getenv("OPENBUENOS_FUSE_SWIGLU")) {
+    if (const char * v = std::getenv("FREETPU_FUSE_SWIGLU")) {
         cfg.fuse_swiglu = (std::atoi(v) != 0);
     }
-    if (const char * v = std::getenv("OPENBUENOS_EDGETPU_ROPE")) {
+    if (const char * v = std::getenv("FREETPU_EDGETPU_ROPE")) {
         cfg.enable_rope = (std::atoi(v) != 0);
     }
-    if (const char * v = std::getenv("OPENBUENOS_EDGETPU_GLU")) {
+    if (const char * v = std::getenv("FREETPU_EDGETPU_GLU")) {
         cfg.enable_glu = (std::atoi(v) != 0);
     }
-    if (const char * v = std::getenv("OPENBUENOS_EDGETPU_GLU_MAX_M")) {
+    if (const char * v = std::getenv("FREETPU_EDGETPU_GLU_MAX_M")) {
         const long long parsed = std::atoll(v);
         cfg.glu_max_m = (parsed > 0) ? static_cast<int64_t>(parsed) : 0;
     }
-    if (const char * v = std::getenv("OPENBUENOS_MIN_ELEMENTS")) {
+    if (const char * v = std::getenv("FREETPU_MIN_ELEMENTS")) {
         const long long parsed = std::atoll(v);
         if (parsed > 0) {
             cfg.min_elements = static_cast<uint64_t>(parsed);
         }
     }
-    if (const char * v = std::getenv("OPENBUENOS_PREPACK_AT_LOAD")) {
+    if (const char * v = std::getenv("FREETPU_PREPACK_AT_LOAD")) {
         if (v[0] != '\0') {
             cfg.prepack_at_load = (std::atoi(v) != 0);
         }
     }
-    if (const char * v = std::getenv("OPENBUENOS_EDGETPU_MAX_N")) {
+    if (const char * v = std::getenv("FREETPU_EDGETPU_MAX_N")) {
         if (v[0] != '\0') {
             const long long parsed = std::atoll(v);
             if (parsed >= 0) {
@@ -146,7 +146,7 @@ static edgetpu_env_config load_env_config() {
             }
         }
     }
-    if (const char * v = std::getenv("OPENBUENOS_EDGETPU_MAX_M")) {
+    if (const char * v = std::getenv("FREETPU_EDGETPU_MAX_M")) {
         if (v[0] != '\0') {
             const long long parsed = std::atoll(v);
             if (parsed >= 0) {
@@ -154,7 +154,7 @@ static edgetpu_env_config load_env_config() {
             }
         }
     }
-    if (const char * v = std::getenv("OPENBUENOS_MIN_TILE_DIM")) {
+    if (const char * v = std::getenv("FREETPU_MIN_TILE_DIM")) {
         if (v[0] != '\0') {
             const long long parsed = std::atoll(v);
             if (parsed >= 0) {
@@ -162,7 +162,7 @@ static edgetpu_env_config load_env_config() {
             }
         }
     }
-    if (const char * v = std::getenv("OPENBUENOS_EDGETPU_MUL_MAT_ID")) {
+    if (const char * v = std::getenv("FREETPU_EDGETPU_MUL_MAT_ID")) {
         if (v[0] != '\0') {
             if (std::strcmp(v, "auto") == 0 || std::strcmp(v, "AUTO") == 0) {
                 cfg.mul_mat_id_mode = -1;
@@ -172,7 +172,7 @@ static edgetpu_env_config load_env_config() {
             }
         }
     }
-    if (const char * v = std::getenv("OPENBUENOS_EDGETPU_MUL_MAT_ID_MAX_MB")) {
+    if (const char * v = std::getenv("FREETPU_EDGETPU_MUL_MAT_ID_MAX_MB")) {
         if (v[0] != '\0') {
             const long long parsed = std::atoll(v);
             if (parsed >= 0) {
@@ -180,9 +180,9 @@ static edgetpu_env_config load_env_config() {
             }
         }
     }
-    if (const char * v = std::getenv("OPENBUENOS_CACHE_CAP")) {
+    if (const char * v = std::getenv("FREETPU_CACHE_CAP")) {
         // 1..1048576 is the graph-entry count. Larger values are a weight-cache
-        // byte cap consumed by libopenbuenos (supports >= 1.5 GiB) and are ignored here.
+        // byte cap consumed by libfreetpu (supports >= 1.5 GiB) and are ignored here.
         const char * first = v;
         while (*first && std::isspace(static_cast<unsigned char>(*first))) {
             ++first;
@@ -204,43 +204,43 @@ static edgetpu_env_config load_env_config() {
             }
         }
     }
-    if (const char * v = std::getenv("OPENBUENOS_POOL_MB")) {
+    if (const char * v = std::getenv("FREETPU_POOL_MB")) {
         const long long parsed = std::atoll(v);
         if (parsed > 0 && parsed <= 2048LL) {
             cfg.pool_max_bytes = static_cast<uint32_t>(parsed) * 1024u * 1024u;
         }
     }
-    if (const char * v = std::getenv("OPENBUENOS_TILE_M")) {
+    if (const char * v = std::getenv("FREETPU_TILE_M")) {
         const long long parsed = std::atoll(v);
         if (parsed > 0 && parsed <= 4096LL) {
             cfg.tile_max_m = static_cast<uint32_t>(parsed);
         }
     }
-    if (const char * v = std::getenv("OPENBUENOS_TILE_K")) {
+    if (const char * v = std::getenv("FREETPU_TILE_K")) {
         const long long parsed = std::atoll(v);
         if (parsed > 0 && parsed <= 4096LL) {
             cfg.tile_max_k = static_cast<uint32_t>(parsed);
         }
     }
-    if (const char * v = std::getenv("OPENBUENOS_TILE_N")) {
+    if (const char * v = std::getenv("FREETPU_TILE_N")) {
         const long long parsed = std::atoll(v);
         if (parsed > 0 && parsed <= 4096LL) {
             cfg.tile_max_n = static_cast<uint32_t>(parsed);
         }
     }
-    parse_env_u8("OPENBUENOS_CORE_POWER_STATE", &cfg.core_power_state);
-    parse_env_u8("OPENBUENOS_MEM_POWER_STATE",  &cfg.mem_power_state);
-    parse_env_u8("OPENBUENOS_QOS_CLASS",        &cfg.qos_class);
-    parse_env_u8("OPENBUENOS_CLUSTER_ID",       &cfg.cluster_id);
-    cfg.has_priority  = parse_env_u8("OPENBUENOS_PRIORITY",  &cfg.priority);
-    cfg.has_perf_mode = parse_env_u8("OPENBUENOS_PERF_MODE", &cfg.perf_mode);
-    if (const char * v = std::getenv("OPENBUENOS_FREETILE")) {
+    parse_env_u8("FREETPU_CORE_POWER_STATE", &cfg.core_power_state);
+    parse_env_u8("FREETPU_MEM_POWER_STATE",  &cfg.mem_power_state);
+    parse_env_u8("FREETPU_QOS_CLASS",        &cfg.qos_class);
+    parse_env_u8("FREETPU_CLUSTER_ID",       &cfg.cluster_id);
+    cfg.has_priority  = parse_env_u8("FREETPU_PRIORITY",  &cfg.priority);
+    cfg.has_perf_mode = parse_env_u8("FREETPU_PERF_MODE", &cfg.perf_mode);
+    if (const char * v = std::getenv("FREETPU_FREETILE")) {
         if (v[0] != '\0') {
             cfg.has_freetile = true;
             cfg.freetile = (std::atoi(v) != 0);
         }
     }
-    if (const char * v = std::getenv("OPENBUENOS_DIVE_INTERP_PATH")) {
+    if (const char * v = std::getenv("FREETPU_DIVE_INTERP_PATH")) {
         if (v[0] != '\0') {
             cfg.dive_interp_path = v;
         }
@@ -336,23 +336,23 @@ static void quantize_f32_rows_to_i8(const float * src,
 }
 
 static_assert(QK4_0 == QK8_0, "ggml-edgetpu requires QK4_0 == QK8_0 == 32");
-static_assert(QK_K == OB_QK_K, "ggml-edgetpu requires QK_K == OB_QK_K == 256");
-static_assert(QK4_NL == OB_QK4_NL, "ggml-edgetpu requires QK4_NL == OB_QK4_NL == 32");
-static_assert(sizeof(block_q8_0) == sizeof(ob_block_q8_0_t), "block_q8_0 must match ob_block_q8_0_t");
-static_assert(sizeof(block_q4_0) == sizeof(ob_block_q4_0_t), "block_q4_0 must match ob_block_q4_0_t");
-static_assert(sizeof(block_q4_K) == sizeof(ob_block_q4_k_t), "block_q4_K must match ob_block_q4_k_t");
-static_assert(sizeof(block_q6_K) == sizeof(ob_block_q6_k_t), "block_q6_K must match ob_block_q6_k_t");
-static_assert(sizeof(block_iq4_nl) == sizeof(ob_block_iq4_nl_t), "block_iq4_nl must match ob_block_iq4_nl_t");
-static_assert(sizeof(block_iq4_xs) == sizeof(ob_block_iq4_xs_t), "block_iq4_xs must match ob_block_iq4_xs_t");
+static_assert(QK_K == FREETPU_QK_K, "ggml-edgetpu requires QK_K == FREETPU_QK_K == 256");
+static_assert(QK4_NL == FREETPU_QK4_NL, "ggml-edgetpu requires QK4_NL == FREETPU_QK4_NL == 32");
+static_assert(sizeof(block_q8_0) == sizeof(freetpu_block_q8_0_t), "block_q8_0 must match freetpu_block_q8_0_t");
+static_assert(sizeof(block_q4_0) == sizeof(freetpu_block_q4_0_t), "block_q4_0 must match freetpu_block_q4_0_t");
+static_assert(sizeof(block_q4_K) == sizeof(freetpu_block_q4_k_t), "block_q4_K must match freetpu_block_q4_k_t");
+static_assert(sizeof(block_q6_K) == sizeof(freetpu_block_q6_k_t), "block_q6_K must match freetpu_block_q6_k_t");
+static_assert(sizeof(block_iq4_nl) == sizeof(freetpu_block_iq4_nl_t), "block_iq4_nl must match freetpu_block_iq4_nl_t");
+static_assert(sizeof(block_iq4_xs) == sizeof(freetpu_block_iq4_xs_t), "block_iq4_xs must match freetpu_block_iq4_xs_t");
 
-static inline bool ggml_type_to_ob_quant(enum ggml_type t, ob_quant_type_t * out) {
+static inline bool ggml_type_to_ob_quant(enum ggml_type t, freetpu_quant_type_t * out) {
     switch (t) {
-        case GGML_TYPE_Q8_0:   if (out) *out = OB_QUANT_Q8_0;   return true;
-        case GGML_TYPE_Q4_0:   if (out) *out = OB_QUANT_Q4_0;   return true;
-        case GGML_TYPE_Q4_K:   if (out) *out = OB_QUANT_Q4_K;   return true;
-        case GGML_TYPE_Q6_K:   if (out) *out = OB_QUANT_Q6_K;   return true;
-        case GGML_TYPE_IQ4_NL: if (out) *out = OB_QUANT_IQ4_NL; return true;
-        case GGML_TYPE_IQ4_XS: if (out) *out = OB_QUANT_IQ4_XS; return true;
+        case GGML_TYPE_Q8_0:   if (out) *out = FREETPU_QUANT_Q8_0;   return true;
+        case GGML_TYPE_Q4_0:   if (out) *out = FREETPU_QUANT_Q4_0;   return true;
+        case GGML_TYPE_Q4_K:   if (out) *out = FREETPU_QUANT_Q4_K;   return true;
+        case GGML_TYPE_Q6_K:   if (out) *out = FREETPU_QUANT_Q6_K;   return true;
+        case GGML_TYPE_IQ4_NL: if (out) *out = FREETPU_QUANT_IQ4_NL; return true;
+        case GGML_TYPE_IQ4_XS: if (out) *out = FREETPU_QUANT_IQ4_XS; return true;
         default:               return false;
     }
 }
@@ -496,7 +496,7 @@ static void ggml_backend_edgetpu_buffer_set_tensor(ggml_backend_buffer_t buffer,
     // Bump immutable weight version and invalidate any stale repacked weight for this tensor address.
     invalidate_edgetpu_buffer_cache(ctx, tensor->data);
 
-    // Strictly zero-dup single-copy residency by default: only repack host weights if explicitly opted in via OPENBUENOS_PACKED_Q8=1.
+    // Strictly zero-dup single-copy residency by default: only repack host weights if explicitly opted in via FREETPU_PACKED_Q8=1.
     g_hot_env.ensure_initialized();
     if (!g_hot_env.packed_q8.load(std::memory_order_relaxed)) {
         return;
@@ -664,7 +664,7 @@ struct rope_table_key {
 };
 
 struct ggml_backend_edgetpu_context {
-    ob_context_t *     ob_ctx = nullptr;
+    freetpu_context_t *     freetpu_ctx = nullptr;
     edgetpu_env_config env;
 
     // Reusable per-stream scratch buffers (zero per-eval heap allocations after warmup)
@@ -692,15 +692,15 @@ struct ggml_backend_edgetpu_context {
         uint64_t     version = 0;
     };
 
-    // Tracks immutable weight buffers registered with libopenbuenos + prepacked (group, M) keys.
+    // Tracks immutable weight buffers registered with libfreetpu + prepacked (group, M) keys.
     std::unordered_map<const void *, registered_weight_region> registered_weight_buffers;
     std::unordered_set<uint64_t>                               prepacked_group_keys;
 
-    // Fallback repack cache for weights residing in non-EDGETPU host buffers (only when OPENBUENOS_PACKED_Q8=1)
+    // Fallback repack cache for weights residing in non-EDGETPU host buffers (only when FREETPU_PACKED_Q8=1)
     std::mutex fallback_cache_mu;
     std::unordered_map<const void *, std::shared_ptr<packed_q8_weight>> fallback_packed_cache;
 
-    // Cumulative execution telemetry for OPENBUENOS_VERBOSE=1 shutdown summary
+    // Cumulative execution telemetry for FREETPU_VERBOSE=1 shutdown summary
     uint64_t total_graph_evals         = 0;
     uint64_t total_mul_mat_calls       = 0;
     uint64_t total_mul_mat_id_calls    = 0;
@@ -726,23 +726,23 @@ struct ggml_backend_edgetpu_context {
     uint64_t total_prepack_graphs      = 0;
 
     ~ggml_backend_edgetpu_context() {
-        if (ob_ctx) {
+        if (freetpu_ctx) {
             if (env.verbose > 0) {
                 size_t   cache_entries   = 0;
                 uint64_t cache_hits      = 0;
                 uint64_t cache_misses    = 0;
                 uint64_t cache_evictions = 0;
-                ob_context_graph_cache_stats(ob_ctx, &cache_entries, &cache_hits, &cache_misses, &cache_evictions);
+                freetpu_context_graph_cache_stats(freetpu_ctx, &cache_entries, &cache_hits, &cache_misses, &cache_evictions);
 
                 size_t   pool_bytes  = 0;
                 size_t   pool_count  = 0;
                 uint64_t pool_hits   = 0;
                 uint64_t pool_misses = 0;
-                ob_context_buffer_pool_stats(ob_ctx, &pool_bytes, &pool_count, &pool_hits, &pool_misses);
+                freetpu_context_buffer_pool_stats(freetpu_ctx, &pool_bytes, &pool_count, &pool_hits, &pool_misses);
 
                 uint64_t freetile_emits     = 0;
                 uint64_t freetile_fallbacks = 0;
-                ob_context_freetile_stats(ob_ctx, &freetile_emits, &freetile_fallbacks);
+                freetpu_context_freetile_stats(freetpu_ctx, &freetile_emits, &freetile_fallbacks);
 
                 const uint64_t cache_total = cache_hits + cache_misses;
                 const double   hit_pct     = (cache_total > 0)
@@ -756,8 +756,8 @@ struct ggml_backend_edgetpu_context {
                     "tiles=%llu tile_hits=%llu hw_us=%llu wall_us=%llu "
                     "cache_entries=%zu cache_hits=%llu cache_misses=%llu cache_evictions=%llu cache_hit_rate=%.2f%% "
                     "pool_bytes=%zu pool_count=%zu pool_hits=%llu pool_misses=%llu\n",
-                    ob_context_is_mock(ob_ctx),
-                    ob_context_get_freetile(ob_ctx),
+                    freetpu_context_is_mock(freetpu_ctx),
+                    freetpu_context_get_freetile(freetpu_ctx),
                     static_cast<unsigned long long>(freetile_emits),
                     static_cast<unsigned long long>(freetile_fallbacks),
                     static_cast<unsigned long long>(total_graph_evals),
@@ -795,11 +795,11 @@ struct ggml_backend_edgetpu_context {
                     static_cast<unsigned long long>(pool_misses));
             }
             for (const auto & kv : registered_weight_buffers) {
-                ob_gemm_unregister_immutable_weights(ob_ctx, kv.second.base, kv.second.size);
+                freetpu_gemm_unregister_immutable_weights(freetpu_ctx, kv.second.base, kv.second.size);
             }
             registered_weight_buffers.clear();
-            ob_context_destroy(ob_ctx);
-            ob_ctx = nullptr;
+            freetpu_context_destroy(freetpu_ctx);
+            freetpu_ctx = nullptr;
         }
     }
 };
@@ -877,10 +877,10 @@ static ggml_status ggml_edgetpu_compute_forward_mul_mat(ggml_backend_edgetpu_con
             const char * src1_ptr = static_cast<const char *>(src1->data) + i12 * nb12 + i13 * nb13;
             float *      dst_ptr  = reinterpret_cast<float *>(static_cast<char *>(dst->data) + i12 * nb2 + i13 * nb3);
 
-            ob_invoke_stats_t stats {};
-            ob_status_t st = OB_OK;
+            freetpu_invoke_stats_t stats {};
+            freetpu_status_t st = FREETPU_OK;
 
-            ob_quant_type_t src0_qt = OB_QUANT_Q8_0;
+            freetpu_quant_type_t src0_qt = FREETPU_QUANT_Q8_0;
             if (ggml_type_to_ob_quant(src0->type, &src0_qt)) {
                 const float * a_f32 = nullptr;
                 if (src1->type == GGML_TYPE_F32) {
@@ -898,25 +898,25 @@ static ggml_status ggml_edgetpu_compute_forward_mul_mat(ggml_backend_edgetpu_con
                     return GGML_STATUS_FAILED;
                 }
 
-                if (src0_qt != OB_QUANT_Q8_0) {
+                if (src0_qt != FREETPU_QUANT_Q8_0) {
                     // Native zero-copy raw GGUF quant dispatch (Q4_0, Q4_K, Q6_K, IQ4_NL, IQ4_XS)
-                    // into libopenbuenos O(1) content-hashed ext[2] DMA-BUF LRU (unpacks once on
+                    // into libfreetpu O(1) content-hashed ext[2] DMA-BUF LRU (unpacks once on
                     // cache miss; zero per-token CPU unpack, zero duplicate host RAM).
-                    ob_gemm_f32_quant_job_t job {};
+                    freetpu_gemm_f32_quant_job_t job {};
                     job.b_nk       = src0_ptr;
                     job.c_mn       = dst_ptr;
                     job.n_dim      = N;
-                    job.activation = OB_ACT_NONE;
-                    ob_gemm_f32_quant_job_set_type(&job, src0_qt);
-                    st = ob_gemm_matmul_f32_quant_batch(ctx->ob_ctx, a_f32, M, K, &job, 1u, &stats);
-                    if (st != OB_OK) {
-                        GGML_LOG_ERROR("ggml-edgetpu: ob_gemm_matmul_f32_quant_batch (%s M=%u,K=%u,N=%u) failed: %s (%s)\n",
-                                       ob_quant_type_name(src0_qt), M, K, N,
-                                       ob_status_string(st), ob_context_last_error(ctx->ob_ctx));
+                    job.activation = FREETPU_ACT_NONE;
+                    freetpu_gemm_f32_quant_job_set_type(&job, src0_qt);
+                    st = freetpu_gemm_matmul_f32_quant_batch(ctx->freetpu_ctx, a_f32, M, K, &job, 1u, &stats);
+                    if (st != FREETPU_OK) {
+                        GGML_LOG_ERROR("ggml-edgetpu: freetpu_gemm_matmul_f32_quant_batch (%s M=%u,K=%u,N=%u) failed: %s (%s)\n",
+                                       freetpu_quant_type_name(src0_qt), M, K, N,
+                                       freetpu_status_string(st), freetpu_context_last_error(ctx->freetpu_ctx));
                         return GGML_STATUS_FAILED;
                     }
                 } else if (ctx->env.packed_q8) {
-                    // Per-row packed INT8 path using pre-packed buenos weights + ob_gemm_matmul_int8.
+                    // Per-row packed INT8 path using pre-packed buenos weights + freetpu_gemm_matmul_int8.
                     auto packed = get_or_repack_q8_weight(ctx, src0, src0_ptr, K, N);
                     if (!packed) {
                         return GGML_STATUS_FAILED;
@@ -926,8 +926,8 @@ static ggml_status ggml_edgetpu_compute_forward_mul_mat(ggml_backend_edgetpu_con
                     ctx->c_i32.resize(static_cast<size_t>(M) * N);
 
                     quantize_f32_rows_to_i8(a_f32, M, K, ctx->q_a.data(), ctx->scale_a.data());
-                    st = ob_gemm_matmul_int8(
-                        ctx->ob_ctx,
+                    st = freetpu_gemm_matmul_int8(
+                        ctx->freetpu_ctx,
                         ctx->q_a.data(),
                         packed->weights_i8_nk.data(),
                         nullptr,
@@ -935,9 +935,9 @@ static ggml_status ggml_edgetpu_compute_forward_mul_mat(ggml_backend_edgetpu_con
                         M, K, N,
                         0, 0,
                         &stats);
-                    if (st != OB_OK) {
-                        GGML_LOG_ERROR("ggml-edgetpu: ob_gemm_matmul_int8 (packed Q8_0) failed: %s (%s)\n",
-                                       ob_status_string(st), ob_context_last_error(ctx->ob_ctx));
+                    if (st != FREETPU_OK) {
+                        GGML_LOG_ERROR("ggml-edgetpu: freetpu_gemm_matmul_int8 (packed Q8_0) failed: %s (%s)\n",
+                                       freetpu_status_string(st), freetpu_context_last_error(ctx->freetpu_ctx));
                         return GGML_STATUS_FAILED;
                     }
                     for (uint32_t m = 0; m < M; ++m) {
@@ -949,17 +949,17 @@ static ggml_status ggml_edgetpu_compute_forward_mul_mat(ggml_backend_edgetpu_con
                         }
                     }
                 } else {
-                    // Direct libopenbuenos tiled F32 x Q8_0 path (preserves per-32-element block scales).
-                    st = ob_gemm_matmul_f32_q8_0(
-                        ctx->ob_ctx,
+                    // Direct libfreetpu tiled F32 x Q8_0 path (preserves per-32-element block scales).
+                    st = freetpu_gemm_matmul_f32_q8_0(
+                        ctx->freetpu_ctx,
                         a_f32,
                         src0_ptr,
                         dst_ptr,
                         M, K, N,
                         &stats);
-                    if (st != OB_OK) {
-                        GGML_LOG_ERROR("ggml-edgetpu: ob_gemm_matmul_f32_q8_0(M=%u,K=%u,N=%u) failed: %s (%s)\n",
-                                       M, K, N, ob_status_string(st), ob_context_last_error(ctx->ob_ctx));
+                    if (st != FREETPU_OK) {
+                        GGML_LOG_ERROR("ggml-edgetpu: freetpu_gemm_matmul_f32_q8_0(M=%u,K=%u,N=%u) failed: %s (%s)\n",
+                                       M, K, N, freetpu_status_string(st), freetpu_context_last_error(ctx->freetpu_ctx));
                         return GGML_STATUS_FAILED;
                     }
                 }
@@ -974,8 +974,8 @@ static ggml_status ggml_edgetpu_compute_forward_mul_mat(ggml_backend_edgetpu_con
                 quantize_f32_rows_to_i8(reinterpret_cast<const float *>(src1_ptr), M, K, ctx->q_a.data(), ctx->scale_a.data());
                 quantize_f32_rows_to_i8(reinterpret_cast<const float *>(src0_ptr), N, K, ctx->q_b.data(), ctx->scale_b.data());
 
-                st = ob_gemm_matmul_int8(
-                    ctx->ob_ctx,
+                st = freetpu_gemm_matmul_int8(
+                    ctx->freetpu_ctx,
                     ctx->q_a.data(),
                     ctx->q_b.data(),
                     nullptr,
@@ -983,9 +983,9 @@ static ggml_status ggml_edgetpu_compute_forward_mul_mat(ggml_backend_edgetpu_con
                     M, K, N,
                     0, 0,
                     &stats);
-                if (st != OB_OK) {
-                    GGML_LOG_ERROR("ggml-edgetpu: ob_gemm_matmul_int8(M=%u,K=%u,N=%u) failed: %s (%s)\n",
-                                   M, K, N, ob_status_string(st), ob_context_last_error(ctx->ob_ctx));
+                if (st != FREETPU_OK) {
+                    GGML_LOG_ERROR("ggml-edgetpu: freetpu_gemm_matmul_int8(M=%u,K=%u,N=%u) failed: %s (%s)\n",
+                                   M, K, N, freetpu_status_string(st), freetpu_context_last_error(ctx->freetpu_ctx));
                     return GGML_STATUS_FAILED;
                 }
 
@@ -1008,10 +1008,10 @@ static ggml_status ggml_edgetpu_compute_forward_mul_mat(ggml_backend_edgetpu_con
             merged_flags  |= stats.flags;
 
             ctx->total_slice_calls += 1;
-            if (stats.flags & OB_STAT_FLAG_EMITTER_USED) {
+            if (stats.flags & FREETPU_STAT_FLAG_EMITTER_USED) {
                 ctx->total_emitter_slices += 1;
             }
-            if (stats.flags & OB_STAT_FLAG_CPU_FALLBACK) {
+            if (stats.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) {
                 ctx->total_cpu_fallback_slices += 1;
                 if (!ctx->env.mock_mode && ctx->total_cpu_fallback_slices <= 8) {
                     GGML_LOG_WARN("ggml-edgetpu: CPU fallback triggered on MUL_MAT (%s x %s) M=%u K=%u N=%u (flags=0x%x)\n",
@@ -1536,7 +1536,7 @@ static ggml_status ggml_edgetpu_compute_forward_mul_mat_id(ggml_backend_edgetpu_
     const int64_t  n_expert = ne02;
     const int64_t  n_used   = ids->ne[0];
     const int64_t  n_tokens = ids->ne[1];
-    ob_quant_type_t src0_qt = OB_QUANT_Q8_0;
+    freetpu_quant_type_t src0_qt = FREETPU_QUANT_Q8_0;
     if (!ggml_type_to_ob_quant(src0->type, &src0_qt)) {
         return GGML_STATUS_FAILED;
     }
@@ -1550,7 +1550,7 @@ static ggml_status ggml_edgetpu_compute_forward_mul_mat_id(ggml_backend_edgetpu_
     uint64_t total_slices  = 0;
     uint16_t merged_flags  = 0;
 
-    auto record_stats = [&](const ob_invoke_stats_t & st, uint32_t slices) {
+    auto record_stats = [&](const freetpu_invoke_stats_t & st, uint32_t slices) {
         total_hw_us   += st.hw_execution_us;
         total_wall_us += st.wall_time_us;
         total_tiles   += st.tiles_dispatched;
@@ -1558,10 +1558,10 @@ static ggml_status ggml_edgetpu_compute_forward_mul_mat_id(ggml_backend_edgetpu_
         total_slices  += slices;
         merged_flags  |= st.flags;
         ctx->total_slice_calls += slices;
-        if (st.flags & OB_STAT_FLAG_EMITTER_USED) {
+        if (st.flags & FREETPU_STAT_FLAG_EMITTER_USED) {
             ctx->total_emitter_slices += slices;
         }
-        if (st.flags & OB_STAT_FLAG_CPU_FALLBACK) {
+        if (st.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) {
             ctx->total_cpu_fallback_slices += slices;
             if (!ctx->env.mock_mode && ctx->total_cpu_fallback_slices <= 8) {
                 GGML_LOG_WARN("ggml-edgetpu: CPU fallback in MUL_MAT_ID (%s x %s) K=%u N=%u (flags=0x%x)\n",
@@ -1572,7 +1572,7 @@ static ggml_status ggml_edgetpu_compute_forward_mul_mat_id(ggml_backend_edgetpu_
     };
 
     // Fast path: single token with shared broadcast activation (ne11 == 1) -> batch all active experts
-    // directly into ob_gemm_matmul_f32_quant_batch across the 16-credit async ring (zero gather/scatter).
+    // directly into freetpu_gemm_matmul_f32_quant_batch across the 16-credit async ring (zero gather/scatter).
     if (n_tokens == 1 && ne11 == 1) {
         const float * a_row = nullptr;
         if (src1->type == GGML_TYPE_F32) {
@@ -1586,19 +1586,19 @@ static ggml_status ggml_edgetpu_compute_forward_mul_mat_id(ggml_backend_edgetpu_
         }
 
         constexpr uint32_t MAX_BATCH_JOBS = 16u;
-        ob_gemm_f32_quant_job_t jobs[MAX_BATCH_JOBS];
+        freetpu_gemm_f32_quant_job_t jobs[MAX_BATCH_JOBS];
         uint32_t n_jobs = 0;
 
         auto flush_jobs = [&]() -> ggml_status {
             if (n_jobs == 0) {
                 return GGML_STATUS_SUCCESS;
             }
-            ob_invoke_stats_t bstats {};
-            const ob_status_t st = ob_gemm_matmul_f32_quant_batch(
-                ctx->ob_ctx, a_row, 1u, K, jobs, n_jobs, &bstats);
-            if (st != OB_OK) {
+            freetpu_invoke_stats_t bstats {};
+            const freetpu_status_t st = freetpu_gemm_matmul_f32_quant_batch(
+                ctx->freetpu_ctx, a_row, 1u, K, jobs, n_jobs, &bstats);
+            if (st != FREETPU_OK) {
                 GGML_LOG_ERROR("ggml-edgetpu: MUL_MAT_ID batch(n=%u,K=%u,N=%u) failed: %s\n",
-                               n_jobs, K, N, ob_status_string(st));
+                               n_jobs, K, N, freetpu_status_string(st));
                 return GGML_STATUS_FAILED;
             }
             record_stats(bstats, n_jobs);
@@ -1629,8 +1629,8 @@ static ggml_status ggml_edgetpu_compute_forward_mul_mat_id(ggml_backend_edgetpu_
             jobs[n_jobs].b_nk       = static_cast<const char *>(src0->data) + static_cast<size_t>(expert) * nb02;
             jobs[n_jobs].c_mn       = out_row;
             jobs[n_jobs].n_dim      = N;
-            jobs[n_jobs].activation = OB_ACT_NONE;
-            ob_gemm_f32_quant_job_set_type(&jobs[n_jobs], src0_qt);
+            jobs[n_jobs].activation = FREETPU_ACT_NONE;
+            freetpu_gemm_f32_quant_job_set_type(&jobs[n_jobs], src0_qt);
             n_jobs++;
 
             if (n_jobs == MAX_BATCH_JOBS) {
@@ -1711,18 +1711,18 @@ static ggml_status ggml_edgetpu_compute_forward_mul_mat_id(ggml_backend_edgetpu_
                     float * c_ptr = reinterpret_cast<float *>(
                         static_cast<char *>(dst->data) + ref.id * nb1 + ref.iid1 * nb2);
 
-                    ob_gemm_f32_quant_job_t job {};
+                    freetpu_gemm_f32_quant_job_t job {};
                     job.b_nk       = w_ptr;
                     job.c_mn       = c_ptr;
                     job.n_dim      = N;
-                    job.activation = OB_ACT_NONE;
-                    ob_gemm_f32_quant_job_set_type(&job, src0_qt);
+                    job.activation = FREETPU_ACT_NONE;
+                    freetpu_gemm_f32_quant_job_set_type(&job, src0_qt);
 
-                    ob_invoke_stats_t estats {};
-                    const ob_status_t st = ob_gemm_matmul_f32_quant_batch(ctx->ob_ctx, a_ptr, 1u, K, &job, 1u, &estats);
-                    if (st != OB_OK) {
+                    freetpu_invoke_stats_t estats {};
+                    const freetpu_status_t st = freetpu_gemm_matmul_f32_quant_batch(ctx->freetpu_ctx, a_ptr, 1u, K, &job, 1u, &estats);
+                    if (st != FREETPU_OK) {
                         GGML_LOG_ERROR("ggml-edgetpu: MUL_MAT_ID expert=%lld M=1 K=%u N=%u failed: %s\n",
-                                       static_cast<long long>(e), K, N, ob_status_string(st));
+                                       static_cast<long long>(e), K, N, freetpu_status_string(st));
                         return GGML_STATUS_FAILED;
                     }
                     record_stats(estats, 1u);
@@ -1749,19 +1749,19 @@ static ggml_status ggml_edgetpu_compute_forward_mul_mat_id(ggml_backend_edgetpu_
                         }
                     }
 
-                    ob_gemm_f32_quant_job_t job {};
+                    freetpu_gemm_f32_quant_job_t job {};
                     job.b_nk       = w_ptr;
                     job.c_mn       = ctx->moe_out_f32.data();
                     job.n_dim      = N;
-                    job.activation = OB_ACT_NONE;
-                    ob_gemm_f32_quant_job_set_type(&job, src0_qt);
+                    job.activation = FREETPU_ACT_NONE;
+                    freetpu_gemm_f32_quant_job_set_type(&job, src0_qt);
 
-                    ob_invoke_stats_t estats {};
-                    const ob_status_t st = ob_gemm_matmul_f32_quant_batch(
-                        ctx->ob_ctx, ctx->moe_in_f32.data(), static_cast<uint32_t>(count), K, &job, 1u, &estats);
-                    if (st != OB_OK) {
+                    freetpu_invoke_stats_t estats {};
+                    const freetpu_status_t st = freetpu_gemm_matmul_f32_quant_batch(
+                        ctx->freetpu_ctx, ctx->moe_in_f32.data(), static_cast<uint32_t>(count), K, &job, 1u, &estats);
+                    if (st != FREETPU_OK) {
                         GGML_LOG_ERROR("ggml-edgetpu: MUL_MAT_ID expert=%lld M=%d K=%u N=%u failed: %s\n",
-                                       static_cast<long long>(e), count, K, N, ob_status_string(st));
+                                       static_cast<long long>(e), count, K, N, freetpu_status_string(st));
                         return GGML_STATUS_FAILED;
                     }
                     record_stats(estats, 1u);
@@ -1931,9 +1931,9 @@ struct fused_swiglu_match {
     uint32_t                   K       = 0;
     uint32_t                   H       = 0;
     uint32_t                   N       = 0;
-    ob_quant_type_t            gate_qt = OB_QUANT_Q8_0;
-    ob_quant_type_t            up_qt   = OB_QUANT_Q8_0;
-    ob_quant_type_t            down_qt = OB_QUANT_Q8_0;
+    freetpu_quant_type_t            gate_qt = FREETPU_QUANT_Q8_0;
+    freetpu_quant_type_t            up_qt   = FREETPU_QUANT_Q8_0;
+    freetpu_quant_type_t            down_qt = FREETPU_QUANT_Q8_0;
     int                        end_idx = -1;
 };
 
@@ -2187,9 +2187,9 @@ static bool match_fused_swiglu(const ggml_backend_edgetpu_context * ctx,
         }
     }
 
-    ob_quant_type_t gate_qt = OB_QUANT_Q8_0;
-    ob_quant_type_t up_qt   = OB_QUANT_Q8_0;
-    ob_quant_type_t down_qt = OB_QUANT_Q8_0;
+    freetpu_quant_type_t gate_qt = FREETPU_QUANT_Q8_0;
+    freetpu_quant_type_t up_qt   = FREETPU_QUANT_Q8_0;
+    freetpu_quant_type_t down_qt = FREETPU_QUANT_Q8_0;
     if (!ggml_type_to_ob_quant(gate_mm->src[0]->type, &gate_qt) ||
         !ggml_type_to_ob_quant(up_mm->src[0]->type, &up_qt) ||
         !ggml_type_to_ob_quant(down_mm->src[0]->type, &down_qt)) {
@@ -2231,7 +2231,7 @@ static int try_compute_fused_swiglu(ggml_backend_edgetpu_context * ctx,
         a_ptr = ctx->f32_a.data();
     }
 
-    ob_gemm_swiglu_quant_desc_t sdesc {};
+    freetpu_gemm_swiglu_quant_desc_t sdesc {};
     sdesc.w_gate_hk = m.gate_mm->src[0]->data;
     sdesc.w_up_hk   = m.up_mm->src[0]->data;
     sdesc.w_down_nh = m.down_mm->src[0]->data;
@@ -2239,14 +2239,14 @@ static int try_compute_fused_swiglu(ggml_backend_edgetpu_context * ctx,
     sdesc.k_dim     = m.K;
     sdesc.h_dim     = m.H;
     sdesc.n_dim     = m.N;
-    ob_gemm_swiglu_quant_desc_set_types(&sdesc, m.gate_qt, m.up_qt, m.down_qt);
+    freetpu_gemm_swiglu_quant_desc_set_types(&sdesc, m.gate_qt, m.up_qt, m.down_qt);
 
-    ob_invoke_stats_t sstats {};
-    const ob_status_t sst = ob_gemm_swiglu_f32_quant(
-        ctx->ob_ctx, a_ptr, &sdesc, reinterpret_cast<float *>(m.down_mm->data), &sstats);
-    if (sst != OB_OK) {
-        GGML_LOG_ERROR("ggml-edgetpu: ob_gemm_swiglu_f32_quant(M=%u,K=%u,H=%u,N=%u) failed: %s\n",
-                       m.M, m.K, m.H, m.N, ob_status_string(sst));
+    freetpu_invoke_stats_t sstats {};
+    const freetpu_status_t sst = freetpu_gemm_swiglu_f32_quant(
+        ctx->freetpu_ctx, a_ptr, &sdesc, reinterpret_cast<float *>(m.down_mm->data), &sstats);
+    if (sst != FREETPU_OK) {
+        GGML_LOG_ERROR("ggml-edgetpu: freetpu_gemm_swiglu_f32_quant(M=%u,K=%u,H=%u,N=%u) failed: %s\n",
+                       m.M, m.K, m.H, m.N, freetpu_status_string(sst));
         return -1;
     }
 
@@ -2257,10 +2257,10 @@ static int try_compute_fused_swiglu(ggml_backend_edgetpu_context * ctx,
     ctx->total_tile_cache_hits  += sstats.cache_hits;
     ctx->total_hw_us            += sstats.hw_execution_us;
     ctx->total_wall_us          += sstats.wall_time_us;
-    if (sstats.flags & OB_STAT_FLAG_EMITTER_USED) {
+    if (sstats.flags & FREETPU_STAT_FLAG_EMITTER_USED) {
         ctx->total_emitter_slices += 3;
     }
-    if (sstats.flags & OB_STAT_FLAG_CPU_FALLBACK) {
+    if (sstats.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) {
         ctx->total_cpu_fallback_slices += 3;
         if (!ctx->env.mock_mode && ctx->total_cpu_fallback_slices <= 8) {
             GGML_LOG_WARN("ggml-edgetpu: CPU fallback in fused SwiGLU(M=%u,K=%u,H=%u,N=%u,flags=0x%x)\n",
@@ -2281,7 +2281,7 @@ static inline uint64_t edgetpu_mix64(uint64_t x) {
 
 static uint64_t ensure_weight_buffer_registered(ggml_backend_edgetpu_context * ctx,
                                                 const struct ggml_tensor *     weight_tensor) {
-    if (!ctx || !ctx->ob_ctx || !weight_tensor) {
+    if (!ctx || !ctx->freetpu_ctx || !weight_tensor) {
         return 0;
     }
     const struct ggml_tensor * w_base = unwrap_view_src(weight_tensor);
@@ -2321,7 +2321,7 @@ static uint64_t ensure_weight_buffer_registered(ggml_backend_edgetpu_context * c
         return version;
     }
 
-    if (ob_gemm_register_immutable_weights(ctx->ob_ctx, base, size, version) != OB_OK) {
+    if (freetpu_gemm_register_immutable_weights(ctx->freetpu_ctx, base, size, version) != FREETPU_OK) {
         return 0;
     }
     ctx->registered_weight_buffers[base] = { base, size, version };
@@ -2331,11 +2331,11 @@ static uint64_t ensure_weight_buffer_registered(ggml_backend_edgetpu_context * c
 static void prepack_quant_jobs_once(ggml_backend_edgetpu_context *  ctx,
                                     uint32_t                        m_hint,
                                     uint32_t                        k_dim,
-                                    const ob_gemm_f32_quant_job_t * jobs,
+                                    const freetpu_gemm_f32_quant_job_t * jobs,
                                     const uint64_t *                versions,
                                     uint32_t                        num_jobs,
-                                    ob_prepack_stats_t *            eval_stats) {
-    if (!ctx || !ctx->ob_ctx || !ctx->env.prepack_at_load || !jobs || !versions ||
+                                    freetpu_prepack_stats_t *            eval_stats) {
+    if (!ctx || !ctx->freetpu_ctx || !ctx->env.prepack_at_load || !jobs || !versions ||
         m_hint == 0u || k_dim == 0u || num_jobs == 0u) {
         return;
     }
@@ -2361,8 +2361,8 @@ static void prepack_quant_jobs_once(ggml_backend_edgetpu_context *  ctx,
         ctx->prepacked_group_keys.insert(sig);
     }
 
-    ob_prepack_stats_t pst {};
-    if (ob_gemm_prepack_quant_batch(ctx->ob_ctx, m_hint, k_dim, jobs, num_jobs, &pst) != OB_OK) {
+    freetpu_prepack_stats_t pst {};
+    if (freetpu_gemm_prepack_quant_batch(ctx->freetpu_ctx, m_hint, k_dim, jobs, num_jobs, &pst) != FREETPU_OK) {
         return;
     }
 
@@ -2524,11 +2524,11 @@ static void collect_sibling_mul_mat_group(struct ggml_cgraph * cgraph,
 
 static void prepack_cgraph_weights_once(ggml_backend_edgetpu_context * ctx,
                                         struct ggml_cgraph *           cgraph) {
-    if (!ctx || !ctx->ob_ctx || !cgraph) {
+    if (!ctx || !ctx->freetpu_ctx || !cgraph) {
         return;
     }
 
-    ob_prepack_stats_t eval_stats {};
+    freetpu_prepack_stats_t eval_stats {};
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         struct ggml_tensor * node = cgraph->nodes[i];
         if (!node || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
@@ -2548,25 +2548,25 @@ static void prepack_cgraph_weights_once(ggml_backend_edgetpu_context * ctx,
                     swiglu.M <= 8u;
                 if (ctx->env.prepack_at_load && !is_single_vii_chain) {
                     const uint32_t m_hint = std::min<uint32_t>(swiglu.M, 64u);
-                    ob_gemm_f32_quant_job_t gu_jobs[2] {};
+                    freetpu_gemm_f32_quant_job_t gu_jobs[2] {};
                     gu_jobs[0].b_nk       = swiglu.gate_mm->src[0]->data;
                     gu_jobs[0].n_dim      = swiglu.H;
-                    gu_jobs[0].activation = OB_ACT_NONE;
-                    ob_gemm_f32_quant_job_set_type(&gu_jobs[0], swiglu.gate_qt);
+                    gu_jobs[0].activation = FREETPU_ACT_NONE;
+                    freetpu_gemm_f32_quant_job_set_type(&gu_jobs[0], swiglu.gate_qt);
 
                     gu_jobs[1].b_nk       = swiglu.up_mm->src[0]->data;
                     gu_jobs[1].n_dim      = swiglu.H;
-                    gu_jobs[1].activation = OB_ACT_NONE;
-                    ob_gemm_f32_quant_job_set_type(&gu_jobs[1], swiglu.up_qt);
+                    gu_jobs[1].activation = FREETPU_ACT_NONE;
+                    freetpu_gemm_f32_quant_job_set_type(&gu_jobs[1], swiglu.up_qt);
 
                     const uint64_t gu_vers[2] = { vg, vu };
                     prepack_quant_jobs_once(ctx, m_hint, swiglu.K, gu_jobs, gu_vers, 2u, &eval_stats);
 
-                    ob_gemm_f32_quant_job_t down_job {};
+                    freetpu_gemm_f32_quant_job_t down_job {};
                     down_job.b_nk       = swiglu.down_mm->src[0]->data;
                     down_job.n_dim      = swiglu.N;
-                    down_job.activation = OB_ACT_NONE;
-                    ob_gemm_f32_quant_job_set_type(&down_job, swiglu.down_qt);
+                    down_job.activation = FREETPU_ACT_NONE;
+                    freetpu_gemm_f32_quant_job_set_type(&down_job, swiglu.down_qt);
                     prepack_quant_jobs_once(ctx, m_hint, swiglu.H, &down_job, &vd, 1u, &eval_stats);
                 }
                 i = swiglu.end_idx;
@@ -2577,11 +2577,11 @@ static void prepack_cgraph_weights_once(ggml_backend_edgetpu_context * ctx,
                 sibling_mm_group grp;
                 collect_sibling_mul_mat_group(cgraph, i, &grp);
                 if (grp.n_mm > 1) {
-                    ob_gemm_f32_quant_job_t jobs[sibling_mm_group::MAX_SIBLINGS] {};
+                    freetpu_gemm_f32_quant_job_t jobs[sibling_mm_group::MAX_SIBLINGS] {};
                     uint64_t vers[sibling_mm_group::MAX_SIBLINGS] {};
                     bool types_ok = true;
                     for (int k = 0; k < grp.n_mm; ++k) {
-                        ob_quant_type_t qt = OB_QUANT_Q8_0;
+                        freetpu_quant_type_t qt = FREETPU_QUANT_Q8_0;
                         if (!ggml_type_to_ob_quant(grp.mm_nodes[k]->src[0]->type, &qt)) {
                             types_ok = false;
                             break;
@@ -2589,8 +2589,8 @@ static void prepack_cgraph_weights_once(ggml_backend_edgetpu_context * ctx,
                         vers[k]            = ensure_weight_buffer_registered(ctx, grp.mm_nodes[k]->src[0]);
                         jobs[k].b_nk       = grp.mm_nodes[k]->src[0]->data;
                         jobs[k].n_dim      = static_cast<uint32_t>(grp.mm_nodes[k]->src[0]->ne[1]);
-                        jobs[k].activation = OB_ACT_NONE;
-                        ob_gemm_f32_quant_job_set_type(&jobs[k], qt);
+                        jobs[k].activation = FREETPU_ACT_NONE;
+                        freetpu_gemm_f32_quant_job_set_type(&jobs[k], qt);
                     }
                     if (types_ok && ctx->env.prepack_at_load) {
                         prepack_quant_jobs_once(
@@ -2603,7 +2603,7 @@ static void prepack_cgraph_weights_once(ggml_backend_edgetpu_context * ctx,
 
             const struct ggml_tensor * src0 = node->src[0];
             const struct ggml_tensor * src1 = node->src[1];
-            ob_quant_type_t qt = OB_QUANT_Q8_0;
+            freetpu_quant_type_t qt = FREETPU_QUANT_Q8_0;
             if (src0 && src1 &&
                 ggml_type_to_ob_quant(src0->type, &qt) &&
                 (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_Q8_0) &&
@@ -2615,13 +2615,13 @@ static void prepack_cgraph_weights_once(ggml_backend_edgetpu_context * ctx,
                     const uint32_t N = static_cast<uint32_t>(src0->ne[1]);
                     for (int64_t i03 = 0; i03 < src0->ne[3]; ++i03) {
                         for (int64_t i02 = 0; i02 < src0->ne[2]; ++i02) {
-                            ob_gemm_f32_quant_job_t job {};
+                            freetpu_gemm_f32_quant_job_t job {};
                             job.b_nk       = static_cast<const char *>(src0->data) +
                                              static_cast<size_t>(i02) * src0->nb[2] +
                                              static_cast<size_t>(i03) * src0->nb[3];
                             job.n_dim      = N;
-                            job.activation = OB_ACT_NONE;
-                            ob_gemm_f32_quant_job_set_type(&job, qt);
+                            job.activation = FREETPU_ACT_NONE;
+                            freetpu_gemm_f32_quant_job_set_type(&job, qt);
                             prepack_quant_jobs_once(ctx, M, K, &job, &ver, 1u, &eval_stats);
                         }
                     }
@@ -2661,7 +2661,7 @@ static ggml_status ggml_backend_edgetpu_graph_compute(ggml_backend_t backend, st
         switch (node->op) {
             case GGML_OP_MUL_MAT: {
                 // First check for whole-block SwiGLU FFN: gate + up -> SiLU * up -> down
-                // (chains in-SRAM on Tensor G5 via ob_gemm_swiglu_f32_quant with zero DRAM spill).
+                // (chains in-SRAM on Tensor G5 via freetpu_gemm_swiglu_f32_quant with zero DRAM spill).
                 {
                     int swiglu_end = -1;
                     const int swiglu_rc = try_compute_fused_swiglu(ctx, cgraph, i, &swiglu_end);
@@ -2676,7 +2676,7 @@ static ggml_status ggml_backend_edgetpu_graph_compute(ggml_backend_t backend, st
 
                 // Collect sibling Q/K/V or gate/up MUL_MATs sharing the same input activation src1,
                 // deferring intervening post-MUL_MAT 1D bias ADDs and post-Q/K ROPEs so ALL 3 [Q, K, V]
-                // and [gate, up] hit ob_gemm_matmul_f32_quant_batch as single batched calls.
+                // and [gate, up] hit freetpu_gemm_matmul_f32_quant_batch as single batched calls.
                 // Exact byte-range hazard tracking + scratch-buffer commit preserves exact sequential
                 // semantics even when ggml-alloc reuses a dead Q buffer for V or K.
                 if (ctx->env.batch_siblings && !ctx->env.packed_q8 && is_batchable_sibling_mul_mat(node, nullptr)) {
@@ -2696,9 +2696,9 @@ static ggml_status ggml_backend_edgetpu_graph_compute(ggml_backend_t backend, st
                             ctx->sibling_scratch.resize(grp.total_scratch_elems);
                         }
 
-                        ob_gemm_f32_quant_job_t jobs[sibling_mm_group::MAX_SIBLINGS];
+                        freetpu_gemm_f32_quant_job_t jobs[sibling_mm_group::MAX_SIBLINGS];
                         for (int k = 0; k < grp.n_mm; ++k) {
-                            ob_quant_type_t qt = OB_QUANT_Q8_0;
+                            freetpu_quant_type_t qt = FREETPU_QUANT_Q8_0;
                             if (!ggml_type_to_ob_quant(grp.mm_nodes[k]->src[0]->type, &qt)) {
                                 return GGML_STATUS_FAILED;
                             }
@@ -2708,21 +2708,21 @@ static ggml_status ggml_backend_edgetpu_graph_compute(ggml_backend_t backend, st
                                                      ? (ctx->sibling_scratch.data() + grp.mm_scratch_offs[k])
                                                      : reinterpret_cast<float *>(grp.mm_nodes[k]->data);
                             jobs[k].n_dim      = static_cast<uint32_t>(grp.mm_nodes[k]->src[0]->ne[1]);
-                            jobs[k].activation = OB_ACT_NONE;
-                            ob_gemm_f32_quant_job_set_type(&jobs[k], qt);
+                            jobs[k].activation = FREETPU_ACT_NONE;
+                            freetpu_gemm_f32_quant_job_set_type(&jobs[k], qt);
                         }
 
-                        ob_invoke_stats_t bstats {};
-                        const ob_status_t bst = ob_gemm_matmul_f32_quant_batch(
-                            ctx->ob_ctx,
+                        freetpu_invoke_stats_t bstats {};
+                        const freetpu_status_t bst = freetpu_gemm_matmul_f32_quant_batch(
+                            ctx->freetpu_ctx,
                             reinterpret_cast<const float *>(grp.shared_x->data),
                             grp.M, grp.K,
                             jobs,
                             static_cast<uint32_t>(grp.n_mm),
                             &bstats);
-                        if (bst != OB_OK) {
-                            GGML_LOG_ERROR("ggml-edgetpu: ob_gemm_matmul_f32_quant_batch(n=%d,M=%u,K=%u) failed: %s (%s)\n",
-                                           grp.n_mm, grp.M, grp.K, ob_status_string(bst), ob_context_last_error(ctx->ob_ctx));
+                        if (bst != FREETPU_OK) {
+                            GGML_LOG_ERROR("ggml-edgetpu: freetpu_gemm_matmul_f32_quant_batch(n=%d,M=%u,K=%u) failed: %s (%s)\n",
+                                           grp.n_mm, grp.M, grp.K, freetpu_status_string(bst), freetpu_context_last_error(ctx->freetpu_ctx));
                             return GGML_STATUS_FAILED;
                         }
 
@@ -2732,10 +2732,10 @@ static ggml_status ggml_backend_edgetpu_graph_compute(ggml_backend_t backend, st
                         ctx->total_tile_cache_hits  += bstats.cache_hits;
                         ctx->total_hw_us            += bstats.hw_execution_us;
                         ctx->total_wall_us          += bstats.wall_time_us;
-                        if (bstats.flags & OB_STAT_FLAG_EMITTER_USED) {
+                        if (bstats.flags & FREETPU_STAT_FLAG_EMITTER_USED) {
                             ctx->total_emitter_slices += static_cast<uint64_t>(grp.n_mm);
                         }
-                        if (bstats.flags & OB_STAT_FLAG_CPU_FALLBACK) {
+                        if (bstats.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) {
                             ctx->total_cpu_fallback_slices += static_cast<uint64_t>(grp.n_mm);
                             if (!ctx->env.mock_mode && ctx->total_cpu_fallback_slices <= 8) {
                                 GGML_LOG_WARN("ggml-edgetpu: CPU fallback in sibling batch(n=%d,M=%u,K=%u,flags=0x%x)\n",
@@ -3241,7 +3241,7 @@ static bool ggml_backend_edgetpu_device_supports_op(ggml_backend_dev_t dev, cons
             if (!b0_ok || !b1_ok) {
                 return false;
             }
-            // Enforce OPENBUENOS_EDGETPU_GLU_MAX_M unconditionally during op support checks
+            // Enforce FREETPU_EDGETPU_GLU_MAX_M unconditionally during op support checks
             // (supports_op cannot observe downstream down-projection format to guarantee whole-block fusion).
             const int64_t glu_max_m = g_hot_env.glu_max_m.load(std::memory_order_relaxed);
             if (glu_max_m <= 0 || ggml_nrows(op) > glu_max_m) {
@@ -3412,43 +3412,43 @@ ggml_backend_t ggml_backend_edgetpu_init(void) {
     const edgetpu_env_config env = load_env_config();
     g_hot_env.store(env);
 
-    ob_config_t ob_cfg = ob_config_default();
-    ob_cfg.mock_mode             = env.mock_mode ? 1 : 0;
-    ob_cfg.graph_cache_capacity  = env.cache_cap;
-    ob_cfg.buffer_pool_max_bytes = env.pool_max_bytes;
+    freetpu_config_t freetpu_cfg = freetpu_config_default();
+    freetpu_cfg.mock_mode             = env.mock_mode ? 1 : 0;
+    freetpu_cfg.graph_cache_capacity  = env.cache_cap;
+    freetpu_cfg.buffer_pool_max_bytes = env.pool_max_bytes;
     if (env.core_power_state != 0u) {
-        ob_cfg.core_power_state = env.core_power_state;
+        freetpu_cfg.core_power_state = env.core_power_state;
     }
     if (env.mem_power_state != 0u) {
-        ob_cfg.mem_power_state = env.mem_power_state;
+        freetpu_cfg.mem_power_state = env.mem_power_state;
     }
     if (env.qos_class != 0u) {
-        ob_cfg.qos_class = env.qos_class;
+        freetpu_cfg.qos_class = env.qos_class;
     }
     if (env.cluster_id != 0u) {
-        ob_cfg.cluster_id = env.cluster_id;
+        freetpu_cfg.cluster_id = env.cluster_id;
     }
     if (env.has_priority) {
-        ob_cfg.priority = env.priority;
+        freetpu_cfg.priority = env.priority;
     }
     if (env.has_perf_mode) {
-        ob_cfg.perf_mode = env.perf_mode;
+        freetpu_cfg.perf_mode = env.perf_mode;
     }
 
-    ob_context_t * ob_ctx = nullptr;
-    ob_status_t st = ob_context_create(&ob_cfg, &ob_ctx);
-    if (st != OB_OK || !ob_ctx) {
-        GGML_LOG_ERROR("ggml-edgetpu: ob_context_create(mock_mode=%d, cache_cap=%u, pool_bytes=%u) failed: %s\n",
-                       ob_cfg.mock_mode, ob_cfg.graph_cache_capacity, ob_cfg.buffer_pool_max_bytes,
-                       ob_status_string(st));
+    freetpu_context_t * freetpu_ctx = nullptr;
+    freetpu_status_t st = freetpu_context_create(&freetpu_cfg, &freetpu_ctx);
+    if (st != FREETPU_OK || !freetpu_ctx) {
+        GGML_LOG_ERROR("ggml-edgetpu: freetpu_context_create(mock_mode=%d, cache_cap=%u, pool_bytes=%u) failed: %s\n",
+                       freetpu_cfg.mock_mode, freetpu_cfg.graph_cache_capacity, freetpu_cfg.buffer_pool_max_bytes,
+                       freetpu_status_string(st));
         return nullptr;
     }
 
     if (env.has_freetile) {
-        st = ob_context_set_freetile(ob_ctx, env.freetile ? 1 : 0);
-        if (st != OB_OK) {
-            GGML_LOG_WARN("ggml-edgetpu: ob_context_set_freetile(%d) failed (%s): %s; using legacy emitter\n",
-                          env.freetile ? 1 : 0, ob_status_string(st), ob_context_last_error(ob_ctx));
+        st = freetpu_context_set_freetile(freetpu_ctx, env.freetile ? 1 : 0);
+        if (st != FREETPU_OK) {
+            GGML_LOG_WARN("ggml-edgetpu: freetpu_context_set_freetile(%d) failed (%s): %s; using legacy emitter\n",
+                          env.freetile ? 1 : 0, freetpu_status_string(st), freetpu_context_last_error(freetpu_ctx));
         }
     }
 
@@ -3457,14 +3457,14 @@ ggml_backend_t ggml_backend_edgetpu_init(void) {
                                    : nullptr;
     bool emitter_ok = false;
     if (!env.mock_mode) {
-        st = ob_gemm_register_builtin_emitter(ob_ctx, interp_path);
-        if (st != OB_OK) {
-            GGML_LOG_ERROR("ggml-edgetpu: ob_gemm_register_builtin_emitter('%s') failed (%s): %s\n",
+        st = freetpu_gemm_register_builtin_emitter(freetpu_ctx, interp_path);
+        if (st != FREETPU_OK) {
+            GGML_LOG_ERROR("ggml-edgetpu: freetpu_gemm_register_builtin_emitter('%s') failed (%s): %s\n",
                            interp_path ? interp_path : "<auto>",
-                           ob_status_string(st), ob_context_last_error(ob_ctx));
+                           freetpu_status_string(st), freetpu_context_last_error(freetpu_ctx));
             GGML_LOG_ERROR("ggml-edgetpu: refusing silent CPU fallback in hardware mode (mock_mode=0); "
-                           "ensure dive_interp_rv64.bin exists or set OPENBUENOS_DIVE_INTERP_PATH / OPENBUENOS_MOCK=1\n");
-            ob_context_destroy(ob_ctx);
+                           "ensure dive_interp_rv64.bin exists or set FREETPU_DIVE_INTERP_PATH / FREETPU_MOCK=1\n");
+            freetpu_context_destroy(freetpu_ctx);
             return nullptr;
         }
         emitter_ok = true;
@@ -3474,17 +3474,17 @@ ggml_backend_t ggml_backend_edgetpu_init(void) {
         const uint32_t tm = env.tile_max_m > 0u ? env.tile_max_m : 16u;
         const uint32_t tk = env.tile_max_k > 0u ? env.tile_max_k : 512u;
         const uint32_t tn = env.tile_max_n > 0u ? env.tile_max_n : 128u;
-        st = ob_gemm_set_tile_limits(ob_ctx, tm, tk, tn);
-        if (st != OB_OK) {
-            GGML_LOG_ERROR("ggml-edgetpu: ob_gemm_set_tile_limits(%u, %u, %u) failed: %s\n",
-                           tm, tk, tn, ob_status_string(st));
-            ob_context_destroy(ob_ctx);
+        st = freetpu_gemm_set_tile_limits(freetpu_ctx, tm, tk, tn);
+        if (st != FREETPU_OK) {
+            GGML_LOG_ERROR("ggml-edgetpu: freetpu_gemm_set_tile_limits(%u, %u, %u) failed: %s\n",
+                           tm, tk, tn, freetpu_status_string(st));
+            freetpu_context_destroy(freetpu_ctx);
             return nullptr;
         }
     }
 
     auto * ctx = new ggml_backend_edgetpu_context();
-    ctx->ob_ctx = ob_ctx;
+    ctx->freetpu_ctx = freetpu_ctx;
     ctx->env    = env;
 
     if (env.verbose > 0) {
@@ -3492,20 +3492,20 @@ ggml_backend_t ggml_backend_edgetpu_init(void) {
             "ggml-edgetpu: initialized Pixel Tensor G5 (buenos_a0) "
             "[mock=%d, emitter=%d, freetile=%d, interp=%s, credits=%u, cache_cap=%u, pool_mb=%u, "
             "tile_limits=(%u,%u,%u), pwr=(perf=%u,core=0x%02x,mem=0x%02x,qos=0x%02x,prio=%u), "
-            "batch_siblings=%d, prepack=%d, mmid=%d, mmid_max_mb=%llu, max_m=%llu, max_n=%llu, min_tile_dim=%llu, min_elements=%llu, packed_q8=%d, libopenbuenos=%d]\n",
-            ob_context_is_mock(ob_ctx),
+            "batch_siblings=%d, prepack=%d, mmid=%d, mmid_max_mb=%llu, max_m=%llu, max_n=%llu, min_tile_dim=%llu, min_elements=%llu, packed_q8=%d, libfreetpu=%d]\n",
+            freetpu_context_is_mock(freetpu_ctx),
             emitter_ok ? 1 : 0,
-            ob_context_get_freetile(ob_ctx),
+            freetpu_context_get_freetile(freetpu_ctx),
             env.mock_mode ? "(mock)" : (interp_path ? interp_path : "<auto>"),
-            ob_context_credit_size(ob_ctx),
+            freetpu_context_credit_size(freetpu_ctx),
             env.cache_cap,
             env.pool_max_bytes / (1024u * 1024u),
             env.tile_max_m, env.tile_max_k, env.tile_max_n,
-            static_cast<unsigned>(ob_cfg.perf_mode),
-            static_cast<unsigned>(ob_cfg.core_power_state),
-            static_cast<unsigned>(ob_cfg.mem_power_state),
-            static_cast<unsigned>(ob_cfg.qos_class),
-            static_cast<unsigned>(ob_cfg.priority),
+            static_cast<unsigned>(freetpu_cfg.perf_mode),
+            static_cast<unsigned>(freetpu_cfg.core_power_state),
+            static_cast<unsigned>(freetpu_cfg.mem_power_state),
+            static_cast<unsigned>(freetpu_cfg.qos_class),
+            static_cast<unsigned>(freetpu_cfg.priority),
             env.batch_siblings ? 1 : 0,
             env.prepack_at_load ? 1 : 0,
             env.mul_mat_id_mode,
@@ -3515,7 +3515,7 @@ ggml_backend_t ggml_backend_edgetpu_init(void) {
             static_cast<unsigned long long>(env.min_tile_dim),
             static_cast<unsigned long long>(env.min_elements),
             env.packed_q8 ? 1 : 0,
-            GGML_EDGETPU_LINKED_LIBOPENBUENOS);
+            GGML_EDGETPU_LINKED_LIBFREETPU);
     }
 
     ggml_backend_t backend = new ggml_backend {
@@ -3536,7 +3536,7 @@ bool ggml_backend_edgetpu_is_mock(ggml_backend_t backend) {
         return true;
     }
     const auto * ctx = static_cast<const ggml_backend_edgetpu_context *>(backend->context);
-    return ctx && ctx->ob_ctx ? (ob_context_is_mock(ctx->ob_ctx) != 0) : true;
+    return ctx && ctx->freetpu_ctx ? (freetpu_context_is_mock(ctx->freetpu_ctx) != 0) : true;
 }
 
 ggml_backend_reg_t ggml_backend_edgetpu_reg(void) {

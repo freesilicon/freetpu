@@ -3,7 +3,7 @@
  * FreeTile Digital Twin (freetile-twin) — C11 / C++17 Public API
  *
  * Deterministic offline schedule scorer, SRAM budget verifier, .dgc0 wire
- * integrity checker, 0x640 minimax spline validator, and libopenbuenos
+ * integrity checker, 0x640 minimax spline validator, and libfreetpu
  * mock_mode=1 numerical parity oracle for Pixel 10 (buenos-a0) and
  * Pixel 11 (malibu).
  *
@@ -131,7 +131,7 @@ typedef struct ft_twin_request {
 
   /* SwiGLU options */
   int                     swiglu_11chunk; /* 1 = 11-chunk in-SRAM chained INT8 SwiGLU */
-  uint32_t                quant_type;     /* ob_quant_type_t (0..5) for quantized SwiGLU */
+  uint32_t                quant_type;     /* freetpu_quant_type_t (0..5) for quantized SwiGLU */
 
   /* FlashAttention options */
   ft_twin_fa_phase_t      fa_phase;
@@ -228,7 +228,7 @@ typedef struct ft_twin_result {
   ft_twin_diagnostic_t diagnostics[FT_TWIN_MAX_DIAGNOSTICS];
 } ft_twin_result_t;
 
-/* Opaque reusable session holding a warm mock_mode=1 libopenbuenos context */
+/* Opaque reusable session holding a warm mock_mode=1 libfreetpu context */
 typedef struct ft_twin_session ft_twin_session_t;
 
 /* Default-initialized request */

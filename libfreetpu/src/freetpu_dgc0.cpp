@@ -1,4 +1,4 @@
-#include "ob_internal.h"
+#include "freetpu_internal.h"
 
 #include <cstring>
 
@@ -164,11 +164,11 @@ size_t darwinn_dtype_bytes(uint8_t dtype) {
 
 }  // namespace
 
-ob_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
+freetpu_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
                               ParsedDgc0* out, std::string* err) {
   if (!data || !out || size < 16u || std::memcmp(data + 4, "DGC0", 4) != 0) {
     if (err) *err = "Buffer is not a valid DGC0 container";
-    return OB_ERR_BAD_DGC0;
+    return FREETPU_ERR_BAD_DGC0;
   }
 
   *out = ParsedDgc0{};
@@ -176,13 +176,13 @@ ob_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
   uint32_t dgc_root = 0;
   if (!dgc.read(0, &dgc_root) || dgc_root >= size) {
     if (err) *err = "Invalid DGC0 root offset";
-    return OB_ERR_BAD_DGC0;
+    return FREETPU_ERR_BAD_DGC0;
   }
 
   std::vector<size_t> ext_tables;
   if (!dgc.uoffset_vector_field(dgc_root, 7, &ext_tables) || ext_tables.size() < 2u) {
     if (err) *err = "Missing DGC0 external_buffers (< 2 entries)";
-    return OB_ERR_BAD_DGC0;
+    return FREETPU_ERR_BAD_DGC0;
   }
 
   auto read_ext = [&](size_t idx, Dgc0Slice* s) -> bool {
@@ -194,12 +194,12 @@ ob_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
   };
   if (!read_ext(0, &out->ext_dive_vm_ir) || !read_ext(1, &out->ext_dive_image)) {
     if (err) *err = "Out-of-bounds DGC0 external buffer ext[0]/ext[1]";
-    return OB_ERR_BAD_DGC0;
+    return FREETPU_ERR_BAD_DGC0;
   }
   if (ext_tables.size() >= 3u) {
     if (!read_ext(2, &out->ext_params)) {
       if (err) *err = "Out-of-bounds DGC0 external buffer ext[2]";
-      return OB_ERR_BAD_DGC0;
+      return FREETPU_ERR_BAD_DGC0;
     }
     out->has_params = true;
   }
@@ -208,13 +208,13 @@ ob_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
   if (!dgc.byte_vector_field(dgc_root, 0, &dws) || dws.size < 16u ||
       std::memcmp(dws.data + 4, "DWS0", 4) != 0) {
     if (err) *err = "Missing or invalid nested Package DWS0 in DGC0 slot 0";
-    return OB_ERR_BAD_DGC0;
+    return FREETPU_ERR_BAD_DGC0;
   }
 
   uint32_t pkg_root = 0;
   if (!dws.read(0, &pkg_root) || pkg_root >= dws.size) {
     if (err) *err = "Invalid DWS0 root offset";
-    return OB_ERR_BAD_DGC0;
+    return FREETPU_ERR_BAD_DGC0;
   }
 
   out->compiler_cl = dws.field_u32(pkg_root, 10, 0);
@@ -225,7 +225,7 @@ ob_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
   std::vector<size_t> subgraphs;
   if (!dws.uoffset_vector_field(pkg_root, 3, &subgraphs) || subgraphs.empty()) {
     if (err) *err = "No SubGraphs in DWS0";
-    return OB_ERR_BAD_DGC0;
+    return FREETPU_ERR_BAD_DGC0;
   }
   size_t sg = subgraphs[0];
   out->subgraph_flag_18 = dws.field_u8(sg, 18, 0);
@@ -236,14 +236,14 @@ ob_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
       (tensors_st == FbView::FieldStatus::Present && !dws.uoffset_vector_field(sg, 0, &tensors))) {
     out->dive_scratch_size = 0u;
     if (err) *err = "Corrupt DGC0 SubGraph tensors vector";
-    return OB_ERR_BAD_DGC0;
+    return FREETPU_ERR_BAD_DGC0;
   }
   for (size_t tp : tensors) {
     uint8_t storage = 0u;
     if (!dws.read_field_checked(tp, 5, uint8_t{0}, &storage)) {
       out->dive_scratch_size = 0u;
       if (err) *err = "Corrupt DGC0 tensor storage field";
-      return OB_ERR_BAD_DGC0;
+      return FREETPU_ERR_BAD_DGC0;
     }
     if (storage == 3u) {  // SCRATCHPAD
       std::vector<int32_t> dims;
@@ -252,13 +252,13 @@ ob_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
           (dims_st == FbView::FieldStatus::Present && !dws.i32_vector_field(tp, 0, &dims))) {
         out->dive_scratch_size = 0u;
         if (err) *err = "Corrupt or oversized DGC0 scratchpad dimensions";
-        return OB_ERR_BAD_DGC0;
+        return FREETPU_ERR_BAD_DGC0;
       }
       uint8_t dt = 2u;
       if (!dws.read_field_checked(tp, 1, uint8_t{2}, &dt)) {
         out->dive_scratch_size = 0u;
         if (err) *err = "Corrupt DGC0 scratchpad dtype field";
-        return OB_ERR_BAD_DGC0;
+        return FREETPU_ERR_BAD_DGC0;
       }
       // litebuf_vii_register_model.dive_scratch_size_bytes is uint32_t; enforce
       // strict < UINT32_MAX so registration never narrows or wraps.
@@ -277,7 +277,7 @@ ob_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
       if (scratch_overflow) {
         out->dive_scratch_size = 0u;
         if (err) *err = "DGC0 scratchpad dimension product overflows";
-        return OB_ERR_OVERFLOW;
+        return FREETPU_ERR_OVERFLOW;
       }
       if (bytes > out->dive_scratch_size) out->dive_scratch_size = bytes;
     }
@@ -286,7 +286,7 @@ ob_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
   std::vector<size_t> ops;
   if (!dws.uoffset_vector_field(sg, 3, &ops) || ops.empty()) {
     if (err) *err = "No operations in SubGraph[0]";
-    return OB_ERR_BAD_DGC0;
+    return FREETPU_ERR_BAD_DGC0;
   }
 
   size_t op_call = 0;
@@ -302,23 +302,23 @@ ob_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
   }
   if (!found_call) {
     if (err) *err = "No OpExecutableCall (detail_type=2) in SubGraph[0]";
-    return OB_ERR_BAD_DGC0;
+    return FREETPU_ERR_BAD_DGC0;
   }
 
   FbView mexec{};
   if (!dws.byte_vector_field(op_call, 0, &mexec) || mexec.size < 8u) {
     if (err) *err = "Missing nested MultiExecutable in OpExecutableCall";
-    return OB_ERR_BAD_DGC0;
+    return FREETPU_ERR_BAD_DGC0;
   }
   uint32_t me_root = 0;
   if (!mexec.read(0, &me_root) || me_root >= mexec.size) {
     if (err) *err = "Invalid MultiExecutable root offset";
-    return OB_ERR_BAD_DGC0;
+    return FREETPU_ERR_BAD_DGC0;
   }
   std::vector<size_t> execs;
   if (!mexec.uoffset_vector_field(me_root, 1, &execs) || execs.empty()) {
     if (err) *err = "No Executables in MultiExecutable";
-    return OB_ERR_BAD_DGC0;
+    return FREETPU_ERR_BAD_DGC0;
   }
   size_t ex = execs[0];
 
@@ -337,12 +337,12 @@ ob_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
 
   if (out->input_sizes.empty() || out->output_sizes.empty()) {
     if (err) *err = "Executable missing input or output descriptor";
-    return OB_ERR_BAD_DGC0;
+    return FREETPU_ERR_BAD_DGC0;
   }
-  if (out->input_sizes.size() > OB_MAX_GRAPH_IO ||
-      out->output_sizes.size() > OB_MAX_GRAPH_IO) {
-    if (err) *err = "Executable exceeds OB_MAX_GRAPH_IO";
-    return OB_ERR_BAD_DGC0;
+  if (out->input_sizes.size() > FREETPU_MAX_GRAPH_IO ||
+      out->output_sizes.size() > FREETPU_MAX_GRAPH_IO) {
+    if (err) *err = "Executable exceeds FREETPU_MAX_GRAPH_IO";
+    return FREETPU_ERR_BAD_DGC0;
   }
 
   out->exec_field_14 = mexec.field_u32(ex, 14, 0);
@@ -353,19 +353,19 @@ ob_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
 
   uint32_t hw_cluster = mexec.field_u32(ex, 8, LITEBUF_DEFAULT_CLUSTER_ID);
   out->cluster_id = static_cast<uint8_t>(hw_cluster & 0xffu);
-  return OB_OK;
+  return FREETPU_OK;
 }
 
 void fill_dgc0_info(const ParsedDgc0& parsed, uint32_t model_handle,
-                    bool cache_hit, ob_dgc0_info_t* out) {
+                    bool cache_hit, freetpu_dgc0_info_t* out) {
   if (!out) return;
   std::memset(out, 0, sizeof(*out));
   out->num_inputs = static_cast<uint32_t>(parsed.input_sizes.size());
   out->num_outputs = static_cast<uint32_t>(parsed.output_sizes.size());
-  for (uint32_t i = 0; i < out->num_inputs && i < OB_MAX_GRAPH_IO; ++i) {
+  for (uint32_t i = 0; i < out->num_inputs && i < FREETPU_MAX_GRAPH_IO; ++i) {
     out->input_sizes[i] = parsed.input_sizes[i];
   }
-  for (uint32_t i = 0; i < out->num_outputs && i < OB_MAX_GRAPH_IO; ++i) {
+  for (uint32_t i = 0; i < out->num_outputs && i < FREETPU_MAX_GRAPH_IO; ++i) {
     out->output_sizes[i] = parsed.output_sizes[i];
   }
   out->dive_scratch_size = parsed.dive_scratch_size;
@@ -383,17 +383,17 @@ void fill_dgc0_info(const ParsedDgc0& parsed, uint32_t model_handle,
 
 extern "C" {
 
-ob_status_t ob_dgc0_inspect(const void* dgc0_bytes,
+freetpu_status_t freetpu_dgc0_inspect(const void* dgc0_bytes,
                             size_t dgc0_size,
-                            ob_dgc0_info_t* out_info) {
-  if (!dgc0_bytes || dgc0_size == 0 || !out_info) return OB_ERR_INVALID_ARG;
+                            freetpu_dgc0_info_t* out_info) {
+  if (!dgc0_bytes || dgc0_size == 0 || !out_info) return FREETPU_ERR_INVALID_ARG;
   ob::ParsedDgc0 parsed;
   std::string err;
-  ob_status_t st = ob::parse_dgc0_buffer(
+  freetpu_status_t st = ob::parse_dgc0_buffer(
       static_cast<const uint8_t*>(dgc0_bytes), dgc0_size, &parsed, &err);
-  if (st != OB_OK) return st;
+  if (st != FREETPU_OK) return st;
   ob::fill_dgc0_info(parsed, 0u, false, out_info);
-  return OB_OK;
+  return FREETPU_OK;
 }
 
 }  // extern "C"
