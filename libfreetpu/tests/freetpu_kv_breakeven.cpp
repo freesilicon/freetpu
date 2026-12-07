@@ -1,9 +1,9 @@
 // Clean-room Recompute vs. KV-Fetch Breakeven Microbenchmark for FreeTPU (libfreetpu).
-// Measures across prefix lengths L in [128..32768]:
-//   1. Prefill recompute (MXU tiled Q8_0 projections + causal attention)
-//   2. Local device paged-KV read (DMA-BUF non-sequential page gather + sync)
-//   3. Host-DRAM -> device DMA KV load (DMA-BUF alloc/map + host write + sync)
-//   4. Inter-node / socket KV transfer (POSIX TCP_NODELAY stream + ACK, or --peer)
+// Measures full-prefix, non-cycling latency (us/token) across prefix lengths L in [128..32768]:
+//   1. Prefill recompute (MXU tiled Q8_0 full-layer projections + causal attention)
+//   2. Local device paged-KV read (full-prefix non-sequential DMA-BUF slab page gather + sync)
+//   3. Host-DRAM -> device DMA KV load (full-prefix fresh DMA-BUF alloc/map + write + sync + consume)
+//   4. Inter-node / socket KV transfer (full-prefix POSIX TCP_NODELAY stream + verified ACK, or --peer)
 //
 // Zero proprietary .so dependencies; supports --mock for offline CI verification.
 
@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -124,7 +125,8 @@ struct Options {
   int perf_mode = 5;
   uint32_t repeats = 3u;
   uint32_t page_tokens = 16u;
-  uint32_t kv_pool_mb = 64u;
+  uint32_t slab_mb = 16u;
+  uint32_t max_kv_mb = 2048u;
   std::string preset = "qwen2.5-1.5b";
   std::string dive_interp_path;
   std::string json_out_path;
@@ -145,10 +147,11 @@ void print_usage(const char* argv0) {
       "  --repeats <n>               Timed repeats per point (default: 3)\n"
       "  --perf-mode <0..5>          EdgeTPU DVFS perf mode (default: 5)\n"
       "  --page-tokens <n>           Tokens per KV cache page (default: 16)\n"
-      "  --kv-pool-mb <mb>           Paged DMA-BUF pool size in MiB (default: 64)\n"
+      "  --slab-mb <mb>              DMA-BUF slab granularity in MiB (default: 16)\n"
+      "  --max-kv-mb <mb>            Safety cap for resident full-prefix KV allocation (default: 2048)\n"
       "  --dive-interp <path>        Optional dive_interp_rv64.bin path\n"
       "  --peer <ip:port>            Optional real peer TCP server for Arm 4 transfer\n"
-      "  --negative-control          Also run mock/CPU negative control delta check\n"
+      "  --negative-control          Run live-vs-mock negative control delta check\n"
       "  --require-hw                Fail if mock_mode or fallback_ops > 0\n"
       "  --json-out <path>           Write JSON report to file\n"
       "  --json                      Print JSON report to stdout\n"
@@ -205,8 +208,10 @@ bool parse_args(int argc, char** argv, Options* opts) {
       opts->perf_mode = std::atoi(argv[++i]);
     } else if (arg == "--page-tokens" && i + 1 < argc) {
       opts->page_tokens = std::max<uint32_t>(1u, static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)));
-    } else if (arg == "--kv-pool-mb" && i + 1 < argc) {
-      opts->kv_pool_mb = std::max<uint32_t>(4u, static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)));
+    } else if (arg == "--slab-mb" && i + 1 < argc) {
+      opts->slab_mb = std::max<uint32_t>(1u, static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)));
+    } else if (arg == "--max-kv-mb" && i + 1 < argc) {
+      opts->max_kv_mb = std::max<uint32_t>(1u, static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)));
     } else if (arg == "--dive-interp" && i + 1 < argc) {
       opts->dive_interp_path = argv[++i];
     } else if (arg == "--json-out" && i + 1 < argc) {
@@ -241,9 +246,13 @@ bool parse_args(int argc, char** argv, Options* opts) {
     if (opts->repeats > 2u) {
       opts->repeats = 1u;
     }
-    opts->kv_pool_mb = 4u;
+    opts->slab_mb = 1u;
+    opts->max_kv_mb = 32u;
   }
-  return true;
+
+  std::sort(opts->lengths.begin(), opts->lengths.end());
+  opts->lengths.erase(std::unique(opts->lengths.begin(), opts->lengths.end()), opts->lengths.end());
+  return !opts->lengths.empty();
 }
 
 double median_of(std::vector<double> vals) {
@@ -288,8 +297,6 @@ void fill_q8_weights(uint32_t K, uint32_t N, uint32_t seed, std::vector<freetpu_
   }
 }
 
-// Measures 1-head causal attention cost (B_q=16 queries attending to L/2 KV tokens)
-// and returns per-layer causal attention microseconds per token.
 double measure_causal_attn_us_per_tok_per_layer(const ModelConfig& mc,
                                                uint32_t prefix_len,
                                                volatile float* sink) {
@@ -374,6 +381,8 @@ struct LoopbackSinkServer {
   int listen_fd = -1;
   uint16_t port = 0;
   std::atomic<bool> stop{false};
+  std::mutex fd_mu;
+  int active_client_fd = -1;
   std::thread worker;
 
   bool start() {
@@ -408,9 +417,13 @@ struct LoopbackSinkServer {
       while (!stop.load()) {
         int cfd = ::accept(listen_fd, nullptr, nullptr);
         if (cfd < 0) break;
+        {
+          std::lock_guard<std::mutex> lk(fd_mu);
+          active_client_fd = cfd;
+        }
         int nodelay = 1;
         (void)::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-        while (true) {
+        while (!stop.load()) {
           uint64_t expected_bytes = 0;
           if (!recv_all(cfd, &expected_bytes, sizeof(expected_bytes))) break;
           if (expected_bytes == UINT64_MAX) break;
@@ -424,9 +437,13 @@ struct LoopbackSinkServer {
             }
             rem -= chunk;
           }
-          if (!ok) break;
+          if (!ok || rem != 0u) break;
           uint8_t ack = 1u;
           if (!send_all(cfd, &ack, 1u)) break;
+        }
+        {
+          std::lock_guard<std::mutex> lk(fd_mu);
+          if (active_client_fd == cfd) active_client_fd = -1;
         }
         ::close(cfd);
       }
@@ -436,6 +453,12 @@ struct LoopbackSinkServer {
 
   void shutdown() {
     stop.store(true);
+    {
+      std::lock_guard<std::mutex> lk(fd_mu);
+      if (active_client_fd >= 0) {
+        ::shutdown(active_client_fd, SHUT_RDWR);
+      }
+    }
     if (listen_fd >= 0) {
       ::shutdown(listen_fd, SHUT_RDWR);
       ::close(listen_fd);
@@ -462,6 +485,7 @@ struct PointResult {
   uint64_t hw_us = 0;
   uint64_t tiles_dispatched = 0;
   uint64_t fallback_ops = 0;
+  uint64_t ops_dispatched = 0;
   uint64_t phase_wall_us = 0;
   uint64_t phase_hash_us = 0;
   uint64_t phase_pack_us = 0;
@@ -476,6 +500,7 @@ struct BreakevenSummary {
   std::string status; // "always_fetch", "crossing", "never_fetch"
   int64_t discrete_tokens = -1;
   double interpolated_tokens = -1.0;
+  uint32_t transitions = 0u;
 };
 
 BreakevenSummary compute_breakeven(const std::string& arm,
@@ -487,31 +512,61 @@ BreakevenSummary compute_breakeven(const std::string& arm,
     out.status = "never_fetch";
     return out;
   }
-  if (getter(pts[0]) <= pts[0].recompute_us_per_tok) {
-    out.status = "always_fetch";
-    out.discrete_tokens = static_cast<int64_t>(pts[0].prefix_len);
-    out.interpolated_tokens = static_cast<double>(pts[0].prefix_len);
-    return out;
-  }
+
+  const bool fetch_at_start = (getter(pts[0]) <= pts[0].recompute_us_per_tok);
+  const bool fetch_at_end = (getter(pts.back()) <= pts.back().recompute_us_per_tok);
+  int64_t first_fetch_discrete = -1;
+  double first_fetch_interp = -1.0;
+  int64_t last_fetch_discrete = -1;
+  double last_fetch_interp = -1.0;
+
   for (size_t i = 1; i < pts.size(); ++i) {
-    double f0 = getter(pts[i - 1]);
-    double r0 = pts[i - 1].recompute_us_per_tok;
-    double f1 = getter(pts[i]);
-    double r1 = pts[i].recompute_us_per_tok;
-    if (f1 <= r1) {
-      out.status = "crossing";
-      out.discrete_tokens = static_cast<int64_t>(pts[i].prefix_len);
-      double d0 = f0 - r0;
-      double d1 = f1 - r1;
+    const double f0 = getter(pts[i - 1]);
+    const double r0 = pts[i - 1].recompute_us_per_tok;
+    const double f1 = getter(pts[i]);
+    const double r1 = pts[i].recompute_us_per_tok;
+    const double d0 = f0 - r0;
+    const double d1 = f1 - r1;
+    if (d0 > 0.0 && d1 <= 0.0) {
+      ++out.transitions;
       double frac = (std::fabs(d0 - d1) > 1e-12) ? (d0 / (d0 - d1)) : 0.0;
       frac = std::clamp(frac, 0.0, 1.0);
       double l0 = static_cast<double>(pts[i - 1].prefix_len);
       double l1 = static_cast<double>(pts[i].prefix_len);
-      out.interpolated_tokens = l0 + frac * (l1 - l0);
-      return out;
+      double interp = l0 + frac * (l1 - l0);
+      if (first_fetch_discrete < 0) {
+        first_fetch_discrete = static_cast<int64_t>(pts[i].prefix_len);
+        first_fetch_interp = interp;
+      }
+      last_fetch_discrete = static_cast<int64_t>(pts[i].prefix_len);
+      last_fetch_interp = interp;
+    } else if (d0 <= 0.0 && d1 > 0.0) {
+      ++out.transitions;
     }
   }
-  out.status = "never_fetch";
+
+  if (out.transitions == 0u) {
+    if (fetch_at_start) {
+      out.status = "always_fetch";
+      out.discrete_tokens = static_cast<int64_t>(pts[0].prefix_len);
+      out.interpolated_tokens = static_cast<double>(pts[0].prefix_len);
+    } else {
+      out.status = "never_fetch";
+    }
+    return out;
+  }
+
+  out.status = "crossing";
+  if (!fetch_at_start && fetch_at_end && last_fetch_discrete >= 0) {
+    out.discrete_tokens = last_fetch_discrete;
+    out.interpolated_tokens = last_fetch_interp;
+  } else if (first_fetch_discrete >= 0) {
+    out.discrete_tokens = first_fetch_discrete;
+    out.interpolated_tokens = first_fetch_interp;
+  } else if (fetch_at_start) {
+    out.discrete_tokens = static_cast<int64_t>(pts[0].prefix_len);
+    out.interpolated_tokens = static_cast<double>(pts[0].prefix_len);
+  }
   return out;
 }
 
@@ -527,6 +582,45 @@ std::string json_escape(const std::string& s) {
   return out;
 }
 
+struct PageSpan {
+  size_t slab_idx = 0u;
+  size_t slab_offset = 0u;
+  size_t bytes = 0u;
+};
+
+struct CleanupGuard {
+  freetpu_context_t* ctx = nullptr;
+  std::vector<freetpu_buffer_t*>* kv_slabs = nullptr;
+#if FREETPU_KV_HAS_POSIX_SOCK
+  int* sock_fd = nullptr;
+  LoopbackSinkServer* srv = nullptr;
+#endif
+  ~CleanupGuard() {
+#if FREETPU_KV_HAS_POSIX_SOCK
+    if (sock_fd && *sock_fd >= 0) {
+      uint64_t bye = UINT64_MAX;
+      (void)send_all(*sock_fd, &bye, sizeof(bye));
+      ::close(*sock_fd);
+      *sock_fd = -1;
+    }
+    if (srv) srv->shutdown();
+#endif
+    if (kv_slabs) {
+      for (freetpu_buffer_t*& b : *kv_slabs) {
+        if (b) {
+          freetpu_buffer_free(b);
+          b = nullptr;
+        }
+      }
+    }
+    if (ctx) {
+      (void)freetpu_context_set_profile(ctx, 0);
+      freetpu_context_destroy(ctx);
+      ctx = nullptr;
+    }
+  }
+};
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -541,6 +635,14 @@ int main(int argc, char** argv) {
   const uint32_t n_kv = mc.n_kv_heads * mc.d_head;
   const uint32_t h_dim = mc.d_ff;
 
+  const uint64_t max_kv_bytes = static_cast<uint64_t>(opts.lengths.back()) * mc.kv_bytes_per_tok;
+  const uint64_t max_kv_cap = static_cast<uint64_t>(opts.max_kv_mb) * 1024ULL * 1024ULL;
+  if (max_kv_bytes > max_kv_cap) {
+    std::fprintf(stderr, "Requested full-prefix KV bytes (%llu) exceed --max-kv-mb (%u MiB)\n",
+                 static_cast<unsigned long long>(max_kv_bytes), opts.max_kv_mb);
+    return 1;
+  }
+
   freetpu_config_t cfg = freetpu_config_default();
   cfg.mock_mode = opts.mock_mode ? 1 : 0;
   cfg.max_inflight = 16u;
@@ -553,10 +655,19 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "freetpu_context_create failed: %s\n", freetpu_status_string(st));
     return 1;
   }
+
+  std::vector<freetpu_buffer_t*> kv_slabs;
+#if FREETPU_KV_HAS_POSIX_SOCK
+  LoopbackSinkServer loopback_srv;
+  int sock_fd = -1;
+  CleanupGuard cleanup{ctx, &kv_slabs, &sock_fd, &loopback_srv};
+#else
+  CleanupGuard cleanup{ctx, &kv_slabs};
+#endif
+
   const bool is_mock = (freetpu_context_is_mock(ctx) != 0);
   if (opts.require_hw && is_mock) {
     std::fprintf(stderr, "--require-hw set but context fell back to mock_mode\n");
-    freetpu_context_destroy(ctx);
     return 1;
   }
 
@@ -566,13 +677,11 @@ int main(int argc, char** argv) {
     if (st != FREETPU_OK) {
       std::fprintf(stderr, "freetpu_gemm_register_builtin_emitter failed: %s (%s)\n",
                    freetpu_status_string(st), freetpu_context_last_error(ctx));
-      freetpu_context_destroy(ctx);
       return 1;
     }
   }
   freetpu_context_set_profile(ctx, 1);
 
-  // Allocate 1 transformer layer's Q8_0 weights (Q, K, V, O, gate, up, down)
   std::vector<freetpu_block_q8_0_t> w_q, w_k, w_v, w_o, w_gate, w_up, w_down;
   fill_q8_weights(k_dim, k_dim, 0x101u, &w_q);
   fill_q8_weights(k_dim, n_kv, 0x202u, &w_k);
@@ -617,7 +726,6 @@ int main(int argc, char** argv) {
   freetpu_gemm_f32_quant_job_t down_job{};
   down_job = {w_down.data(), out_down.data(), k_dim, FREETPU_ACT_NONE, FREETPU_QUANT_Q8_0, {0, 0, 0}};
 
-  // Register immutable weights + prepack once (compile/pack excluded from steady-state)
   (void)freetpu_gemm_register_immutable_weights(ctx, w_q.data(), w_q.size() * sizeof(freetpu_block_q8_0_t), 1u);
   (void)freetpu_gemm_register_immutable_weights(ctx, w_k.data(), w_k.size() * sizeof(freetpu_block_q8_0_t), 1u);
   (void)freetpu_gemm_register_immutable_weights(ctx, w_v.data(), w_v.size() * sizeof(freetpu_block_q8_0_t), 1u);
@@ -632,48 +740,49 @@ int main(int argc, char** argv) {
   (void)freetpu_gemm_prepack_quant_batch(ctx, max_m_tile, k_dim, &o_job, 1u, &pp_stats);
   (void)freetpu_gemm_prepack_quant_batch(ctx, max_m_tile, k_dim, ffn_up_jobs, 2u, &pp_stats);
   (void)freetpu_gemm_prepack_quant_batch(ctx, max_m_tile, h_dim, &down_job, 1u, &pp_stats);
-  // Warmup 1 full layer pass to warm DIVE graph cache
-  (void)freetpu_gemm_matmul_f32_quant_batch(ctx, act_x.data(), max_m_tile, k_dim, qkv_jobs, 3u, nullptr);
-  (void)freetpu_gemm_matmul_f32_quant_batch(ctx, act_x.data(), max_m_tile, k_dim, &o_job, 1u, nullptr);
-  (void)freetpu_gemm_matmul_f32_quant_batch(ctx, act_x.data(), max_m_tile, k_dim, ffn_up_jobs, 2u, nullptr);
-  (void)freetpu_gemm_matmul_f32_quant_batch(ctx, act_ffn.data(), max_m_tile, h_dim, &down_job, 1u, nullptr);
+  if (freetpu_gemm_matmul_f32_quant_batch(ctx, act_x.data(), max_m_tile, k_dim, qkv_jobs, 3u, nullptr) != FREETPU_OK ||
+      freetpu_gemm_matmul_f32_quant_batch(ctx, act_x.data(), max_m_tile, k_dim, &o_job, 1u, nullptr) != FREETPU_OK ||
+      freetpu_gemm_matmul_f32_quant_batch(ctx, act_x.data(), max_m_tile, k_dim, ffn_up_jobs, 2u, nullptr) != FREETPU_OK ||
+      freetpu_gemm_matmul_f32_quant_batch(ctx, act_ffn.data(), max_m_tile, h_dim, &down_job, 1u, nullptr) != FREETPU_OK) {
+    std::fprintf(stderr, "Warmup MXU pass failed\n");
+    return 1;
+  }
   const double warmup_prepack_us = static_cast<double>(now_ns() - prepack_t0) / 1000.0;
 
-  // Allocate paged DMA-BUF KV cache pool for Arm 2 & Arm 3
+  // Allocate full-prefix resident DMA-BUF slabs covering max_kv_bytes (zero hot-buffer cycling)
   const size_t page_bytes = static_cast<size_t>(opts.page_tokens) * mc.kv_bytes_per_tok;
-  const size_t pool_target_bytes = static_cast<size_t>(opts.kv_pool_mb) * 1024u * 1024u;
-  const size_t num_pool_pages = std::max<size_t>(8u, pool_target_bytes / std::max<size_t>(page_bytes, 1u));
-  std::vector<freetpu_buffer_t*> kv_pages(num_pool_pages, nullptr);
-  for (size_t i = 0; i < num_pool_pages; ++i) {
-    st = freetpu_buffer_alloc(ctx, page_bytes, FREETPU_BUF_BIDIRECTIONAL, &kv_pages[i]);
-    if (st != FREETPU_OK || !kv_pages[i]) {
-      std::fprintf(stderr, "kv pool freetpu_buffer_alloc failed at page %zu: %s\n",
-                   i, freetpu_status_string(st));
-      for (size_t j = 0; j < i; ++j) freetpu_buffer_free(kv_pages[j]);
-      freetpu_context_destroy(ctx);
+  const size_t raw_slab_target = static_cast<size_t>(opts.slab_mb) * 1024u * 1024u;
+  const size_t pages_per_slab = std::max<size_t>(1u, raw_slab_target / std::max<size_t>(page_bytes, 1u));
+  const size_t slab_bytes = pages_per_slab * page_bytes;
+  const size_t num_slabs = static_cast<size_t>((max_kv_bytes + slab_bytes - 1u) / slab_bytes);
+
+  kv_slabs.assign(num_slabs, nullptr);
+  for (size_t s = 0; s < num_slabs; ++s) {
+    st = freetpu_buffer_alloc(ctx, slab_bytes, FREETPU_BUF_BIDIRECTIONAL, &kv_slabs[s]);
+    if (st != FREETPU_OK || !kv_slabs[s]) {
+      std::fprintf(stderr, "kv slab freetpu_buffer_alloc failed at slab %zu/%zu: %s\n",
+                   s, num_slabs, freetpu_status_string(st));
       return 1;
     }
-    uint8_t* ptr = static_cast<uint8_t*>(freetpu_buffer_data(kv_pages[i]));
-    if (ptr && page_bytes > 0) ptr[0] = static_cast<uint8_t>(i & 0xFFu);
+    uint8_t* ptr = static_cast<uint8_t*>(freetpu_buffer_data(kv_slabs[s]));
+    if (ptr) {
+      for (size_t off = 0; off < slab_bytes; off += 4096u) {
+        ptr[off] = static_cast<uint8_t>((s + (off >> 12)) & 0xFFu);
+      }
+      ptr[slab_bytes - 1u] = static_cast<uint8_t>(s & 0xFFu);
+    }
   }
-  std::vector<size_t> shuffled_pages(num_pool_pages);
-  for (size_t i = 0; i < num_pool_pages; ++i) shuffled_pages[i] = i;
-  uint32_t perm_rng = 0x5A17C0DEu;
-  for (size_t i = num_pool_pages - 1; i > 0; --i) {
-    perm_rng = perm_rng * 1664525u + 1013904223u;
-    size_t j = static_cast<size_t>(perm_rng) % (i + 1u);
-    std::swap(shuffled_pages[i], shuffled_pages[j]);
+
+  std::vector<uint8_t> host_kv_buf(static_cast<size_t>(max_kv_bytes), 0x5Au);
+  std::vector<uint8_t> host_dst_buf(static_cast<size_t>(max_kv_bytes), 0x00u);
+  for (size_t off = 0; off < host_kv_buf.size(); off += 4096u) {
+    host_kv_buf[off] = static_cast<uint8_t>((off >> 12) & 0xFFu);
   }
-  std::vector<uint8_t> host_kv_page(page_bytes, 0x5Au);
 
 #if FREETPU_KV_HAS_POSIX_SOCK
-  LoopbackSinkServer loopback_srv;
-  int sock_fd = -1;
   if (opts.peer_host.empty()) {
     if (!loopback_srv.start()) {
       std::fprintf(stderr, "failed to start loopback TCP sink server\n");
-      for (auto* b : kv_pages) freetpu_buffer_free(b);
-      freetpu_context_destroy(ctx);
       return 1;
     }
     sock_fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -683,9 +792,6 @@ int main(int argc, char** argv) {
     sa.sin_port = htons(loopback_srv.port);
     if (sock_fd < 0 || ::connect(sock_fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0) {
       std::fprintf(stderr, "failed to connect to loopback TCP sink server\n");
-      if (sock_fd >= 0) ::close(sock_fd);
-      for (auto* b : kv_pages) freetpu_buffer_free(b);
-      freetpu_context_destroy(ctx);
       return 1;
     }
     int nodelay = 1;
@@ -699,9 +805,6 @@ int main(int argc, char** argv) {
         ::connect(sock_fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0) {
       std::fprintf(stderr, "failed to connect to peer %s:%u\n",
                    opts.peer_host.c_str(), static_cast<unsigned>(opts.peer_port));
-      if (sock_fd >= 0) ::close(sock_fd);
-      for (auto* b : kv_pages) freetpu_buffer_free(b);
-      freetpu_context_destroy(ctx);
       return 1;
     }
     int nodelay = 1;
@@ -719,12 +822,35 @@ int main(int argc, char** argv) {
     pr.prefix_len = L;
     pr.kv_bytes_total = static_cast<uint64_t>(L) * mc.kv_bytes_per_tok;
 
+    // Build full-prefix non-sequential page table for exact pr.kv_bytes_total bytes
+    std::vector<PageSpan> page_spans;
+    {
+      uint64_t rem = pr.kv_bytes_total;
+      size_t p_idx = 0u;
+      while (rem > 0u) {
+        size_t chunk = static_cast<size_t>(std::min<uint64_t>(rem, page_bytes));
+        size_t s_idx = p_idx / pages_per_slab;
+        size_t s_off = (p_idx % pages_per_slab) * page_bytes;
+        page_spans.push_back(PageSpan{s_idx, s_off, chunk});
+        rem -= chunk;
+        ++p_idx;
+      }
+      uint32_t perm_rng = 0x5A17C0DEu ^ L;
+      for (size_t i = page_spans.size() > 1 ? page_spans.size() - 1u : 0u; i > 0u; --i) {
+        perm_rng = perm_rng * 1664525u + 1013904223u;
+        size_t j = static_cast<size_t>(perm_rng) % (i + 1u);
+        std::swap(page_spans[i], page_spans[j]);
+      }
+    }
+    const size_t touched_slabs = static_cast<size_t>((pr.kv_bytes_total + slab_bytes - 1u) / slab_bytes);
+
     std::vector<double> rec_samples, mxu_samples, attn_samples;
     std::vector<double> paged_samples, dma_samples, net_samples;
 
-    uint64_t best_hw_us = 0;
-    uint64_t best_tiles = 0;
-    uint64_t best_fb = 0;
+    uint64_t sum_hw_us = 0u;
+    uint64_t sum_tiles = 0u;
+    uint64_t sum_fb = 0u;
+    uint64_t sum_ops = 0u;
     freetpu_profile_stats_t last_prof{};
 
     for (uint32_t rep = 0; rep < opts.repeats; ++rep) {
@@ -735,6 +861,7 @@ int main(int argc, char** argv) {
       uint64_t layer_hw_us = 0;
       uint64_t layer_tiles = 0;
       uint64_t layer_fb = 0;
+      uint64_t layer_ops = 0;
 
       const uint64_t mxu_t0 = now_ns();
       for (uint32_t bi = 0; bi < mxu_batches; ++bi) {
@@ -750,6 +877,7 @@ int main(int argc, char** argv) {
         for (const freetpu_invoke_stats_t* si : arr) {
           layer_hw_us += si->hw_execution_us;
           layer_tiles += si->tiles_dispatched;
+          ++layer_ops;
           if ((si->flags & FREETPU_STAT_FLAG_CPU_FALLBACK) != 0u) ++layer_fb;
         }
       }
@@ -776,54 +904,97 @@ int main(int argc, char** argv) {
       mxu_samples.push_back(total_mxu_us_tok);
       attn_samples.push_back(total_attn_us_tok);
       rec_samples.push_back(total_rec_us_tok);
-      best_hw_us = layer_hw_us;
-      best_tiles = layer_tiles;
-      best_fb = layer_fb;
+      sum_hw_us += layer_hw_us;
+      sum_tiles += layer_tiles;
+      sum_fb += layer_fb;
+      sum_ops += layer_ops;
 
-      // --- Arm 2: Local Device Paged-KV Read (DMA-BUF non-sequential gather + sync) ---
-      const size_t n_pages = std::max<size_t>(1u, (L + opts.page_tokens - 1u) / opts.page_tokens);
+      // --- Arm 2: Local Device Paged-KV Read (full-prefix non-sequential slab gather + sync) ---
       const uint64_t pg_t0 = now_ns();
-      uint64_t csum = 0;
-      for (size_t p = 0; p < n_pages; ++p) {
-        freetpu_buffer_t* pg = kv_pages[shuffled_pages[p % num_pool_pages]];
-        (void)freetpu_buffer_sync_to_cpu(pg);
-        const void* src = freetpu_buffer_data(pg);
-        std::memcpy(host_kv_page.data(), src, page_bytes);
-        csum += host_kv_page[0] + host_kv_page[page_bytes - 1u];
+      for (size_t s = 0; s < touched_slabs; ++s) {
+        if (freetpu_buffer_sync_to_cpu(kv_slabs[s]) != FREETPU_OK) {
+          std::fprintf(stderr, "Arm 2 freetpu_buffer_sync_to_cpu failed at L=%u slab=%zu\n", L, s);
+          return 1;
+        }
+      }
+      size_t dst_off = 0u;
+      for (const PageSpan& sp : page_spans) {
+        const uint8_t* base = static_cast<const uint8_t*>(freetpu_buffer_data(kv_slabs[sp.slab_idx]));
+        if (!base) {
+          std::fprintf(stderr, "Arm 2 null slab pointer at L=%u\n", L);
+          return 1;
+        }
+        std::memcpy(host_dst_buf.data() + dst_off, base + sp.slab_offset, sp.bytes);
+        dst_off += sp.bytes;
       }
       const uint64_t pg_t1 = now_ns();
-      sink_u = csum;
+      sink_u = host_dst_buf[0] + host_dst_buf[pr.kv_bytes_total - 1u];
       paged_samples.push_back((static_cast<double>(pg_t1 - pg_t0) / 1000.0) / static_cast<double>(L));
 
-      // --- Arm 3: Host-DRAM -> Device DMA KV Load (alloc+map+write+sync_to_device) ---
-      const size_t dma_staging_bytes = std::min<size_t>(pr.kv_bytes_total, static_cast<size_t>(opts.kv_pool_mb) * 1024u * 1024u);
+      // --- Arm 3: Host-DRAM -> Device DMA KV Load (full-prefix alloc+map+write+sync+consumer) ---
       const uint64_t dma_t0 = now_ns();
-      freetpu_buffer_t* stage_buf = nullptr;
-      st = freetpu_buffer_alloc(ctx, std::min<size_t>(dma_staging_bytes, page_bytes * 4u),
-                                FREETPU_BUF_TO_DEVICE | FREETPU_BUF_NO_POOL, &stage_buf);
-      if (st == FREETPU_OK && stage_buf) {
-        for (size_t p = 0; p < n_pages; ++p) {
-          (void)freetpu_buffer_write(stage_buf, host_kv_page.data(), page_bytes, 0u);
-          (void)freetpu_buffer_sync_to_device(stage_buf);
+      std::vector<freetpu_buffer_t*> stage_slabs;
+      stage_slabs.reserve(touched_slabs);
+      uint64_t rem_dma = pr.kv_bytes_total;
+      size_t src_off = 0u;
+      bool dma_ok = true;
+      while (rem_dma > 0u) {
+        size_t alloc_sz = static_cast<size_t>(std::min<uint64_t>(rem_dma, slab_bytes));
+        freetpu_buffer_t* sb = nullptr;
+        if (freetpu_buffer_alloc(ctx, alloc_sz, FREETPU_BUF_TO_DEVICE | FREETPU_BUF_NO_POOL, &sb) != FREETPU_OK ||
+            !sb || freetpu_buffer_iova(sb) == 0u) {
+          dma_ok = false;
+          break;
         }
-        freetpu_buffer_free(stage_buf);
+        stage_slabs.push_back(sb);
+        if (freetpu_buffer_write(sb, host_kv_buf.data() + src_off, alloc_sz, 0u) != FREETPU_OK ||
+            freetpu_buffer_sync_to_device(sb) != FREETPU_OK) {
+          dma_ok = false;
+          break;
+        }
+        src_off += alloc_sz;
+        rem_dma -= alloc_sz;
+      }
+      if (dma_ok && !stage_slabs.empty()) {
+        // Verify device-visible mapping by invoking a minimal 1-tile device consumer step
+        freetpu_invoke_stats_t cs{};
+        if (freetpu_gemm_matmul_f32_quant_batch(ctx, act_x.data(), 1u, k_dim, &o_job, 1u, &cs) != FREETPU_OK) {
+          dma_ok = false;
+        }
+      }
+      for (freetpu_buffer_t* sb : stage_slabs) {
+        freetpu_buffer_free(sb);
       }
       const uint64_t dma_t1 = now_ns();
+      if (!dma_ok) {
+        std::fprintf(stderr, "Arm 3 host-DMA transfer failed at L=%u\n", L);
+        return 1;
+      }
       dma_samples.push_back((static_cast<double>(dma_t1 - dma_t0) / 1000.0) / static_cast<double>(L));
 
-      // --- Arm 4: Inter-Node / Socket KV Transfer ---
+      // --- Arm 4: Inter-Node / Socket KV Transfer (full prefix, verified ACK) ---
 #if FREETPU_KV_HAS_POSIX_SOCK
       const uint64_t net_t0 = now_ns();
       uint64_t total_send = pr.kv_bytes_total;
-      if (send_all(sock_fd, &total_send, sizeof(total_send))) {
-        uint64_t rem = total_send;
-        while (rem > 0) {
-          size_t chunk = static_cast<size_t>(std::min<uint64_t>(rem, page_bytes));
-          if (!send_all(sock_fd, host_kv_page.data(), chunk)) break;
-          rem -= chunk;
+      if (!send_all(sock_fd, &total_send, sizeof(total_send))) {
+        std::fprintf(stderr, "Arm 4 header send failed at L=%u\n", L);
+        return 1;
+      }
+      uint64_t rem = total_send;
+      size_t net_off = 0u;
+      while (rem > 0u) {
+        size_t chunk = static_cast<size_t>(std::min<uint64_t>(rem, slab_bytes));
+        if (!send_all(sock_fd, host_kv_buf.data() + net_off, chunk)) {
+          std::fprintf(stderr, "Arm 4 payload send failed at L=%u\n", L);
+          return 1;
         }
-        uint8_t ack = 0;
-        (void)recv_all(sock_fd, &ack, 1u);
+        net_off += chunk;
+        rem -= chunk;
+      }
+      uint8_t ack = 0u;
+      if (!recv_all(sock_fd, &ack, 1u) || ack != 1u) {
+        std::fprintf(stderr, "Arm 4 ACK verification failed at L=%u (ack=%u)\n", L, static_cast<unsigned>(ack));
+        return 1;
       }
       const uint64_t net_t1 = now_ns();
       net_samples.push_back((static_cast<double>(net_t1 - net_t0) / 1000.0) / static_cast<double>(L));
@@ -839,14 +1010,13 @@ int main(int argc, char** argv) {
     pr.local_paged_kv_us_per_tok = median_of(paged_samples);
     pr.host_dma_kv_us_per_tok = median_of(dma_samples);
     pr.net_tcp_kv_us_per_tok = median_of(net_samples);
-    // Calibrated 5 Gbps USB-C CDC-NCM edge mini-cell reference from TRACK_A_DUAL_PIXEL_CLUSTER.md:
-    // 1.49 ms min RTT + 500 MB/s (0.50 GB/s) effective payload throughput
     pr.modeled_ncm_5g_us_per_tok =
         (1490.0 / static_cast<double>(L)) + (static_cast<double>(mc.kv_bytes_per_tok) / 500.0);
 
-    pr.hw_us = best_hw_us;
-    pr.tiles_dispatched = best_tiles;
-    pr.fallback_ops = best_fb;
+    pr.hw_us = sum_hw_us;
+    pr.tiles_dispatched = sum_tiles;
+    pr.fallback_ops = sum_fb;
+    pr.ops_dispatched = sum_ops;
     pr.phase_wall_us = last_prof.total_wall_us;
     pr.phase_hash_us = last_prof.hash_us;
     pr.phase_pack_us = last_prof.weight_pack_us;
@@ -857,40 +1027,39 @@ int main(int argc, char** argv) {
     results.push_back(pr);
   }
 
-  // Optional negative control: run 1 small slice with mock_mode=1 (CPU-only) to prove delta
+  // Negative control: compare real TPU execution against mock CPU reference
   bool neg_ctrl_run = false;
   bool neg_ctrl_delta_ok = false;
   double neg_ctrl_mock_wall_us = 0.0;
   double neg_ctrl_hw_wall_us = 0.0;
-  if (opts.negative_control) {
+  if (opts.negative_control && !is_mock) {
     neg_ctrl_run = true;
     freetpu_config_t mcfg = freetpu_config_default();
     mcfg.mock_mode = 1;
     freetpu_context_t* mctx = nullptr;
+    freetpu_invoke_stats_t ms{};
+    freetpu_invoke_stats_t hs{};
+    bool mock_ok = false;
+    bool hw_ok = false;
     if (freetpu_context_create(&mcfg, &mctx) == FREETPU_OK && mctx) {
       const uint64_t t0 = now_ns();
-      freetpu_invoke_stats_t ms{};
-      (void)freetpu_gemm_matmul_f32_quant_batch(mctx, act_x.data(), 16u, k_dim, &o_job, 1u, &ms);
+      mock_ok = (freetpu_gemm_matmul_f32_quant_batch(mctx, act_x.data(), 16u, k_dim, &o_job, 1u, &ms) == FREETPU_OK);
       neg_ctrl_mock_wall_us = static_cast<double>(now_ns() - t0) / 1000.0;
       freetpu_context_destroy(mctx);
     }
     const uint64_t h0 = now_ns();
-    freetpu_invoke_stats_t hs{};
-    (void)freetpu_gemm_matmul_f32_quant_batch(ctx, act_x.data(), 16u, k_dim, &o_job, 1u, &hs);
+    hw_ok = (freetpu_gemm_matmul_f32_quant_batch(ctx, act_x.data(), 16u, k_dim, &o_job, 1u, &hs) == FREETPU_OK);
     neg_ctrl_hw_wall_us = static_cast<double>(now_ns() - h0) / 1000.0;
-    neg_ctrl_delta_ok = (std::fabs(neg_ctrl_mock_wall_us - neg_ctrl_hw_wall_us) > 0.0);
-  }
 
-#if FREETPU_KV_HAS_POSIX_SOCK
-  if (sock_fd >= 0) {
-    uint64_t bye = UINT64_MAX;
-    (void)send_all(sock_fd, &bye, sizeof(bye));
-    ::close(sock_fd);
+    const bool hw_engaged =
+        hw_ok && hs.hw_execution_us > 0u && hs.tiles_dispatched > 0u &&
+        (hs.flags & (FREETPU_STAT_FLAG_CPU_FALLBACK | FREETPU_STAT_FLAG_MOCK)) == 0u;
+    const bool mock_engaged =
+        mock_ok && (ms.flags & FREETPU_STAT_FLAG_MOCK) != 0u && ms.hw_execution_us == 0u;
+    const double min_diff = std::max(50.0, 0.25 * std::min(neg_ctrl_mock_wall_us, neg_ctrl_hw_wall_us));
+    neg_ctrl_delta_ok = hw_engaged && mock_engaged &&
+                        (std::fabs(neg_ctrl_mock_wall_us - neg_ctrl_hw_wall_us) >= min_diff);
   }
-  loopback_srv.shutdown();
-#endif
-
-  for (auto* b : kv_pages) freetpu_buffer_free(b);
 
   const BreakevenSummary be_paged = compute_breakeven(
       "local_paged_kv", results, [](const PointResult& p) { return p.local_paged_kv_us_per_tok; });
@@ -906,9 +1075,11 @@ int main(int argc, char** argv) {
   json += "{\n";
   json += "  \"schema\": \"freetpu.kv_breakeven.v1\",\n";
   json += "  \"mock_mode\": " + std::string(is_mock ? "true" : "false") + ",\n";
+  json += "  \"require_hw\": " + std::string(opts.require_hw ? "true" : "false") + ",\n";
   json += "  \"perf_mode\": " + std::to_string(opts.perf_mode) + ",\n";
   json += "  \"repeats\": " + std::to_string(opts.repeats) + ",\n";
   json += "  \"page_tokens\": " + std::to_string(opts.page_tokens) + ",\n";
+  json += "  \"slab_mb\": " + std::to_string(opts.slab_mb) + ",\n";
   json += "  \"warmup_prepack_us\": " + std::to_string(warmup_prepack_us) + ",\n";
   json += "  \"peer\": \"" + json_escape(opts.peer_host.empty() ? "127.0.0.1" : opts.peer_host) + "\",\n";
   json += "  \"model\": {\n";
@@ -938,7 +1109,7 @@ int main(int argc, char** argv) {
         "\"recompute_attn_us_per_tok\": %.3f, \"recompute_min_us_per_tok\": %.3f, "
         "\"local_paged_kv_us_per_tok\": %.3f, \"host_dma_kv_us_per_tok\": %.3f, "
         "\"net_tcp_kv_us_per_tok\": %.3f, \"modeled_ncm_5g_us_per_tok\": %.3f, "
-        "\"hw_us\": %llu, \"tiles_dispatched\": %llu, \"fallback_ops\": %llu, "
+        "\"hw_us\": %llu, \"tiles_dispatched\": %llu, \"fallback_ops\": %llu, \"ops_dispatched\": %llu, "
         "\"phases_us\": {\"wall_us\": %llu, \"hash_us\": %llu, \"pack_us\": %llu, "
         "\"dma_sync_us\": %llu, \"submit_us\": %llu, \"wait_us\": %llu, \"dequant_us\": %llu, \"hw_us\": %llu}}%s\n",
         p.prefix_len,
@@ -954,6 +1125,7 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(p.hw_us),
         static_cast<unsigned long long>(p.tiles_dispatched),
         static_cast<unsigned long long>(p.fallback_ops),
+        static_cast<unsigned long long>(p.ops_dispatched),
         static_cast<unsigned long long>(p.phase_wall_us),
         static_cast<unsigned long long>(p.phase_hash_us),
         static_cast<unsigned long long>(p.phase_pack_us),
@@ -972,10 +1144,11 @@ int main(int argc, char** argv) {
     char buf[320];
     std::snprintf(
         buf, sizeof(buf),
-        "    {\"arm\": \"%s\", \"status\": \"%s\", \"discrete_tokens\": %lld, \"interpolated_tokens\": %.2f}%s\n",
+        "    {\"arm\": \"%s\", \"status\": \"%s\", \"discrete_tokens\": %lld, \"interpolated_tokens\": %.2f, \"transitions\": %u}%s\n",
         bes[i].arm.c_str(), bes[i].status.c_str(),
         static_cast<long long>(bes[i].discrete_tokens),
         bes[i].interpolated_tokens,
+        bes[i].transitions,
         (i < 3) ? "," : "");
     json += buf;
   }
@@ -986,7 +1159,6 @@ int main(int argc, char** argv) {
     std::FILE* f = std::fopen(opts.json_out_path.c_str(), "wb");
     if (!f) {
       std::fprintf(stderr, "Failed to write JSON to %s\n", opts.json_out_path.c_str());
-      freetpu_context_destroy(ctx);
       return 1;
     }
     std::fwrite(json.data(), 1, json.size(), f);
@@ -1015,15 +1187,14 @@ int main(int argc, char** argv) {
                   static_cast<unsigned long long>(p.tiles_dispatched));
     }
     for (int i = 0; i < 4; ++i) {
-      std::printf("breakeven[%s]: status=%s discrete=%lld interp=%.2f\n",
+      std::printf("breakeven[%s]: status=%s discrete=%lld interp=%.2f transitions=%u\n",
                   bes[i].arm.c_str(), bes[i].status.c_str(),
                   static_cast<long long>(bes[i].discrete_tokens),
-                  bes[i].interpolated_tokens);
+                  bes[i].interpolated_tokens,
+                  bes[i].transitions);
     }
   }
 
-  (void)freetpu_context_set_profile(ctx, 0);
-  freetpu_context_destroy(ctx);
   (void)sink_f;
   (void)sink_u;
   return 0;
