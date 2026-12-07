@@ -158,6 +158,17 @@ if (FREETPU_BUILD_TESTS)
     target_compile_features(freetpu_pool_guards_test PRIVATE cxx_std_17)
     target_compile_options(freetpu_pool_guards_test PRIVATE ${FREETPU_COMPILE_FLAGS})
     add_test(NAME freetpu_pool_guards_test COMMAND freetpu_pool_guards_test)
+
+    add_executable(freetpu_kv_breakeven tests/freetpu_kv_breakeven.cpp)
+    target_link_libraries(freetpu_kv_breakeven PRIVATE freetpu)
+    target_include_directories(freetpu_kv_breakeven PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${FREETPU_ROOT}/docs/baremetal-vii
+      ${FREETPU_ROOT}/docs/kernel-abi
+    )
+    target_compile_features(freetpu_kv_breakeven PRIVATE cxx_std_17)
+    target_compile_options(freetpu_kv_breakeven PRIVATE ${FREETPU_COMPILE_FLAGS})
+    add_test(NAME freetpu_kv_breakeven_mock COMMAND freetpu_kv_breakeven --mock --smoke --negative-control --json)
   endif()
 endif()
 
