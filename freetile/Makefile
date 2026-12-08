@@ -14,8 +14,8 @@ INCS := -I$(THIS_DIR)/include
 FREETPU_INCS := \
 	-I$(FREETPU_DIR)/include \
 	-I$(FREETPU_DIR)/src \
-	-I$(ROOT)/docs/baremetal-vii \
-	-I$(ROOT)/docs/kernel-abi
+	-I$(ROOT)/libfreetpu/src/abi \
+	-I$(ROOT)/libfreetpu/include/freetpu
 
 CXXFLAGS_BASE  := -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror $(INCS)
 CXXFLAGS_NOEXC := $(CXXFLAGS_BASE) -fno-exceptions -fno-rtti

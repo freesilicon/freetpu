@@ -215,6 +215,8 @@ install(FILES
   ${CMAKE_CURRENT_BINARY_DIR}/freetpuConfigVersion.cmake
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/freetpu
 )
+file(RELATIVE_PATH FREETPU_PC_PREFIX_REL "/${CMAKE_INSTALL_LIBDIR}/pkgconfig" "/")
+string(REGEX REPLACE "/$" "" FREETPU_PC_PREFIX_REL "${FREETPU_PC_PREFIX_REL}")
 configure_file(
   ${CMAKE_CURRENT_SOURCE_DIR}/cmake/freetpu.pc.in
   ${CMAKE_CURRENT_BINARY_DIR}/freetpu.pc
