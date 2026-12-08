@@ -197,8 +197,8 @@ jobs:
                   for pat in forbidden_pats:
                       if re.search(pat, text):
                           errors.append(f"Forbidden pattern {pat!r} in {rel}")
-                  if rel in ("CMakeLists.txt", "libfreetpu/include/freetpu.h", "packaging/arch/PKGBUILD"):
-                      for stale in (r"open" + r"buenos", r"ggml-" + r"edgetpu", r"saarius" + r"lystoned/freetpu", r"\bran" + r"go\b"):
+                  if rel in ("CMakeLists.txt", "README.md", "CONTRIBUTING.md", "docs/api.md", "docs/env-vars.md", "docs/libfreetpu/README.md", ".github/assets/architecture-diagram.svg", "libfreetpu/include/freetpu.h", "packaging/arch/PKGBUILD"):
+                      for stale in (r"open" + r"buenos", r"ggml-" + r"edgetpu", r"saarius" + r"lystoned/freetpu", r"\bran" + r"go\b", r"\bmus" + r"tang\b"):
                           if re.search(stale, text, re.IGNORECASE):
                               errors.append(f"Stale identifier {stale!r} in {rel}")
 
