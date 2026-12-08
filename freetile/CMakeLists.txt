@@ -60,8 +60,8 @@ if((FREETILE_BUILD_BUENOS_PARITY_TEST OR FREETILE_BUILD_DIGITAL_TWIN)
         target_include_directories(test_buenos_parity SYSTEM PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/../libfreetpu/include"
             "${CMAKE_CURRENT_SOURCE_DIR}/../libfreetpu/src"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../docs/baremetal-vii"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../docs/kernel-abi"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../libfreetpu/src/abi"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../libfreetpu/include/freetpu"
         )
         target_compile_options(test_buenos_parity PRIVATE -Wall -Wextra -Wpedantic -Werror)
         add_test(NAME freetile_buenos_parity_tests COMMAND test_buenos_parity)
@@ -78,8 +78,8 @@ if((FREETILE_BUILD_BUENOS_PARITY_TEST OR FREETILE_BUILD_DIGITAL_TWIN)
         target_include_directories(freetile_twin SYSTEM PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/../libfreetpu/include"
             "${CMAKE_CURRENT_SOURCE_DIR}/../libfreetpu/src"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../docs/baremetal-vii"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../docs/kernel-abi"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../libfreetpu/src/abi"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../libfreetpu/include/freetpu"
         )
         target_compile_options(freetile_twin PRIVATE
             -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)

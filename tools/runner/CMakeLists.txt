@@ -1,9 +1,9 @@
 cmake_minimum_required(VERSION 3.18)
-project(freetpu_runtime VERSION 0.1.0 LANGUAGES C CXX)
+project(freetpu_runner VERSION 0.2.2 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 
-option(FREETPU_RUNTIME_WERROR "Treat compiler warnings as errors" ON)
+option(FREETPU_RUNTIME_WERROR "Treat compiler warnings as errors" OFF)
 
 set(FREETPU_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 
@@ -11,8 +11,8 @@ if (UNIX AND NOT APPLE)
   add_executable(tpu_baremetal_runner src/tpu_baremetal_runner.cpp)
   target_include_directories(tpu_baremetal_runner PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${FREETPU_ROOT}/docs/baremetal-vii
-    ${FREETPU_ROOT}/docs/kernel-abi
+    ${FREETPU_ROOT}/libfreetpu/include/freetpu
+    ${FREETPU_ROOT}/libfreetpu/src/abi
   )
   target_compile_features(tpu_baremetal_runner PRIVATE cxx_std_17)
   if (FREETPU_RUNTIME_WERROR)

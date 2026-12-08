@@ -1,8 +1,8 @@
 /*
- * libfreetpu - Zero-Google-.so Bare-Metal Tensor G5 (Buenos A0 / rango) TPU Runtime
+ * libfreetpu - Clean-Room Bare-Metal Google Tensor EdgeTPU Runtime
  *
  * Public C11 / C++17 ABI header.
- * Designed for direct consumption by llama.cpp (ggml-edgetpu / ggml-freetpu) and standalone C/C++ tools.
+ * Designed for direct consumption by llama.cpp (ggml-freetpu) and standalone C/C++ tools.
  *
  * Transport:
  *   - Device node : /dev/edgetpu-soc (buenos.ko ioctl ABI 1.4, Litebuf VII)
@@ -25,8 +25,8 @@ extern "C" {
  * ========================================================================= */
 
 #define FREETPU_API_VERSION_MAJOR 0u
-#define FREETPU_API_VERSION_MINOR 1u
-#define FREETPU_API_VERSION_PATCH 0u
+#define FREETPU_API_VERSION_MINOR 2u
+#define FREETPU_API_VERSION_PATCH 2u
 
 #define FREETPU_MAX_CREDITS       16u
 #define FREETPU_MAX_GRAPH_IO      8u
@@ -186,7 +186,7 @@ typedef struct freetpu_config {
   uint8_t     core_power_state;      /* 0 -> derived from perf_mode or default */
   uint8_t     mem_power_state;       /* 0 -> derived from perf_mode or default */
   uint8_t     qos_class;             /* 0 -> derived from perf_mode or default */
-  uint8_t     cluster_id;            /* 0 -> use .dgc0 cluster_id (default 0x02 on rango) */
+  uint8_t     cluster_id;            /* 0 -> use .dgc0 cluster_id (default 0x02 on Tensor G5) */
   uint8_t     priority;              /* VII queue priority (default 0) */
   uint8_t     perf_mode;             /* 0 = default, 1..5 = DVFS perf tier (5 = max clocks) */
   uint8_t     reserved[2];
@@ -449,7 +449,7 @@ freetpu_status_t freetpu_graph_invoke(freetpu_graph_t*        graph,
 /*
  * Asynchronous execution over the 16-credit Litebuf VII mailbox ring.
  *
- *   - Supports up to `freetpu_context_credit_size(ctx)` (16 on rango) concurrent
+ *   - Supports up to `freetpu_context_credit_size(ctx)` (16 on Tensor G5) concurrent
  *     in-flight commands.
  *   - Returns FREETPU_ERR_BUSY if all credits are currently occupied.
  *   - Input/output freetpu_buffer_t instances must remain valid until `freetpu_graph_wait()`
@@ -564,7 +564,7 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t*      ctx,
                                 freetpu_invoke_stats_t* out_stats);
 
 /*
- * Tiled FP32 x Q8_0 matrix multiplication for llama.cpp (ggml-edgetpu):
+ * Tiled FP32 x Q8_0 matrix multiplication for llama.cpp (ggml-freetpu):
  *   C[m, n] = sum_{k=0..K-1} A[m, k] * dequant_q8_0(B[n, k])
  *
  * Layouts:
@@ -627,7 +627,7 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t*         
                                            freetpu_invoke_stats_t*             out_stats);
 
 /*
- * Chained zero-DRAM in-SRAM SwiGLU MLP block for llama.cpp (ggml-edgetpu):
+ * Chained zero-DRAM in-SRAM SwiGLU MLP block for llama.cpp (ggml-freetpu):
  *   C[m, n] = ((SiLU(A @ W_gate^T) * (A @ W_up^T)) @ W_down^T)[m, n]
  *
  * Executes gate -> 0x640 SiLU * up (0x100 MUL) -> down entirely inside Tensor G5

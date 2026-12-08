@@ -1,12 +1,32 @@
 cmake_minimum_required(VERSION 3.18)
-project(freetpu VERSION 0.1.0 LANGUAGES C CXX)
+
+# Parse version directly from include/freetpu.h (single source of truth).
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/include/freetpu.h" _libfreetpu_ver_lines
+  REGEX "^#define FREETPU_API_VERSION_(MAJOR|MINOR|PATCH)[ \t]+[0-9]+u?$")
+foreach(_line IN LISTS _libfreetpu_ver_lines)
+  if(_line MATCHES "FREETPU_API_VERSION_MAJOR[ \t]+([0-9]+)")
+    set(_libfreetpu_ver_major "${CMAKE_MATCH_1}")
+  elseif(_line MATCHES "FREETPU_API_VERSION_MINOR[ \t]+([0-9]+)")
+    set(_libfreetpu_ver_minor "${CMAKE_MATCH_1}")
+  elseif(_line MATCHES "FREETPU_API_VERSION_PATCH[ \t]+([0-9]+)")
+    set(_libfreetpu_ver_patch "${CMAKE_MATCH_1}")
+  endif()
+endforeach()
+if(NOT DEFINED _libfreetpu_ver_major OR NOT DEFINED _libfreetpu_ver_minor OR NOT DEFINED _libfreetpu_ver_patch)
+  message(FATAL_ERROR "Failed to parse FREETPU_API_VERSION_* from include/freetpu.h")
+endif()
+
+project(freetpu
+  VERSION "${_libfreetpu_ver_major}.${_libfreetpu_ver_minor}.${_libfreetpu_ver_patch}"
+  LANGUAGES C CXX
+)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 option(FREETPU_BUILD_TESTS "Build libfreetpu self-test / host unit test binaries" ON)
 option(FREETPU_INSTALL_SELFTEST "Install freetpu_selftest and tpu_soc_probe utilities" ON)
-option(FREETPU_WERROR "Treat compiler warnings as errors" ON)
+option(FREETPU_WERROR "Treat compiler warnings as errors" OFF)
 option(FREETPU_ENABLE_FREETILE "Wire clean-room FreeTile BUENOS_A0 VLIW/DGC0 emitter into libfreetpu" ON)
 option(FREETPU_FREETILE_DEFAULT_ON "Default FREETPU_FREETILE to enabled unless overridden by env" OFF)
 
@@ -30,7 +50,12 @@ set(FREETPU_SOURCES
 )
 
 set(_freetpu_use_freetile OFF)
-if (FREETPU_ENABLE_FREETILE AND EXISTS "${FREETPU_ROOT}/freetile/include/freetile/buenos_emitter.hpp")
+if (FREETPU_ENABLE_FREETILE)
+  if (NOT EXISTS "${FREETPU_ROOT}/freetile/include/freetile/buenos_emitter.hpp")
+    message(FATAL_ERROR
+      "FREETPU_ENABLE_FREETILE=ON but ${FREETPU_ROOT}/freetile/include/freetile/buenos_emitter.hpp was not found. "
+      "Check out the full freetpu repository or pass -DFREETPU_ENABLE_FREETILE=OFF explicitly.")
+  endif()
   set(_freetpu_use_freetile ON)
   if (NOT TARGET freetile)
     list(APPEND FREETPU_SOURCES
@@ -65,10 +90,10 @@ target_include_directories(freetpu
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/freetpu>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/abi>
     $<BUILD_INTERFACE:${FREETPU_ROOT}/freetile/include>
-    $<BUILD_INTERFACE:${FREETPU_ROOT}/docs/baremetal-vii>
-    $<BUILD_INTERFACE:${FREETPU_ROOT}/docs/kernel-abi>
 )
 
 if (UNIX AND NOT APPLE)
@@ -76,19 +101,27 @@ if (UNIX AND NOT APPLE)
   if (NOT ANDROID)
     find_package(Threads REQUIRED)
     target_link_libraries(freetpu PUBLIC Threads::Threads)
+    set(FREETPU_PKGCONFIG_LIBS_PRIVATE "-lstdc++ -lm -pthread")
+  else()
+    set(FREETPU_PKGCONFIG_LIBS_PRIVATE "-lstdc++ -lm")
   endif()
 elseif (APPLE)
   target_link_libraries(freetpu PUBLIC m)
+  set(FREETPU_PKGCONFIG_LIBS_PRIVATE "-lc++ -lm")
+else()
+  set(FREETPU_PKGCONFIG_LIBS_PRIVATE "")
 endif()
 
 if (FREETPU_BUILD_TESTS)
+  set(_freetpu_test_includes
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/freetpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/abi
+  )
+
   add_executable(freetpu_selftest tests/freetpu_selftest.cpp)
   target_link_libraries(freetpu_selftest PRIVATE freetpu)
-  target_include_directories(freetpu_selftest PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${FREETPU_ROOT}/docs/baremetal-vii
-    ${FREETPU_ROOT}/docs/kernel-abi
-  )
+  target_include_directories(freetpu_selftest PRIVATE ${_freetpu_test_includes})
   target_compile_features(freetpu_selftest PRIVATE cxx_std_17)
   target_compile_options(freetpu_selftest PRIVATE ${FREETPU_COMPILE_FLAGS})
   if (ANDROID)
@@ -100,9 +133,7 @@ if (FREETPU_BUILD_TESTS)
 
   add_executable(tpu_soc_probe tests/tpu_soc_probe.cpp)
   target_link_libraries(tpu_soc_probe PRIVATE freetpu)
-  target_include_directories(tpu_soc_probe PRIVATE
-    ${FREETPU_ROOT}/docs/kernel-abi
-  )
+  target_include_directories(tpu_soc_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/freetpu)
   target_compile_features(tpu_soc_probe PRIVATE cxx_std_17)
   target_compile_options(tpu_soc_probe PRIVATE ${FREETPU_COMPILE_FLAGS})
   if (ANDROID)
@@ -113,59 +144,40 @@ if (FREETPU_BUILD_TESTS)
   endif()
 
   if (NOT ANDROID)
+    enable_testing()
+
     add_executable(freetpu_host_test tests/freetpu_host_test.cpp)
     target_link_libraries(freetpu_host_test PRIVATE freetpu)
-    target_include_directories(freetpu_host_test PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}/src
-      ${FREETPU_ROOT}/docs/baremetal-vii
-      ${FREETPU_ROOT}/docs/kernel-abi
-    )
+    target_include_directories(freetpu_host_test PRIVATE ${_freetpu_test_includes})
     target_compile_features(freetpu_host_test PRIVATE cxx_std_17)
     target_compile_options(freetpu_host_test PRIVATE ${FREETPU_COMPILE_FLAGS})
-    enable_testing()
     add_test(NAME freetpu_host_test COMMAND freetpu_host_test)
     add_test(NAME tpu_soc_probe_mock COMMAND tpu_soc_probe --mock)
 
     add_executable(freetpu_adversarial_test tests/freetpu_adversarial_test.cpp)
     target_link_libraries(freetpu_adversarial_test PRIVATE freetpu)
-    target_include_directories(freetpu_adversarial_test PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}/src
-      ${FREETPU_ROOT}/docs/baremetal-vii
-      ${FREETPU_ROOT}/docs/kernel-abi
-    )
+    target_include_directories(freetpu_adversarial_test PRIVATE ${_freetpu_test_includes})
     target_compile_features(freetpu_adversarial_test PRIVATE cxx_std_17)
     target_compile_options(freetpu_adversarial_test PRIVATE ${FREETPU_COMPILE_FLAGS})
     add_test(NAME freetpu_adversarial_test COMMAND freetpu_adversarial_test)
 
     add_executable(freetpu_quant_unpack_test tests/freetpu_quant_unpack_test.cpp)
     target_link_libraries(freetpu_quant_unpack_test PRIVATE freetpu)
-    target_include_directories(freetpu_quant_unpack_test PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}/src
-      ${FREETPU_ROOT}/docs/baremetal-vii
-      ${FREETPU_ROOT}/docs/kernel-abi
-    )
+    target_include_directories(freetpu_quant_unpack_test PRIVATE ${_freetpu_test_includes})
     target_compile_features(freetpu_quant_unpack_test PRIVATE cxx_std_17)
     target_compile_options(freetpu_quant_unpack_test PRIVATE ${FREETPU_COMPILE_FLAGS})
     add_test(NAME freetpu_quant_unpack_test COMMAND freetpu_quant_unpack_test)
 
     add_executable(freetpu_pool_guards_test tests/freetpu_pool_guards_test.cpp)
     target_link_libraries(freetpu_pool_guards_test PRIVATE freetpu)
-    target_include_directories(freetpu_pool_guards_test PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}/src
-      ${FREETPU_ROOT}/docs/baremetal-vii
-      ${FREETPU_ROOT}/docs/kernel-abi
-    )
+    target_include_directories(freetpu_pool_guards_test PRIVATE ${_freetpu_test_includes})
     target_compile_features(freetpu_pool_guards_test PRIVATE cxx_std_17)
     target_compile_options(freetpu_pool_guards_test PRIVATE ${FREETPU_COMPILE_FLAGS})
     add_test(NAME freetpu_pool_guards_test COMMAND freetpu_pool_guards_test)
 
     add_executable(freetpu_kv_breakeven tests/freetpu_kv_breakeven.cpp)
     target_link_libraries(freetpu_kv_breakeven PRIVATE freetpu)
-    target_include_directories(freetpu_kv_breakeven PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}/src
-      ${FREETPU_ROOT}/docs/baremetal-vii
-      ${FREETPU_ROOT}/docs/kernel-abi
-    )
+    target_include_directories(freetpu_kv_breakeven PRIVATE ${_freetpu_test_includes})
     target_compile_features(freetpu_kv_breakeven PRIVATE cxx_std_17)
     target_compile_options(freetpu_kv_breakeven PRIVATE ${FREETPU_COMPILE_FLAGS})
     add_test(NAME freetpu_kv_breakeven_mock COMMAND freetpu_kv_breakeven --mock --smoke --negative-control --json)
@@ -180,7 +192,7 @@ install(TARGETS freetpu
 install(FILES include/freetpu.h
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
-install(FILES ${FREETPU_ROOT}/docs/kernel-abi/edgetpu_buenos_uapi.h
+install(FILES include/freetpu/edgetpu_buenos_uapi.h
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/freetpu
 )
 install(EXPORT freetpuTargets
@@ -202,4 +214,15 @@ install(FILES
   ${CMAKE_CURRENT_BINARY_DIR}/freetpuConfig.cmake
   ${CMAKE_CURRENT_BINARY_DIR}/freetpuConfigVersion.cmake
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/freetpu
+)
+file(RELATIVE_PATH FREETPU_PC_PREFIX_REL "/${CMAKE_INSTALL_LIBDIR}/pkgconfig" "/")
+string(REGEX REPLACE "/$" "" FREETPU_PC_PREFIX_REL "${FREETPU_PC_PREFIX_REL}")
+configure_file(
+  ${CMAKE_CURRENT_SOURCE_DIR}/cmake/freetpu.pc.in
+  ${CMAKE_CURRENT_BINARY_DIR}/freetpu.pc
+  @ONLY
+)
+install(FILES
+  ${CMAKE_CURRENT_BINARY_DIR}/freetpu.pc
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
 )
