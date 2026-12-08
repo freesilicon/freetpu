@@ -5,7 +5,7 @@ include(GNUInstallDirs)
 
 option(FREETPU_RUNTIME_WERROR "Treat compiler warnings as errors" ON)
 
-set(FREETPU_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
+set(FREETPU_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 
 if (UNIX AND NOT APPLE)
   add_executable(tpu_baremetal_runner src/tpu_baremetal_runner.cpp)
