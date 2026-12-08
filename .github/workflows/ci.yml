@@ -16,13 +16,13 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang cmake ninja-build python3-numpy
+          sudo apt-get install -y clang cmake ninja-build pkg-config python3-numpy
 
-      - name: Configure & build libfreetpu (CMake)
+      - name: Configure & build root project (CMake + examples)
         run: |
-          cmake -S libfreetpu -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-cmake -j"$(nproc)"
-          ctest --test-dir build-cmake --output-on-failure
+          cmake -S . -B build-root -G Ninja -DCMAKE_BUILD_TYPE=Release -DFREETPU_WERROR=ON
+          cmake --build build-root -j"$(nproc)"
+          ctest --test-dir build-root --output-on-failure
 
       - name: Configure & test freetile (Zero-Dep C++17 Tile IR)
         run: |
@@ -46,15 +46,15 @@ jobs:
           make -C libfreetpu verify-header-host host test
           make -C libfreetpu clean
 
-      - name: Build bare-metal runner (Linux UAPI headers)
+      - name: Build bare-metal runner & verify UAPI/wire headers
         run: |
-          cmake -S tools/runner -B build-runner -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S tools/runner -B build-runner -G Ninja -DCMAKE_BUILD_TYPE=Release -DFREETPU_RUNTIME_WERROR=ON
           cmake --build build-runner -j"$(nproc)"
-          clang -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror docs/baremetal-vii/litebuf_vii_wire.h
-          clang++ -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror docs/baremetal-vii/litebuf_vii_wire.h
-          clang -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror docs/kernel-abi/gcip_uapi.h
-          clang -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror docs/kernel-abi/edgetpu_buenos_uapi.h
-          clang -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror docs/kernel-abi/gxp_laguna_uapi.h
+          clang -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror libfreetpu/src/abi/litebuf_vii_wire.h
+          clang++ -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror libfreetpu/src/abi/litebuf_vii_wire.h
+          clang -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror libfreetpu/src/abi/gcip_uapi.h
+          clang -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror libfreetpu/include/freetpu/edgetpu_buenos_uapi.h
+          clang -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror libfreetpu/src/abi/gxp_laguna_uapi.h
 
       - name: Run Python ISA & DGC0 tool self-tests
         run: |
@@ -74,13 +74,99 @@ jobs:
           python3 tools/verify_chained_fusion.py
           python3 tools/verify_patch_proof.py
 
+  upstream-contract:
+    name: Upstream Install & Consumer Contract (llama.cpp)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config
+
+      - name: Verify standalone cmake -S libfreetpu install + version sync
+        run: |
+          PREFIX="${RUNNER_TEMP}/freetpu-install"
+          cmake -S libfreetpu -B build-lib -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-lib -j"$(nproc)"
+          cmake --install build-lib --prefix "$PREFIX"
+
+          test -f "$PREFIX/include/freetpu.h"
+          test -f "$PREFIX/include/freetpu/edgetpu_buenos_uapi.h"
+          test -f "$PREFIX/lib/libfreetpu.a"
+          test -f "$PREFIX/lib/cmake/freetpu/freetpuConfig.cmake"
+          test -f "$PREFIX/lib/pkgconfig/freetpu.pc"
+
+          # Verify version sync across freetpu.h, freetpu.pc, and packaging/arch/PKGBUILD
+          python3 - "$PREFIX/lib/pkgconfig/freetpu.pc" <<'PY'
+          import re, sys
+          from pathlib import Path
+          h = Path("libfreetpu/include/freetpu.h").read_text()
+          maj = re.search(r"#define FREETPU_API_VERSION_MAJOR\s+(\d+)", h).group(1)
+          mn = re.search(r"#define FREETPU_API_VERSION_MINOR\s+(\d+)", h).group(1)
+          pat = re.search(r"#define FREETPU_API_VERSION_PATCH\s+(\d+)", h).group(1)
+          ver = f"{maj}.{mn}.{pat}"
+          pc = Path(sys.argv[1]).read_text()
+          pkg = Path("packaging/arch/PKGBUILD").read_text()
+          assert f"Version: {ver}" in pc, f"freetpu.pc version mismatch vs {ver}"
+          assert f"pkgver={ver}" in pkg, f"PKGBUILD pkgver mismatch vs {ver}"
+          print(f"Version sync PASSED: {ver}")
+          PY
+
+      - name: Consume installed prefix via raw find_path/find_library (ggml-freetpu contract)
+        run: |
+          PREFIX="${RUNNER_TEMP}/freetpu-install"
+          CONSUMER="${RUNNER_TEMP}/consumer-raw"
+          mkdir -p "$CONSUMER"
+          cp examples/minimal_gemm.c "$CONSUMER/"
+          cat > "$CONSUMER/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.18)
+          project(consumer_raw LANGUAGES C CXX)
+          find_path(FREETPU_INCLUDE NAMES freetpu.h HINTS ${FREETPU_ROOT} PATH_SUFFIXES include NO_DEFAULT_PATH)
+          find_library(FREETPU_LIB NAMES freetpu HINTS ${FREETPU_ROOT} PATH_SUFFIXES lib lib64 NO_DEFAULT_PATH)
+          if(NOT FREETPU_INCLUDE OR NOT FREETPU_LIB)
+            message(FATAL_ERROR "Failed raw find_path/find_library discovery")
+          endif()
+          add_executable(app minimal_gemm.c)
+          set_target_properties(app PROPERTIES LINKER_LANGUAGE CXX)
+          target_include_directories(app PRIVATE ${FREETPU_INCLUDE})
+          target_link_libraries(app PRIVATE ${FREETPU_LIB} m pthread)
+          EOF
+          cmake -S "$CONSUMER" -B "$CONSUMER/build" -G Ninja -DFREETPU_ROOT="$PREFIX"
+          cmake --build "$CONSUMER/build" -j"$(nproc)"
+          "$CONSUMER/build/app"
+
+      - name: Consume installed prefix via find_package and pkg-config
+        run: |
+          PREFIX="${RUNNER_TEMP}/freetpu-install"
+          CONSUMER="${RUNNER_TEMP}/consumer-pkg"
+          mkdir -p "$CONSUMER"
+          cp examples/minimal_gemm.c "$CONSUMER/"
+          cat > "$CONSUMER/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.18)
+          project(consumer_pkg LANGUAGES C CXX)
+          find_package(freetpu CONFIG REQUIRED)
+          add_executable(app minimal_gemm.c)
+          target_link_libraries(app PRIVATE freetpu::freetpu)
+          EOF
+          cmake -S "$CONSUMER" -B "$CONSUMER/build" -G Ninja -DCMAKE_PREFIX_PATH="$PREFIX"
+          cmake --build "$CONSUMER/build" -j"$(nproc)"
+          "$CONSUMER/build/app"
+
+          PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" \
+            cc -std=c11 examples/minimal_gemm.c \
+            $(PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --cflags --libs --static freetpu) \
+            -o "${RUNNER_TEMP}/app-pc"
+          "${RUNNER_TEMP}/app-pc"
+
   clean-room-audit:
     name: Clean-Room & OSS Boundary Audit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify zero forbidden binaries or private paths
+      - name: Verify zero forbidden binaries, private paths, or stale public header names
         run: |
           python3 - <<'PY'
           import re, subprocess, sys
@@ -111,6 +197,10 @@ jobs:
                   for pat in forbidden_pats:
                       if re.search(pat, text):
                           errors.append(f"Forbidden pattern {pat!r} in {rel}")
+                  if rel in ("CMakeLists.txt", "libfreetpu/include/freetpu.h", "packaging/arch/PKGBUILD"):
+                      for stale in (r"open" + r"buenos", r"ggml-" + r"edgetpu", r"saarius" + r"lystoned/freetpu", r"\bran" + r"go\b"):
+                          if re.search(stale, text, re.IGNORECASE):
+                              errors.append(f"Stale identifier {stale!r} in {rel}")
 
           if errors:
               for e in errors:

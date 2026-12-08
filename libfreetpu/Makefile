@@ -12,7 +12,7 @@ HOST_AR  ?= ar
 THIS_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 ROOT     := $(abspath $(THIS_DIR)/..)
 
-INCS := -I$(THIS_DIR)/include -I$(THIS_DIR)/src -I$(ROOT)/freetile/include -I$(ROOT)/docs/baremetal-vii -I$(ROOT)/docs/kernel-abi
+INCS := -I$(THIS_DIR)/include -I$(THIS_DIR)/include/freetpu -I$(THIS_DIR)/src -I$(THIS_DIR)/src/abi -I$(ROOT)/freetile/include
 COMMON_CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti -DFREETPU_WITH_FREETILE=1 -DFREETPU_FREETILE_DEFAULT_ON_VAL=0 $(INCS)
 ANDROID_CXXFLAGS := $(COMMON_CXXFLAGS) -fPIE
 ANDROID_LDFLAGS  := -pie -static-libstdc++ -Wl,--as-needed -lm
@@ -41,8 +41,8 @@ HDRS := \
 	$(THIS_DIR)/src/freetpu_quant_unpack.hpp \
 	$(ROOT)/freetile/include/freetile/tile_ir.hpp \
 	$(ROOT)/freetile/include/freetile/buenos_emitter.hpp \
-	$(ROOT)/docs/baremetal-vii/litebuf_vii_wire.h \
-	$(ROOT)/docs/kernel-abi/edgetpu_buenos_uapi.h
+	$(THIS_DIR)/src/abi/litebuf_vii_wire.h \
+	$(THIS_DIR)/include/freetpu/edgetpu_buenos_uapi.h
 
 HOST_DIR    := $(THIS_DIR)/build/host
 ANDROID_DIR := $(THIS_DIR)/build/android-arm64

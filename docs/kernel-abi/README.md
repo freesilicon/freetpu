@@ -4,9 +4,9 @@ Offline clean-room kernel UAPI/ABI documentation for `rango` (`CP3A.261005.005`,
 
 ## Deliverables
 
-- [gcip_uapi.h](gcip_uapi.h) — Shared IIF (`/dev/iif` & shared fence table), GCIP KCI wire structs/codes (`6, 28, 29, 30` extensions), firmware info, telemetry ring headers, and `edgetpu_ext_driver_cmd` constants.
-- [edgetpu_buenos_uapi.h](edgetpu_buenos_uapi.h) — `/dev/edgetpu-soc` (`/dev/edgetpu` symlink) & `/dev/edgetpu-limited` UAPI (`buenos.ko`, interface `1.4`, `0xED` ioctls `0..44`, `mmap` `0x1b00000..0x2300000`, Litebuf VII & IKV additional info).
-- [gxp_laguna_uapi.h](gxp_laguna_uapi.h) — `/dev/gxp` UAPI (`gxp.ko`, interface `1.33`, `0xEE` ioctls `0..43`, `core_count = 3`, UCI `mid_in_fences`/`mid_out_fences` extension & 64B `gxp_uci_additional_info_root`).
+- [gcip_uapi.h](../../libfreetpu/src/abi/gcip_uapi.h) — Shared IIF (`/dev/iif` & shared fence table), GCIP KCI wire structs/codes (`6, 28, 29, 30` extensions), firmware info, telemetry ring headers, and `edgetpu_ext_driver_cmd` constants.
+- [edgetpu_buenos_uapi.h](../../libfreetpu/include/freetpu/edgetpu_buenos_uapi.h) — `/dev/edgetpu-soc` (`/dev/edgetpu` symlink) & `/dev/edgetpu-limited` UAPI (`buenos.ko`, interface `1.4`, `0xED` ioctls `0..44`, `mmap` `0x1b00000..0x2300000`, Litebuf VII & IKV additional info).
+- [gxp_laguna_uapi.h](../../libfreetpu/src/abi/gxp_laguna_uapi.h) — `/dev/gxp` UAPI (`gxp.ko`, interface `1.33`, `0xEE` ioctls `0..43`, `core_count = 3`, UCI `mid_in_fences`/`mid_out_fences` extension & 64B `gxp_uci_additional_info_root`).
 
 ---
 
