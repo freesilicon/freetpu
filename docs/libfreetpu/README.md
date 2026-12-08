@@ -1,17 +1,18 @@
-# `libfreetpu` — Zero-Google-`.so` Bare-Metal Tensor G5 TPU Runtime
+# `libfreetpu` — Clean-Room Bare-Metal Google Tensor EdgeTPU Runtime
 
-Reusable C/C++ runtime library (`libfreetpu.a`) driving Pixel 10 Pro Fold (`rango`, Tensor G5 / `buenos.ko`) directly over `/dev/edgetpu-soc` (Litebuf VII) and `/dev/dma_heap/system` (`EDGETPU_MAP_DMABUF`), built specifically to power the `llama.cpp` (`ggml-edgetpu`) backend and standalone native TPU runners.
+Reusable C/C++ runtime library (`libfreetpu.a`) driving Google Tensor G5 (`buenos_a0` / `buenos.ko`) directly over `/dev/edgetpu-soc` (Litebuf VII) and `/dev/dma_heap/system` (`EDGETPU_MAP_DMABUF`), built to power `llama.cpp` (`ggml-freetpu`) and standalone native TPU tools.
 
 - **Public C11/C++17 ABI header**: [`libfreetpu/include/freetpu.h`](../../libfreetpu/include/freetpu.h)
-- **Wire & kernel ABI inputs** (read-only):
-  - [`docs/baremetal-vii/litebuf_vii_wire.h`](../baremetal-vii/litebuf_vii_wire.h)
-  - [`docs/kernel-abi/edgetpu_buenos_uapi.h`](../kernel-abi/edgetpu_buenos_uapi.h)
+- **API & environment references**: [`docs/api.md`](../api.md), [`docs/env-vars.md`](../env-vars.md)
+- **Wire & kernel ABI headers**:
+  - [`libfreetpu/src/abi/litebuf_vii_wire.h`](../../libfreetpu/src/abi/litebuf_vii_wire.h)
+  - [`libfreetpu/include/freetpu/edgetpu_buenos_uapi.h`](../../libfreetpu/include/freetpu/edgetpu_buenos_uapi.h)
 
 ---
 
 ## Architecture & Guarantees
 
-1. **Zero Google / Vendor `.so` Dependencies**:
+1. **Zero Proprietary Vendor `.so` Dependencies**:
    - Compiled with `-std=c++17 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti`.
    - Android ARM64 PIE self-test (`build/android-arm64/freetpu_selftest`) links only `[libdl.so, libc.so]` (`libdl.so` solely for static libunwind `dl_iterate_phdr`; zero `dlopen`/`dlsym`/`liblog`/vendor/Google libraries).
 2. **DMA-BUF Slab/Pool Allocator (`freetpu_buffer_*`)**:
@@ -69,21 +70,21 @@ SRC=libfreetpu
 
 ---
 
-## Integrating with `llama.cpp` (`ggml-edgetpu`)
+## Integrating with `llama.cpp` (`ggml-freetpu`)
 
-1. **CMake wiring** in `ggml/src/ggml-edgetpu/CMakeLists.txt`:
+1. **CMake wiring** in `ggml/src/ggml-freetpu/CMakeLists.txt`:
    ```cmake
    set(FREETPU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
    add_subdirectory(libfreetpu
                     ${CMAKE_BINARY_DIR}/libfreetpu)
-   target_link_libraries(ggml-edgetpu PRIVATE freetpu::freetpu)
+   target_link_libraries(ggml-freetpu PRIVATE freetpu::freetpu)
    ```
    Or link prebuilt `libfreetpu/build/android-arm64/libfreetpu.a` with `-I.../libfreetpu/include`.
 
 2. **Backend lifecycle**:
    ```c
    freetpu_config_t cfg = freetpu_config_default();
-   cfg.mock_mode = use_mock ? 1 : 0;   // 1 for host tests, 0 on rango
+   cfg.mock_mode = use_mock ? 1 : 0;   // 1 for host tests, 0 on Tensor G5 hardware
    cfg.max_inflight = 16;              // full Buenos credit_size
    cfg.graph_cache_capacity = 256;     // keep layer tile graphs warm across decode tokens
    cfg.buffer_pool_max_bytes = 128u * 1024u * 1024u;
@@ -106,13 +107,13 @@ SRC=libfreetpu
 
 ---
 
-## Verified Test Summary (Offline Host + NDK r26 Cross-Build + Live `rango` Silicon)
+## Verified Test Summary (Offline Host + NDK r26 Cross-Build + Live Tensor G5 Silicon)
 
 - **Header checks**: `freetpu.h` passes `-fsyntax-only -Wall -Wextra -Werror` under host `clang` (C11/C++17) and NDK r26 `aarch64-linux-android34-clang{,++}` (C11/C++17), plus pure C11 link smoke test.
 - **Host unit tests (`freetpu_host_test`, 16/16 suites passed)**:
   - Suites 1–10: `test_buffer_pool`, `test_dgc0_parser`, `test_graph_cache`, `test_async_16_credit_ring`, `test_weight_packing_parity`, `test_pluggable_emitter_tiling`, `test_llm_size_matmuls`, `test_builtin_emitter_81_parity` (`81/81`), `test_token_invariant_caching_and_async_pipeline`, `test_quantized_tpu_nmse` (`NMSE < 5e-4` uniform, `< 1e-3` Gaussian, `0` clips).
   - Suites 11–16 (Phase 6): `test_lt_1x_6_parity` (`6/6` bit-exact + 8 LLM cross-shapes), `test_mode_a_fused_silu_gelu` (`+0 B` SiLU/GELU `176/176` exact, `worst_lsb=0.0283`), `test_lt_1x_tiling_and_cache`, `test_outlier_spike_and_rms_shift` (`40-sigma` peel + retry), `test_lt_64x_batched_prefill_parity` (`5/5` bit-exact -> **`92/92` total** + `pack_fmt` cache separation), `test_quant_batch_q4_0_dvfs_and_fd_caps` (`PM=0..5` + FW WakeLock, native `Q4_0`, shared-`A` QKV & gate/up at `M=1` & `M=64`, FD caps).
-- **Live `rango` silicon (`freetpu_selftest`, `PM=5` @ `1,286.4 MHz`, zero Google `.so`s)**:
+- **Live Tensor G5 silicon (`freetpu_selftest`, `PM=5` @ `1,286.4 MHz`, zero vendor `.so`s)**:
   - `1x2048x2048`: `150 us hw` (`27.96 GB/s`), `395 us wall` (`27.2x` hw speedup vs `PM=0`).
   - `64x1536x1536`: `304 us hw` (`993.4 INT8 GOPS` INT8; `318 us hw`, `f32_nmse=1.87e-4` F32xQ8_0).
 - **Android ARM64 ELF audit (`llvm-readelf -d` / `llvm-nm -u`)**:
