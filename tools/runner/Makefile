@@ -9,7 +9,7 @@ READELF ?= $(NDK_BIN)/llvm-readelf
 NM      ?= $(NDK_BIN)/llvm-nm
 
 THIS_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
-ROOT     := $(abspath $(THIS_DIR)/..)
+ROOT     := $(abspath $(THIS_DIR)/../..)
 
 INCS := -I$(ROOT)/docs/baremetal-vii -I$(ROOT)/docs/kernel-abi -I$(THIS_DIR)/src
 CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -fPIE $(INCS)
