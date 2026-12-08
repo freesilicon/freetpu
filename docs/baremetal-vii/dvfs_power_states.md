@@ -2,13 +2,13 @@
 
 Clean-room technical specification of TPU core frequency scaling, memory/fabric power states, firmware priority, QoS class, WakeLocks, and cluster addressing on Pixel 10 (`rango`, Tensor G5 `buenos`), verified via clean-room wire protocol inspection and live bare-metal execution on silicon.
 
-Companion header: [`litebuf_vii_wire.h`](litebuf_vii_wire.h). Kernel ioctl ABI: [`docs/kernel-abi/README.md`](../kernel-abi/README.md).
+Companion header: [`litebuf_vii_wire.h`](../../libfreetpu/src/abi/litebuf_vii_wire.h). Kernel ioctl ABI: [`docs/kernel-abi/README.md`](../kernel-abi/README.md).
 
 ---
 
 ## 1. Critical Finding: 1-Byte Field Shift in Legacy `litebuf_vii_wire.h`
 
-Wire-level analysis and live captures across `perf_mode 0..5` prove that bytes `+0x1c..+0x1f` of `struct litebuf_vii_execute` were shifted by **1 byte** in the earlier Phase 3/4 header [`litebuf_vii_wire.h`](litebuf_vii_wire.h):
+Wire-level analysis and live captures across `perf_mode 0..5` prove that bytes `+0x1c..+0x1f` of `struct litebuf_vii_execute` were shifted by **1 byte** in the earlier Phase 3/4 header [`litebuf_vii_wire.h`](../../libfreetpu/src/abi/litebuf_vii_wire.h):
 
 | Outer Offset (80B pkt) | `litebuf_vii_execute` Offset | Old `litebuf_vii_wire.h` Name (WRONG) | **Actual Wire Field** | Valid Values / Default |
 |---:|---:|---|---|---|
@@ -113,7 +113,7 @@ Lower values represent higher firmware scheduling priority (live `rango` test: `
    - Powers on the TPU block (`edgetpu_pm_get`), checks thermal suspend, and attaches the client's VII mailbox.
    - Does **not** set TPU OPP or memory/fabric OPP — without a Litebuf power state or Litebuf WakeLock, the TPU idles/gates at `38.4 MHz` between executes.
 2. **Firmware Litebuf `AcquireWakeLock` (`union_type = 4`, `32 B`) / `ReleaseWakeLock` (`union_type = 5`, `32 B`)**:
-   - Payload `struct litebuf_vii_wakelock_cmd` (defined in [`litebuf_vii_wire.h`](litebuf_vii_wire.h)):
+   - Payload `struct litebuf_vii_wakelock_cmd` (defined in [`litebuf_vii_wire.h`](../../libfreetpu/src/abi/litebuf_vii_wire.h)):
      - `+0x02`: `tpu_core_power_state` (`0x03..0x19`, e.g. **`0x19`**)
      - `+0x03`: `memory_power_state` (`0x01..0x15`, e.g. **`0x0d`** or **`0x15`**)
      - `+0x04`: `cluster_ids_bitset` (`uint8_t`, **bitmask `1 << cluster_id` = `0x04`** on `rango` — NOT `cluster_id = 0x02`)
@@ -181,4 +181,4 @@ static constexpr ObPowerProfile kObPowerProfiles[6] = {
 //   cluster_ids_bitset   = static_cast<uint8_t>(1u << cluster_id); // 0x04 on rango
 ```
 
-Note: `litebuf_build_vii_execute` in [`litebuf_vii_wire.h`](litebuf_vii_wire.h) retains its original four `uint8_t` parameter names `(tpu_core_power_state, memory_power_state, qos_class, perf_metrics_flag)` for source compatibility at wire offsets `(+0x1c, +0x1d, +0x1e, +0x1f)`. Callers pass `(fw_priority, tpu_core_power_state, memory_power_state, qos_class)` in those four positional slots.
+Note: `litebuf_build_vii_execute` in [`litebuf_vii_wire.h`](../../libfreetpu/src/abi/litebuf_vii_wire.h) retains its original four `uint8_t` parameter names `(tpu_core_power_state, memory_power_state, qos_class, perf_metrics_flag)` for source compatibility at wire offsets `(+0x1c, +0x1d, +0x1e, +0x1f)`. Callers pass `(fw_priority, tpu_core_power_state, memory_power_state, qos_class)` in those four positional slots.

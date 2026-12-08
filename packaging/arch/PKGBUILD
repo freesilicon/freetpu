@@ -1,33 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
-# Maintainer: OmaMobile Contributors
+# Maintainer: FreeSilicon Contributors
 #
-# Clean-room userspace stack for Tensor G5 (laguna) EdgeTPU (/dev/edgetpu-soc):
-#   - libfreetpu static library (built -fPIC, wired with FreeTile BUENOS_A0) + CMake package + headers
+# Clean-room userspace stack for Google Tensor G5 EdgeTPU (/dev/edgetpu-soc):
+#   - libfreetpu static library (-fPIC, wired with FreeTile BUENOS_A0) + CMake/pkg-config + headers
 #   - tpu_soc_probe, freetpu_selftest, and tpu_baremetal_runner CLI utilities
 #   - udev rules for non-root access to /dev/edgetpu-soc and /dev/dma_heap/system
 #
-# Runtime emitter selection:
-#   - FREETPU_FREETILE=1 enables the zero-dep C++17 FreeTile BUENOS_A0 VLIW/DGC0
-#     emitter with automatic fallback to legacy freetpu_gemm_emitter for unsupported shapes/epilogues.
-#   - Set -DFREETPU_FREETILE_DEFAULT_ON=ON at build time to make FreeTile default-on.
-#
-# Proprietary firmware (google/edgetpu-buenos.fw) and the RV64 interpreter binary
-# (dive_interp_rv64.bin) are NOT packaged here; extract them from the device
-# owner's vendor/factory image via tools/extract-vendor-firmware.
+# Proprietary firmware (edgetpu-buenos.fw) and the RV64 DIVE interpreter image
+# (dive_interp_rv64.bin) are NOT packaged here; supply them from the device
+# owner's own system image (see README.md).
 
-pkgname=omamobile-freetpu
-pkgver=0.1.0
-pkgrel=2
-pkgdesc='Clean-room userspace runtime, FreeTile BUENOS_A0 emitter, and bare-metal runner for Google Tensor G5 (laguna) EdgeTPU'
+pkgname=freetpu
+pkgver=0.2.2
+pkgrel=1
+pkgdesc='Clean-room userspace runtime, FreeTile BUENOS_A0 emitter, and bare-metal runner for Google Tensor EdgeTPU'
 arch=(aarch64)
-url='https://github.com/saariuslystoned/freetpu'
+url='https://github.com/freesilicon/freetpu'
 license=(Apache-2.0)
 depends=(glibc gcc-libs)
 makedepends=(cmake ninja gcc)
-optdepends=(
-  'linux-omamobile: mainline Tensor G5 EdgeTPU kernel driver (/dev/edgetpu-soc)'
-)
-provides=(libfreetpu freetpu freetile)
+provides=(libfreetpu freetile)
+replaces=(omamobile-freetpu)
 source=(
   "freetpu-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz"
   99-edgetpu.rules
@@ -35,22 +28,23 @@ source=(
 sha256sums=('SKIP' 'SKIP')
 
 build() {
-  cmake -S "freetpu-$pkgver/libfreetpu" -B build-lib -G Ninja \
+  cmake -S "freetpu-$pkgver" -B build-lib -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/usr \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     -DFREETPU_ENABLE_FREETILE=ON \
     -DFREETPU_FREETILE_DEFAULT_ON=OFF \
     -DFREETPU_BUILD_TESTS=ON \
+    -DFREETPU_BUILD_EXAMPLES=OFF \
     -DFREETPU_INSTALL_SELFTEST=ON \
     -DFREETPU_WERROR=OFF
   cmake --build build-lib
 
-  cmake -S "freetpu-$pkgver/runtime" -B build-runtime -G Ninja \
+  cmake -S "freetpu-$pkgver/tools/runner" -B build-runner -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/usr \
     -DFREETPU_RUNTIME_WERROR=OFF
-  cmake --build build-runtime
+  cmake --build build-runner
 }
 
 check() {
@@ -59,7 +53,7 @@ check() {
 
 package() {
   DESTDIR="$pkgdir" cmake --install build-lib
-  DESTDIR="$pkgdir" cmake --install build-runtime
+  DESTDIR="$pkgdir" cmake --install build-runner
 
   install -Dm644 "$srcdir/99-edgetpu.rules" \
     "$pkgdir/usr/lib/udev/rules.d/99-edgetpu.rules"

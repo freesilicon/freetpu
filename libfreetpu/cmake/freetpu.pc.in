@@ -1,0 +1,12 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: freetpu
+Description: Clean-room C11/C++17 EdgeTPU runtime library for Google Tensor SoCs
+Version: @PROJECT_VERSION@
+URL: https://github.com/freesilicon/freetpu
+Libs: -L${libdir} -lfreetpu
+Libs.private: @FREETPU_PKGCONFIG_LIBS_PRIVATE@
+Cflags: -I${includedir}

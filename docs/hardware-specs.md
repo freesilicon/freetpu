@@ -14,7 +14,7 @@ Clean-room hardware, kernel ABI, and execution parameters for Google Pixel 10 se
 | **Serpentine Tile Order** | `SNAKE_16 = [0, 1, 2, 3, 7, 6, 5, 4, 8, 9, 10, 11, 15, 14, 13, 12]` | Closed-form 81/81 bit-exact |
 | **Core Narrow SRAM (NM)** | `768 KiB` per core | On-chip SRAM tiling ceiling |
 | **Unit Memory** | `1 MiB` | Tile/DMA scratchpad budget |
-| **IOMMU Contexts** | `58` host IOMMU contexts (`36-bit` DMA-BUF IOVAs) | [edgetpu_buenos_uapi.h](kernel-abi/edgetpu_buenos_uapi.h) |
+| **IOMMU Contexts** | `58` host IOMMU contexts (`36-bit` DMA-BUF IOVAs) | [edgetpu_buenos_uapi.h](../libfreetpu/include/freetpu/edgetpu_buenos_uapi.h) |
 | **Control Core ISA** | `RV64GCV` (`ext[1]` DIVE VM interpreter, `638,977 B`) | Extracted locally on-device |
 
 ---
@@ -30,7 +30,7 @@ Clean-room hardware, kernel ABI, and execution parameters for Google Pixel 10 se
 - **Constraint**: `buenos.ko` enforces `seq >> 32 == 0` (32-bit sequence numbers).
 - **Memory Allocation**: `/dev/dma_heap/system` (`DMA_HEAP_IOCTL_ALLOC`) mapped into TPU address space via `EDGETPU_MAP_DMABUF` (`0xc028ed11`).
 
-See [litebuf_vii_protocol.md](baremetal-vii/litebuf_vii_protocol.md) and [litebuf_vii_wire.h](baremetal-vii/litebuf_vii_wire.h) for exact wire struct layouts.
+See [litebuf_vii_protocol.md](baremetal-vii/litebuf_vii_protocol.md) and [litebuf_vii_wire.h](../libfreetpu/src/abi/litebuf_vii_wire.h) for exact wire struct layouts.
 
 ---
 

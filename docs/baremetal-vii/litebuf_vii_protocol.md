@@ -2,7 +2,7 @@
 
 Clean-room specification of the DarwiNN / EdgeTPU Litebuf VII mailbox wire protocol on Pixel 10 Pro (`rango`, Buenos A0), allowing zero-Google-`.so` execution directly over `/dev/edgetpu-soc` (`0xED`) and `/dev/dma_heap/system`.
 
-Companion header: [`litebuf_vii_wire.h`](litebuf_vii_wire.h). For full DVFS power states, firmware WakeLock (`AcquireWakeLock`/`ReleaseWakeLock`), and the corrected `+0x1c..+0x20` `Execute` wire offsets, see [`dvfs_power_states.md`](dvfs_power_states.md).
+Companion header: [`litebuf_vii_wire.h`](../../libfreetpu/src/abi/litebuf_vii_wire.h). For full DVFS power states, firmware WakeLock (`AcquireWakeLock`/`ReleaseWakeLock`), and the corrected `+0x1c..+0x20` `Execute` wire offsets, see [`dvfs_power_states.md`](dvfs_power_states.md).
 
 ---
 
