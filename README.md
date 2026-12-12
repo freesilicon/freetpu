@@ -50,6 +50,16 @@ If `/dev/edgetpu-soc` is unavailable, `freetpu_is_available()` returns `0` clean
 
 ## Build, Test & Install
 
+### Prebuilt Releases (`FREETPU_ROOT` Drop-In)
+
+Prebuilt `linux-aarch64`, `linux-x86_64`, and `android-arm64-v8a` release tarballs (containing `include/freetpu.h`, `lib/libfreetpu.a`, CMake config, `pkg-config`, and `bin/{tpu_soc_probe,freetpu_selftest}`) are published on [GitHub Releases](https://github.com/freesilicon/freetpu/releases):
+
+```sh
+tar -xzf libfreetpu-v0.2.2-linux-aarch64.tar.gz
+# Point llama.cpp (or any CMake consumer) directly at the unpacked prefix:
+cmake -S /path/to/llama.cpp -B build -DGGML_FREETPU=ON -DFREETPU_ROOT="$PWD/libfreetpu-v0.2.2-linux-aarch64"
+```
+
 ### Standard Build & Install (Root CMake)
 
 ```sh
