@@ -1,0 +1,212 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Release Prebuilt Artifacts
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to attach prebuilt artifacts to (e.g. v0.2.2)'
+        required: true
+        default: 'v0.2.2'
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-tag:
+    name: Resolve & Validate Release Tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve tag and verify header version match
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="${REF_NAME}"
+          fi
+          case "${TAG}" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "Invalid release tag format: ${TAG} (expected vX.Y.Z)" >&2; exit 1 ;;
+          esac
+          VERSION="${TAG#v}"
+
+          python3 - "${VERSION}" <<'PY'
+          import pathlib, re, sys
+          expected = sys.argv[1]
+          hdr = pathlib.Path("libfreetpu/include/freetpu.h").read_text(encoding="utf-8")
+          major = re.search(r"^#define\s+FREETPU_API_VERSION_MAJOR\s+(\d+)u?$", hdr, re.M).group(1)
+          minor = re.search(r"^#define\s+FREETPU_API_VERSION_MINOR\s+(\d+)u?$", hdr, re.M).group(1)
+          patch = re.search(r"^#define\s+FREETPU_API_VERSION_PATCH\s+(\d+)u?$", hdr, re.M).group(1)
+          actual = f"{major}.{minor}.{patch}"
+          if actual != expected:
+              raise SystemExit(f"Tag version {expected} != freetpu.h version {actual}")
+          print(f"Verified tag v{expected} matches libfreetpu/include/freetpu.h ({actual})")
+          PY
+
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+  build-linux:
+    name: Build Linux (${{ matrix.target }})
+    needs: resolve-tag
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: linux-aarch64
+            runner: ubuntu-24.04-arm
+          - target: linux-x86_64
+            runner: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config
+
+      - name: Configure, build, test, and install
+        env:
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          PKG_NAME="libfreetpu-${TAG}-${TARGET}"
+          PREFIX="${RUNNER_TEMP}/stage/${PKG_NAME}"
+
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFREETPU_WERROR=ON
+          cmake --build build -j"$(nproc)"
+          ctest --test-dir build --output-on-failure
+          cmake --install build --prefix "${PREFIX}"
+
+          # Verify installed prefix satisfies ggml-freetpu raw find_path/find_library contract.
+          CONSUMER="${RUNNER_TEMP}/consumer-raw"
+          mkdir -p "${CONSUMER}"
+          cp examples/minimal_gemm.c "${CONSUMER}/"
+          cat > "${CONSUMER}/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.18)
+          project(consumer_raw LANGUAGES C CXX)
+          find_path(FREETPU_INCLUDE NAMES freetpu.h HINTS ${FREETPU_ROOT} PATH_SUFFIXES include NO_DEFAULT_PATH)
+          find_library(FREETPU_LIB NAMES freetpu HINTS ${FREETPU_ROOT} PATH_SUFFIXES lib lib64 NO_DEFAULT_PATH)
+          if(NOT FREETPU_INCLUDE OR NOT FREETPU_LIB)
+            message(FATAL_ERROR "Failed FREETPU_ROOT raw discovery")
+          endif()
+          add_executable(app minimal_gemm.c)
+          set_target_properties(app PROPERTIES LINKER_LANGUAGE CXX)
+          target_include_directories(app PRIVATE ${FREETPU_INCLUDE})
+          target_link_libraries(app PRIVATE ${FREETPU_LIB} m pthread)
+          EOF
+          cmake -S "${CONSUMER}" -B "${CONSUMER}/build" -G Ninja -DFREETPU_ROOT="${PREFIX}"
+          cmake --build "${CONSUMER}/build" -j"$(nproc)"
+          "${CONSUMER}/build/app"
+
+          mkdir -p dist
+          tar -C "${RUNNER_TEMP}/stage" -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          ls -lh "dist/${PKG_NAME}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libfreetpu-${{ matrix.target }}
+          path: dist/libfreetpu-*.tar.gz
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android (android-arm64-v8a)
+    needs: resolve-tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies and Android NDK 27
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build file
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(ls -d "${SDK_ROOT}/cmdline-tools"/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+          test -x "${SDKMANAGER}"
+          (yes || true) | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null || true
+          "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --install "ndk;27.0.12077973"
+          echo "ANDROID_NDK=${SDK_ROOT}/ndk/27.0.12077973" >> "${GITHUB_ENV}"
+
+      - name: Cross-compile, install, and verify arm64-v8a prefix
+        env:
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          PKG_NAME="libfreetpu-${TAG}-android-arm64-v8a"
+          PREFIX="${RUNNER_TEMP}/stage/${PKG_NAME}"
+
+          cmake -S . -B build-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-35 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFREETPU_WERROR=ON \
+            -DFREETPU_BUILD_EXAMPLES=OFF
+          cmake --build build-android -j"$(nproc)"
+          cmake --install build-android --prefix "${PREFIX}"
+
+          mkdir -p "${PREFIX}/bin"
+          cp build-android/libfreetpu/freetpu_selftest "${PREFIX}/bin/"
+          cp build-android/libfreetpu/tpu_soc_probe "${PREFIX}/bin/"
+
+          test -f "${PREFIX}/include/freetpu.h"
+          test -f "${PREFIX}/lib/libfreetpu.a"
+          file "${PREFIX}/bin/tpu_soc_probe" | grep -q "ARM aarch64"
+          file "${PREFIX}/bin/freetpu_selftest" | grep -q "ARM aarch64"
+
+          mkdir -p dist
+          tar -C "${RUNNER_TEMP}/stage" -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          ls -lh "dist/${PKG_NAME}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libfreetpu-android-arm64-v8a
+          path: dist/libfreetpu-*.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release Assets
+    needs: [resolve-tag, build-linux, build-android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -lh libfreetpu-*.tar.gz
+          sha256sum libfreetpu-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-tag.outputs.tag }}
+          files: |
+            dist/libfreetpu-*.tar.gz
+            dist/SHA256SUMS.txt
