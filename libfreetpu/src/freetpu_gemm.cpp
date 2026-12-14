@@ -30,6 +30,19 @@ inline uint32_t align_up_u32(uint32_t v, uint32_t a) {
   return ((v + a - 1u) / a) * a;
 }
 
+inline bool is_valid_activation(uint32_t act) {
+  switch (act) {
+    case FREETPU_ACT_NONE:
+    case FREETPU_ACT_RELU:
+    case FREETPU_ACT_RELU6:
+    case FREETPU_ACT_SILU:
+    case FREETPU_ACT_GELU:
+      return true;
+    default:
+      return false;
+  }
+}
+
 inline float fp16_to_fp32(uint16_t h) {
 #if defined(__ARM_NEON) && defined(__aarch64__)
   return vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(h))), 0);
@@ -3073,9 +3086,18 @@ freetpu_status_t freetpu_gemm_unregister_immutable_weights(freetpu_context_t* ct
 
 size_t freetpu_gemm_packed_weight_bytes(uint32_t k_dim, uint32_t n_dim) {
   if (k_dim == 0u || n_dim == 0u) return 0u;
-  const size_t n_pad = static_cast<size_t>(ob::align_up_u32(n_dim, 8u));
-  const size_t k_pad = static_cast<size_t>(ob::align_up_u32(k_dim, 4u));
-  return n_pad * sizeof(int32_t) + (k_pad / 4u) * n_pad * 4u;
+  const uint64_t n_pad = ((static_cast<uint64_t>(n_dim) + 7ULL) / 8ULL) * 8ULL;
+  const uint64_t k_pad = ((static_cast<uint64_t>(k_dim) + 3ULL) / 4ULL) * 4ULL;
+  if (n_pad > std::numeric_limits<uint32_t>::max() ||
+      k_pad > std::numeric_limits<uint32_t>::max()) {
+    return 0u;
+  }
+  const uint64_t bias_bytes = n_pad * sizeof(int32_t);
+  const uint64_t max_size = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+  if (bias_bytes > max_size || n_pad > (max_size - bias_bytes) / k_pad) {
+    return 0u;
+  }
+  return static_cast<size_t>(bias_bytes + k_pad * n_pad);
 }
 
 freetpu_status_t freetpu_gemm_pack_weights_int8(const int8_t* weights_nk,
@@ -3088,7 +3110,7 @@ freetpu_status_t freetpu_gemm_pack_weights_int8(const int8_t* weights_nk,
     return FREETPU_ERR_INVALID_ARG;
   }
   const size_t needed = freetpu_gemm_packed_weight_bytes(k_dim, n_dim);
-  if (out_cap < needed) return FREETPU_ERR_OVERFLOW;
+  if (needed == 0u || out_cap < needed) return FREETPU_ERR_OVERFLOW;
 
   const uint32_t n_pad = ob::align_up_u32(n_dim, 8u);
   const uint32_t k_pad = ob::align_up_u32(k_dim, 4u);
@@ -3663,7 +3685,8 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
   bool has_any_q4_k = false;
   for (uint32_t j = 0; j < num_jobs; ++j) {
     if (!jobs[j].b_nk || !jobs[j].c_mn || jobs[j].n_dim == 0u ||
-        !ob::quant::is_valid_type(jobs[j].is_q4_0)) {
+        !ob::quant::is_valid_type(jobs[j].is_q4_0) ||
+        !ob::is_valid_activation(jobs[j].activation)) {
       return FREETPU_ERR_INVALID_ARG;
     }
     const freetpu_quant_type_t qt = static_cast<freetpu_quant_type_t>(jobs[j].is_q4_0);
@@ -4890,7 +4913,9 @@ freetpu_status_t freetpu_gemm_prepack_quant_batch(freetpu_context_t*            
     return FREETPU_ERR_INVALID_ARG;
   }
   for (uint32_t j = 0u; j < num_jobs; ++j) {
-    if (!jobs[j].b_nk || jobs[j].n_dim == 0u || !ob::quant::is_valid_type(jobs[j].is_q4_0)) {
+    if (!jobs[j].b_nk || jobs[j].n_dim == 0u ||
+        !ob::quant::is_valid_type(jobs[j].is_q4_0) ||
+        !ob::is_valid_activation(jobs[j].activation)) {
       return FREETPU_ERR_INVALID_ARG;
     }
     const freetpu_quant_type_t qt = static_cast<freetpu_quant_type_t>(jobs[j].is_q4_0);

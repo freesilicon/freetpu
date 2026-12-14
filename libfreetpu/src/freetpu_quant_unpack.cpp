@@ -1021,7 +1021,8 @@ void dequant_row_slice_f32(freetpu_quant_type_t type,
                            float* dst_f32) {
   const uint32_t qk = freetpu_quant_block_elements(type);
   const size_t blk_sz = freetpu_quant_block_bytes(type);
-  if (qk == 0u || blk_sz == 0u || tk == 0u || !b_nk || !dst_f32 || (k_dim % qk) != 0u) {
+  if (qk == 0u || blk_sz == 0u || tk == 0u || !b_nk || !dst_f32 || (k_dim % qk) != 0u ||
+      k0 >= k_dim || tk > k_dim - k0) {
     return;
   }
   const uint32_t nb_k = k_dim / qk;
@@ -1150,7 +1151,8 @@ float row_max_abs_f32(freetpu_quant_type_t type,
                       uint32_t tk) {
   const uint32_t qk = freetpu_quant_block_elements(type);
   const size_t blk_sz = freetpu_quant_block_bytes(type);
-  if (qk == 0u || blk_sz == 0u || tk == 0u || !b_nk || (k_dim % qk) != 0u) {
+  if (qk == 0u || blk_sz == 0u || tk == 0u || !b_nk || (k_dim % qk) != 0u ||
+      k0 >= k_dim || tk > k_dim - k0) {
     return 0.0f;
   }
   const uint32_t nb_k = k_dim / qk;
