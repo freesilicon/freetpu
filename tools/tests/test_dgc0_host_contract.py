@@ -1,0 +1,748 @@
+#!/usr/bin/env python3
+"""Deterministic, zero-dependency offline contract tests for tools/dgc0/* host utilities.
+
+Constructs spec-valid synthetic DGC0 / DMG0 / DWS0 / DGD0 / DIVE containers in memory
+(no TPU hardware, no external pip dependencies, no checked-in binary fixtures) and
+verifies parser bounds safety, 32-bit 0xa40 DMA header decoding, bit-exact repacking,
+FC parameter packing/unpacking, external-buffer resizing, VLIW patching, and XOR diffs.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_TOOLS_DIR = _REPO_ROOT / "tools"
+_DGC0_DIR = _TOOLS_DIR / "dgc0"
+for _p in (str(_DGC0_DIR), str(_TOOLS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import bitstream_diff  # noqa: E402
+import dgc0_dump  # noqa: E402
+import dgc0_patcher  # noqa: E402
+import multitile_synth as ms  # noqa: E402
+import sweep_gen  # noqa: E402
+import verify_dma_decoder  # noqa: E402
+
+
+def _align_up(val: int, align: int) -> int:
+    return (val + align - 1) & ~(align - 1)
+
+
+class _ExtendedFBBuilder(sweep_gen.FlatBufferBuilder):
+    """Extends sweep_gen.FlatBufferBuilder with forced-slot & u64 helpers for tests."""
+
+    def place_u64(self, x: int) -> None:
+        self.prep(8, 0)
+        self._place_bytes(struct.pack("<Q", x & 0xFFFFFFFFFFFFFFFF))
+
+    def add_u8_force(self, field_id: int, val: int) -> None:
+        self.place_u8(val)
+        self._slot(field_id)
+
+    def add_i32_force(self, field_id: int, val: int) -> None:
+        self.place_i32(val)
+        self._slot(field_id)
+
+    def add_u32_force(self, field_id: int, val: int) -> None:
+        self.place_u32(val)
+        self._slot(field_id)
+
+    def add_u64_force(self, field_id: int, val: int) -> None:
+        self.place_u64(val)
+        self._slot(field_id)
+
+    def create_u32_vector(self, vals: Sequence[int]) -> int:
+        n = len(vals)
+        self.prep(4, n * 4)
+        for v in reversed(vals):
+            self.place_u32(v)
+        self.place_u32(n)
+        return self.offset()
+
+
+def _build_synthetic_dgd0() -> bytes:
+    fb = _ExtendedFBBuilder()
+    fb.start_table(3)
+    fb.add_u32_force(0, 0)
+    fb.add_u32_force(1, 0)
+    fb.add_u32_force(2, 0)
+    t0 = fb.end_table()
+    tvec = fb.create_uoffset_vector([t0])
+
+    fb.start_table(2)
+    fb.add_uoffset(0, tvec)
+    root = fb.end_table()
+    return fb.finish(root, b"DGD0")
+
+
+def _build_synthetic_multi_executable(param_bytes: int) -> bytes:
+    fb = _ExtendedFBBuilder()
+    p_name = fb.create_string("fc_params")
+    fb.start_table(4)
+    fb.add_u32_force(1, param_bytes)
+    fb.add_uoffset(2, p_name)
+    fb.add_u64_force(3, param_bytes)
+    p0 = fb.end_table()
+    params_vec = fb.create_uoffset_vector([p0])
+
+    ex_name = fb.create_string("fc_exec_0")
+    ex_arch = fb.create_string("buenos_a0")
+    fb.start_table(25)
+    fb.add_uoffset(0, ex_name)
+    fb.add_uoffset(1, ex_arch)
+    fb.add_u32_force(14, 4096)
+    fb.add_uoffset(20, params_vec)
+    fb.add_u64_force(22, 0x0123456789ABCDEF)
+    ex0 = fb.end_table()
+    ex_vec = fb.create_uoffset_vector([ex0])
+
+    fb.start_table(2)
+    fb.add_uoffset(1, ex_vec)
+    root = fb.end_table()
+    return fb.finish(root, b"MEX0")
+
+
+def _build_synthetic_protobuf() -> bytes:
+    """Build a minimal valid protobuf blob covering varint, fixed64, string, fixed32."""
+    out = bytearray()
+    # field 1, wire_type 0 (varint) = 42
+    out.extend(bytes([(1 << 3) | 0, 42]))
+    # field 2, wire_type 2 (string) = "buenos"
+    s = b"buenos"
+    out.extend(bytes([(2 << 3) | 2, len(s)]) + s)
+    # field 3, wire_type 5 (fixed32) = 0x11223344
+    out.append((3 << 3) | 5)
+    out.extend(struct.pack("<I", 0x11223344))
+    # field 4, wire_type 1 (fixed64) = 0x0102030405060708
+    out.append((4 << 3) | 1)
+    out.extend(struct.pack("<Q", 0x0102030405060708))
+    return bytes(out)
+
+
+def _build_synthetic_dws0(ext_sizes: Sequence[int]) -> bytes:
+    fb = _ExtendedFBBuilder()
+
+    # Header table
+    arch_s = fb.create_string("buenos_a0")
+    fb.start_table(2)
+    fb.add_uoffset(0, arch_s)
+    hdr_off = fb.end_table()
+
+    # Tensors: 0=input_0, 1=output_0, 2=ext[0] dive_vm_ir, 3=ext[1] interpreter, 4=ext[2] fc_params
+    tensor_offs: List[int] = []
+    specs = [
+        ("input_0", [1, 16], 1, 1, False, 0),
+        ("output_0", [1, 16], 1, 1, False, 0),
+        ("dive_vm_ir", [ext_sizes[0]], 2, 5, True, 0),
+        ("interpreter_rv64", [ext_sizes[1]], 2, 5, True, 1),
+        ("fc_params", [ext_sizes[2]], 2, 5, True, 2),
+    ]
+    for name, dims, dtype, storage, is_ext, eidx in specs:
+        d_off = fb.create_u32_vector(dims)
+        n_off = fb.create_string(name)
+        fb.start_table(14)
+        fb.add_uoffset(0, d_off)
+        fb.add_u8_force(1, dtype)
+        fb.add_uoffset(2, n_off)
+        fb.add_i32_force(3, -1)
+        fb.add_u8_force(5, storage)
+        if is_ext:
+            fb.add_u8_force(12, 1)
+            fb.add_u64_force(13, eidx)
+        tensor_offs.append(fb.end_table())
+    tensors_vec = fb.create_uoffset_vector(tensor_offs)
+
+    def _tref(idx: int) -> int:
+        fb.start_table(1)
+        fb.add_u32_force(0, idx)
+        return fb.end_table()
+
+    sg_in = fb.create_uoffset_vector([_tref(0)])
+    sg_out = fb.create_uoffset_vector([_tref(1)])
+
+    # Operation 0 with MultiExecutable detail (detail_type == 2)
+    me_bytes = _build_synthetic_multi_executable(ext_sizes[2])
+    me_vec = fb.create_byte_vector(me_bytes)
+    fb.start_table(2)
+    fb.add_uoffset(0, me_vec)
+    det_off = fb.end_table()
+
+    op_name = fb.create_string("custom_fc_op")
+    op_in = fb.create_uoffset_vector([_tref(0)])
+    op_out = fb.create_uoffset_vector([_tref(1)])
+    fb.start_table(6)
+    fb.add_u8_force(0, 2)
+    fb.add_uoffset(1, det_off)
+    fb.add_uoffset(3, op_in)
+    fb.add_uoffset(4, op_out)
+    fb.add_uoffset(5, op_name)
+    op0 = fb.end_table()
+    ops_vec = fb.create_uoffset_vector([op0])
+
+    sg_name = fb.create_string("main")
+    fb.start_table(5)
+    fb.add_uoffset(0, tensors_vec)
+    fb.add_uoffset(1, sg_in)
+    fb.add_uoffset(2, sg_out)
+    fb.add_uoffset(3, ops_vec)
+    fb.add_uoffset(4, sg_name)
+    sg0 = fb.end_table()
+    sgs_vec = fb.create_uoffset_vector([sg0])
+
+    model_id = fb.create_string("synthetic_fc_16x16")
+    rel_ver = fb.create_string("0.0.0-offline")
+    pb_vec = fb.create_byte_vector(_build_synthetic_protobuf())
+
+    fb.start_table(19)
+    fb.add_u32_force(0, 1)
+    fb.add_u8_force(1, 1)
+    fb.add_uoffset(2, hdr_off)
+    fb.add_uoffset(3, sgs_vec)
+    fb.add_uoffset(4, model_id)
+    fb.add_u64_force(10, 123456)
+    fb.add_uoffset(15, pb_vec)
+    fb.add_uoffset(18, rel_ver)
+    root = fb.end_table()
+    return fb.finish(root, b"DWS0")
+
+
+def _build_synthetic_dive(chunks: Sequence[bytes]) -> bytes:
+    fb = _ExtendedFBBuilder()
+
+    # Build hardware instruction chunks (slot 3)
+    chunk_tables: List[int] = []
+    for raw_c in chunks:
+        bvec = fb.create_byte_vector(raw_c)
+        fb.start_table(1)
+        fb.add_uoffset(0, bvec)
+        chunk_tables.append(fb.end_table())
+    chunks_vec = fb.create_uoffset_vector(chunk_tables)
+
+    # Build functions[0] with DispatchHardwareInstruction (47) and PutBits (50)
+    op_offs: List[int] = []
+    for idx in range(len(chunks)):
+        fb.start_table(2)
+        fb.add_u32_force(0, idx)
+        fb.add_u32_force(1, idx + 1)
+        d_off = fb.end_table()
+        oname = fb.create_string(f"dispatch_chunk_{idx}")
+        fb.start_table(5)
+        fb.add_u8_force(0, 47)
+        fb.add_uoffset(1, d_off)
+        fb.add_uoffset(4, oname)
+        op_offs.append(fb.end_table())
+
+    # PutBits op targeting chunk 0 @ offset 37, width 64
+    fb.start_table(3)
+    fb.add_u32_force(0, 0)
+    fb.add_u64_force(1, 37)
+    fb.add_u32_force(2, 64)
+    pb_det = fb.end_table()
+    pb_name = fb.create_string("patch_dram_addr")
+    fb.start_table(5)
+    fb.add_u8_force(0, 50)
+    fb.add_uoffset(1, pb_det)
+    fb.add_uoffset(4, pb_name)
+    op_offs.append(fb.end_table())
+    ops_vec = fb.create_uoffset_vector(op_offs)
+
+    fn_name = fb.create_string("entry")
+    in_vals = fb.create_i32_vector([0])
+    out_vals = fb.create_i32_vector([1])
+    fb.start_table(5)
+    fb.add_uoffset(1, in_vals)
+    fb.add_uoffset(2, out_vals)
+    fb.add_uoffset(3, ops_vec)
+    fb.add_uoffset(4, fn_name)
+    fn0 = fb.end_table()
+    fns_vec = fb.create_uoffset_vector([fn0])
+
+    p_in = fb.create_i32_vector([0])
+    p_out = fb.create_i32_vector([1])
+    fb.start_table(9)
+    fb.add_uoffset(1, fns_vec)
+    fb.add_uoffset(3, chunks_vec)
+    fb.add_uoffset(4, p_in)
+    fb.add_uoffset(5, p_out)
+    root = fb.end_table()
+    return fb.finish(root, b"DIVE")
+
+
+def _build_synthetic_dgc0(
+    *,
+    dma_transfer_bytes: int = 16384,
+    alignment: int = 64,
+    pad_byte: int = 0x0A,
+    weights_nk: Optional[Sequence[Sequence[int]]] = None,
+    bias_n: Optional[Sequence[int]] = None,
+) -> bytes:
+    """Assemble a spec-valid synthetic DGC0 container with exact 4096 B DGD0 and 64 B DWS0/ext alignment."""
+    if weights_nk is None or bias_n is None:
+        weights_nk = [[((r * 7 + c * 3) % 255) - 128 for c in range(16)] for r in range(16)]
+        bias_n = [r * 100 - 500 for r in range(16)]
+
+    chunk0 = ms.build_dma_a40_chunk(pid=9, n_bytes=dma_transfer_bytes, f0_hi_word=0x01)
+    chunk1 = bytes((i * 13 + 7) & 0xFF for i in range(64))
+    ext0 = _build_synthetic_dive([chunk0, chunk1])
+    # Synthetic marker header matching dgc0_dump's rv64_dive_interpreter detector (not real code)
+    ext1 = bytes.fromhex("6f0040036f00c001") + bytes(56)
+    ext2 = dgc0_patcher.pack_buenos_fc_params(weights_nk, bias_n)
+    exts = [ext0, ext1, ext2]
+
+    dgd0 = _build_synthetic_dgd0()
+    dws0 = _build_synthetic_dws0([len(e) for e in exts])
+
+    # Manual FlatBuffer header layout so DGD0 starts at exact 0x1000 (4096 B) and DWS0 is 64 B aligned.
+    # Layout inside header:
+    #   0x0000: u32 root_offset (= 0x0020)
+    #   0x0004: b"DGC0"
+    #   0x0008: root vtable (20 B: vt_size=20, obj_size=44, 8 slots)
+    #   0x0020: root table (44 B)
+    #   0x0050: extbuf shared vtable (8 B: vt_size=8, obj_size=20, slot0=4, slot1=12)
+    #   0x0060: extbufs uoffset vector (4 + 3*4 = 16 B)
+    #   0x0070: extbuf[0..2] tables (3 * 20 = 60 B -> ends at 0x00ac)
+    #   0x0ffc: u32 len(dgd0), followed by dgd0 at 0x1000 (4096 B aligned)
+    #   dws_off - 4: u32 len(dws0), followed by dws0 at dws_off (64 B aligned)
+    dgd_off = 4096
+    dws_off = _align_up(dgd_off + len(dgd0) + 4, 64)
+    eff_align = alignment if alignment > 0 else 64
+    header_end = _align_up(dws_off + len(dws0), max(eff_align, 64))
+
+    hdr = bytearray(header_end)
+    root_pos = 0x0020
+    root_vt = 0x0008
+    struct.pack_into("<I", hdr, 0, root_pos)
+    hdr[4:8] = b"DGC0"
+
+    # Root table field layout (relative to root_pos=0x20):
+    #   +0:  soff (i32) = root_pos - root_vt = 0x18
+    #   +4:  slot 0 (dws0 uoffset)
+    #   +8:  slot 1 (dgd0 uoffset)
+    #   +12: slot 3 (version u32)
+    #   +16: slot 4 (model_hash u64)
+    #   +24: slot 5 (compiler_cl u64)
+    #   +32: slot 6 (alignment u32)
+    #   +36: slot 7 (external_buffers uoffset)
+    #   total obj_size = 40
+    struct.pack_into("<10H", hdr, root_vt, 20, 40, 4, 8, 0, 12, 16, 24, 32, 36)
+    struct.pack_into("<i", hdr, root_pos, root_pos - root_vt)
+    struct.pack_into("<I", hdr, root_pos + 4, (dws_off - 4) - (root_pos + 4))
+    struct.pack_into("<I", hdr, root_pos + 8, (dgd_off - 4) - (root_pos + 8))
+    struct.pack_into("<I", hdr, root_pos + 12, 2)
+    struct.pack_into("<Q", hdr, root_pos + 16, 0xCAFEBABE12345678)
+    struct.pack_into("<Q", hdr, root_pos + 24, 987654321)
+    struct.pack_into("<I", hdr, root_pos + 32, alignment)
+
+    ext_vec_pos = 0x0060
+    struct.pack_into("<I", hdr, root_pos + 36, ext_vec_pos - (root_pos + 36))
+
+    # Shared ExternalBuffer vtable & tables
+    ext_vt = 0x0050
+    struct.pack_into("<4H", hdr, ext_vt, 8, 20, 4, 12)
+    struct.pack_into("<I", hdr, ext_vec_pos, len(exts))
+
+    # Compute external buffer offsets after header_end
+    ext_offs: List[int] = []
+    cur = header_end
+    for eb in exts:
+        cur = _align_up(cur, eff_align)
+        ext_offs.append(cur)
+        cur += len(eb)
+
+    for idx, (eo, eb) in enumerate(zip(ext_offs, exts)):
+        ep = 0x0070 + idx * 20
+        slot_pos = ext_vec_pos + 4 + 4 * idx
+        struct.pack_into("<I", hdr, slot_pos, ep - slot_pos)
+        struct.pack_into("<i", hdr, ep, ep - ext_vt)
+        struct.pack_into("<Q", hdr, ep + 4, eo)
+        struct.pack_into("<Q", hdr, ep + 12, len(eb))
+
+    # Write DGD0 and DWS0 byte vectors
+    struct.pack_into("<I", hdr, dgd_off - 4, len(dgd0))
+    hdr[dgd_off : dgd_off + len(dgd0)] = dgd0
+    struct.pack_into("<I", hdr, dws_off - 4, len(dws0))
+    hdr[dws_off : dws_off + len(dws0)] = dws0
+
+    # Assemble full container with pad_byte in external gaps and trailing alignment
+    out = bytearray(hdr)
+    for eo, eb in zip(ext_offs, exts):
+        if eo > len(out):
+            out.extend(bytes([pad_byte]) * (eo - len(out)))
+        out.extend(eb)
+    final_len = _align_up(len(out), eff_align)
+    if final_len > len(out):
+        out.extend(bytes([pad_byte]) * (final_len - len(out)))
+    return bytes(out)
+
+
+def _build_synthetic_dmg0(dgc0_blobs: Sequence[Tuple[str, bytes]]) -> bytes:
+    fb = _ExtendedFBBuilder()
+    graph_tables: List[int] = []
+    for name, dgc0_raw in dgc0_blobs:
+        n_off = fb.create_string(name)
+        b_off = fb.create_byte_vector(dgc0_raw)
+        fb.start_table(2)
+        fb.add_uoffset(0, n_off)
+        fb.add_uoffset(1, b_off)
+        graph_tables.append(fb.end_table())
+    g_vec = fb.create_uoffset_vector(graph_tables)
+
+    fb.start_table(4)
+    fb.add_u64_force(0, 1)
+    fb.add_uoffset(2, g_vec)
+    fb.add_u32_force(3, 7)
+    root = fb.end_table()
+    return fb.finish(root, b"DMG0")
+
+
+class TestDmaHeaderDecoder(unittest.TestCase):
+    """Verify 32-bit 0xa40 DMA transfer byte decoding matches verify_dma_decoder."""
+
+    def test_32bit_transfer_sizes_above_8kib(self) -> None:
+        # Previously truncated via 13-bit mask (0x1FFF), wrapping 8193 -> 1 and 16384 -> 8192.
+        for n_bytes in (1, 16, 4096, 8192, 8193, 16384, 65536, 262144, 16777216, (1 << 32)):
+            chunk = ms.build_dma_a40_chunk(pid=17, n_bytes=n_bytes, f0_hi_word=0x22)
+            dec = dgc0_dump.decode_buenos_dma_header(chunk)
+            self.assertIsNotNone(dec)
+            assert dec is not None
+            ref = verify_dma_decoder.decode_0xa40(verify_dma_decoder.read_u64_words(chunk))
+            self.assertEqual(dec["producer_transfer_bytes"], n_bytes)
+            self.assertEqual(dec["consumer_transfer_bytes"], n_bytes)
+            self.assertEqual(dec["producer_transfer_bytes"], ref["prod_bytes"])
+            self.assertEqual(dec["consumer_transfer_bytes"], ref["cons_bytes"])
+            self.assertEqual(dec["hw_seq_id"], 17)
+            self.assertEqual(dec["dma_channel_tag"], "0x22")
+
+    def test_non_dma_or_short_chunk_returns_none(self) -> None:
+        self.assertIsNone(dgc0_dump.decode_buenos_dma_header(b"\x40\x0a" + b"\x00" * 61))
+        self.assertIsNone(dgc0_dump.decode_buenos_dma_header(b"\x00" * 64))
+
+
+class TestFBReaderAndContainerBounds(unittest.TestCase):
+    """Verify FBReader and container parsers fail closed on malformed / truncated inputs."""
+
+    def test_negative_offset_does_not_wrap_around(self) -> None:
+        r = dgc0_dump.FBReader(b"\x01\x02\x03\x04\x05\x06\x07\x08")
+        with self.assertRaises(ValueError):
+            r.u8(-1)
+        with self.assertRaises(ValueError):
+            r.u16(-2)
+        with self.assertRaises(ValueError):
+            r.u32(-4)
+        with self.assertRaises(ValueError):
+            r.u64(-8)
+
+    def test_negative_vtable_pointer_raises(self) -> None:
+        # Table at offset 8 with soff = +100 -> vt_pos = 8 - 100 = -92
+        buf = bytearray(32)
+        struct.pack_into("<I", buf, 0, 8)
+        struct.pack_into("<i", buf, 8, 100)
+        r = dgc0_dump.FBReader(bytes(buf))
+        with self.assertRaises(ValueError):
+            r.read_vtable(8)
+
+    def test_truncated_byte_vector_and_string_raise(self) -> None:
+        fb = _ExtendedFBBuilder()
+        s = fb.create_string("hello_world")
+        b = fb.create_byte_vector(b"abcdefghijkl")
+        fb.start_table(2)
+        fb.add_uoffset(0, s)
+        fb.add_uoffset(1, b)
+        root = fb.end_table()
+        raw = fb.finish(root, b"TEST")
+
+        # Valid parse succeeds
+        r_ok = dgc0_dump.FBReader(raw)
+        rt = r_ok.root_offset()
+        self.assertEqual(r_ok.string(r_ok.field_pos(rt, 0)), "hello_world")
+        _, blen, bbytes = r_ok.byte_vector(r_ok.field_pos(rt, 1))
+        self.assertEqual((blen, bbytes), (12, b"abcdefghijkl"))
+
+        # Truncating the tail must raise ValueError on both string and byte_vector
+        fb_str = _ExtendedFBBuilder()
+        s_only = fb_str.create_string("hello_world_long_string")
+        fb_str.start_table(1)
+        fb_str.add_uoffset(0, s_only)
+        raw_str = fb_str.finish(fb_str.end_table(), b"TEST")
+        r_str_bad = dgc0_dump.FBReader(raw_str[:-4])
+        with self.assertRaises(ValueError):
+            r_str_bad.string(r_str_bad.field_pos(r_str_bad.root_offset(), 0))
+
+        fb_bv = _ExtendedFBBuilder()
+        b_only = fb_bv.create_byte_vector(b"0123456789abcdef")
+        fb_bv.start_table(1)
+        fb_bv.add_uoffset(0, b_only)
+        raw_bv = fb_bv.finish(fb_bv.end_table(), b"TEST")
+        r_bv_bad = dgc0_dump.FBReader(raw_bv[:-4])
+        with self.assertRaises(ValueError):
+            r_bv_bad.byte_vector(r_bv_bad.field_pos(r_bv_bad.root_offset(), 0))
+
+    def test_truncated_dgc0_external_buffer_rejected(self) -> None:
+        raw = _build_synthetic_dgc0()
+        truncated = raw[:-128]
+        with self.assertRaises(ValueError):
+            dgc0_dump.parse_dgc0(truncated)
+        with self.assertRaises(ValueError):
+            dgc0_patcher.Dgc0Image(truncated)
+
+    def test_invalid_magic_and_short_blob_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            dgc0_dump.parse_container(b"short")
+        with self.assertRaises(ValueError):
+            dgc0_dump.parse_container(b"\x00\x00\x00\x00NOPE\x00\x00\x00\x00")
+
+
+class TestDgc0DumpAndDmg0Contract(unittest.TestCase):
+    """End-to-end offline tests for dgc0_dump on synthetic DGC0 & DMG0 containers."""
+
+    def test_parse_dgc0_and_extract(self) -> None:
+        raw = _build_synthetic_dgc0(dma_transfer_bytes=32768)
+        with tempfile.TemporaryDirectory() as tmp:
+            ext_dir = Path(tmp) / "extracted"
+            parsed = dgc0_dump.parse_container(raw, extract_dir=ext_dir)
+            self.assertEqual(parsed["container_type"], "DGC0")
+            self.assertEqual(parsed["version"], 2)
+            self.assertEqual(parsed["alignment"], 64)
+            self.assertEqual(parsed["package_dws0"]["header"]["target_architecture"], "buenos_a0")
+            self.assertEqual(parsed["package_dws0"]["model_identifier"], "synthetic_fc_16x16")
+            pb_fields = parsed["package_dws0"]["compiler_options_pb"]["fields"]
+            self.assertEqual(pb_fields[0], {"field": 1, "wire_type": "varint", "value": 42})
+            self.assertEqual(pb_fields[1], {"field": 2, "wire_type": "string", "value": "buenos"})
+
+            ebs = parsed["external_buffers"]
+            self.assertEqual(len(ebs), 3)
+            self.assertEqual(ebs[0]["kind"], "dive_vm_ir")
+            self.assertEqual(ebs[1]["kind"], "rv64_dive_interpreter")
+            self.assertEqual(ebs[2]["kind"], "tpu_parameters")
+            self.assertEqual(ebs[2]["size_bytes"], 320)
+
+            ch0 = ebs[0]["dive_module"]["hardware_instruction_chunks"][0]
+            self.assertEqual(ch0["dispatch_op_name"], "dispatch_chunk_0")
+            self.assertEqual(ch0["decoded_dma_head_64b"]["producer_transfer_bytes"], 32768)
+            self.assertEqual(ch0["decoded_dma_head_64b"]["consumer_transfer_bytes"], 32768)
+
+            # Verify extracted artifacts exist and match hashes
+            self.assertTrue((ext_dir / "dws0.bin").is_file())
+            self.assertTrue((ext_dir / "dgd0.bin").is_file())
+            self.assertTrue((ext_dir / "multi_executable.bin").is_file())
+            self.assertTrue((ext_dir / "compiler_options.pb").is_file())
+            self.assertTrue((ext_dir / "ext_0_dive.bin").is_file())
+            self.assertTrue((ext_dir / "ext_1_interpreter_rv64.bin").is_file())
+            self.assertTrue((ext_dir / "ext_2_params.bin").is_file())
+            self.assertTrue((ext_dir / "vliw_chunks" / "chunk_00_dispatch_chunk_0.bin").is_file())
+
+            summary = dgc0_dump.format_summary(parsed)
+            self.assertIn("[DGC0]", summary)
+            self.assertIn("bytes=32768", summary)
+
+    def test_parse_dmg0_multi_graph(self) -> None:
+        g0 = _build_synthetic_dgc0(dma_transfer_bytes=16384)
+        g1 = _build_synthetic_dgc0(dma_transfer_bytes=65536)
+        dmg0 = _build_synthetic_dmg0([("prefill", g0), ("decode", g1)])
+        parsed = dgc0_dump.parse_container(dmg0)
+        self.assertEqual(parsed["container_type"], "DMG0")
+        self.assertEqual(len(parsed["graphs"]), 2)
+        self.assertEqual(parsed["graphs"][0]["name"], "prefill")
+        self.assertEqual(
+            parsed["graphs"][1]["dgc0"]["external_buffers"][0]["dive_module"]["hardware_instruction_chunks"][0][
+                "decoded_dma_head_64b"
+            ]["producer_transfer_bytes"],
+            65536,
+        )
+        self.assertIn("[DMG0]", dgc0_dump.format_summary(parsed))
+
+
+class TestDgc0PatcherContract(unittest.TestCase):
+    """Offline tests for FC parameter pack/unpack, Dgc0Image round-trip, and patching."""
+
+    def test_fc_params_bijection_and_edge_cases(self) -> None:
+        for N, K in ((4, 8), (16, 16), (3, 12)):
+            w = [[-128 if (r + c) % 5 == 0 else (127 if (r + c) % 7 == 0 else ((r * 19 - c * 11) % 255) - 128) for c in range(K)] for r in range(N)]
+            b = [-2147483648 if r == 0 else (2147483647 if r == N - 1 else r * -37) for r in range(N)]
+            blob = dgc0_patcher.pack_buenos_fc_params(w, b)
+            self.assertEqual(len(blob), 4 * N + N * K)
+            uw, ub = dgc0_patcher.unpack_buenos_fc_params(blob, N, K)
+            self.assertEqual(uw, w)
+            self.assertEqual(ub, b)
+
+        # Verify validation rejects invalid dimensions & values instead of silent truncation
+        with self.assertRaises(ValueError):
+            dgc0_patcher.unpack_buenos_fc_params(bytes(4 * 2 + 2 * 5), N=2, K=5)
+        with self.assertRaises(ValueError):
+            dgc0_patcher.unpack_buenos_fc_params(b"", N=0, K=4)
+        with self.assertRaises(ValueError):
+            dgc0_patcher.unpack_buenos_fc_params(b"", N=4, K=0)
+        with self.assertRaises(ValueError):
+            dgc0_patcher.pack_buenos_fc_params([[], [1, 2, 3, 4]], [0, 0])
+        with self.assertRaises(ValueError):
+            dgc0_patcher.pack_buenos_fc_params([[0, 0, 0, 128]], [0])
+        with self.assertRaises(ValueError):
+            dgc0_patcher.pack_buenos_fc_params([[0, 0, 0, 0]], [2147483648])
+
+    def test_roundtrip_bit_exact_and_patch_operations(self) -> None:
+        raw = _build_synthetic_dgc0(dma_transfer_bytes=16384)
+        orig_sha = hashlib.sha256(raw).hexdigest()
+
+        # 1. Exact bit-for-bit round-trip
+        img = dgc0_patcher.Dgc0Image(raw)
+        rt = img.repack()
+        self.assertEqual(rt, raw)
+        self.assertEqual(hashlib.sha256(rt).hexdigest(), orig_sha)
+
+        # 2. Resize ExternalBuffer[2] (320 B -> 512 B) and verify DWS0 + MultiExecutable updates
+        bigger_w = [[1 if r == c % 16 else -1 for c in range(28)] for r in range(16)]
+        bigger_b = [r for r in range(16)]
+        bigger_params = dgc0_patcher.pack_buenos_fc_params(bigger_w, bigger_b)
+        self.assertEqual(len(bigger_params), 512)
+        img.patch_external_buffer(2, bigger_params)
+        resized = img.repack()
+        self.assertEqual(len(resized) % 64, 0)
+        parsed = dgc0_dump.parse_dgc0(resized)
+        self.assertEqual(parsed["external_buffers"][2]["size_bytes"], 512)
+        param_tensor = parsed["package_dws0"]["sub_graphs"][0]["tensors"][4]
+        self.assertEqual(param_tensor["dims"], [512])
+        me_param = parsed["package_dws0"]["sub_graphs"][0]["operations"][0]["detail"]["multi_executable"][
+            "executables"
+        ][0]["parameters"][0]
+        self.assertEqual(me_param["size_bytes_u32"], 512)
+        self.assertEqual(me_param["size_bytes_u64"], 512)
+
+        # 3. In-place VLIW chunk patch (identity preserves SHA-256; modified updates DMA bytes; wrong len raises)
+        img2 = dgc0_patcher.Dgc0Image(raw)
+        c0_meta = dgc0_dump.parse_dgc0(raw)["external_buffers"][0]["dive_module"]["hardware_instruction_chunks"][0]
+        c0_orig = raw[c0_meta["offset_in_dgc0"] : c0_meta["offset_in_dgc0"] + c0_meta["size_bytes"]]
+        img2.patch_vliw_chunk(0, c0_orig)
+        self.assertEqual(hashlib.sha256(img2.repack()).hexdigest(), orig_sha)
+
+        c0_new = ms.build_dma_a40_chunk(pid=9, n_bytes=262144, f0_hi_word=0x01)
+        img2.patch_vliw_chunk(0, c0_new)
+        vliw_patched = img2.repack()
+        vliw_parsed = dgc0_dump.parse_dgc0(vliw_patched)
+        self.assertEqual(
+            vliw_parsed["external_buffers"][0]["dive_module"]["hardware_instruction_chunks"][0][
+                "decoded_dma_head_64b"
+            ]["producer_transfer_bytes"],
+            262144,
+        )
+        with self.assertRaises(ValueError):
+            img2.patch_vliw_chunk(0, c0_new[:-8])
+
+    def test_rejects_non_power_of_two_alignment_and_overlapping_extbufs(self) -> None:
+        raw = bytearray(_build_synthetic_dgc0())
+        # Corrupt alignment field (root_pos=0x20, slot 6 at +32) to 48 (not a power of two)
+        bad_align = bytearray(raw)
+        struct.pack_into("<I", bad_align, 0x20 + 32, 48)
+        with self.assertRaises(ValueError):
+            dgc0_patcher.Dgc0Image(bytes(bad_align))
+
+        # Corrupt ExternalBuffer[1].offset (at 0x70 + 20 + 4) to overlap ExternalBuffer[0]
+        bad_overlap = bytearray(raw)
+        ext0_off = struct.unpack_from("<Q", raw, 0x70 + 4)[0]
+        struct.pack_into("<Q", bad_overlap, 0x70 + 20 + 4, ext0_off)
+        with self.assertRaises(ValueError):
+            dgc0_patcher.Dgc0Image(bytes(bad_overlap))
+
+
+class TestBitstreamDiffContract(unittest.TestCase):
+    """Offline tests for bitstream_diff VLIW XOR diffing and container comparison."""
+
+    def test_diff_vliw_chunks_full_words_and_non_8b_tail(self) -> None:
+        a = bytes(range(16))
+        self.assertTrue(bitstream_diff.diff_vliw_chunks(a, a)["identical"])
+
+        # Flip 2 bits in word 1 (byte 8, bits 0 and 1 -> global bits 64..65)
+        b = bytearray(a)
+        b[8] ^= 0x03
+        d = bitstream_diff.diff_vliw_chunks(a, bytes(b))
+        self.assertFalse(d["identical"])
+        self.assertEqual(d["changed_u64_words"], 1)
+        self.assertEqual(d["changed_bits_in_common"], 2)
+        self.assertEqual(d["word_diffs"][0]["word_bit_ranges"], [[0, 1]])
+        self.assertEqual(d["word_diffs"][0]["global_bit_ranges"], [[64, 65]])
+
+        # Non-8-byte-aligned trailing byte diff (10 B chunks differing only at byte 9, bit 2 -> global bit 74)
+        ta = bytes(10)
+        tb = bytearray(10)
+        tb[9] = 0x04
+        dt = bitstream_diff.diff_vliw_chunks(ta, bytes(tb))
+        self.assertFalse(dt["identical"])
+        self.assertEqual(dt["changed_u64_words"], 1)
+        self.assertEqual(dt["changed_bits_in_common"], 1)
+        self.assertEqual(dt["word_diffs"][0]["byte_offset"], 8)
+        self.assertEqual(dt["word_diffs"][0]["global_bit_ranges"], [[74, 74]])
+
+        with self.assertRaises(ValueError):
+            bitstream_diff.diff_vliw_chunks(a, a, max_words=-1)
+
+    def test_compare_pair_and_cli_roundtrip(self) -> None:
+        base_raw = _build_synthetic_dgc0(dma_transfer_bytes=16384)
+        img = dgc0_patcher.Dgc0Image(base_raw)
+        img.patch_vliw_chunk(0, ms.build_dma_a40_chunk(pid=9, n_bytes=65536, f0_hi_word=0x01))
+        targ_raw = img.repack()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            base_p = tmp_dir / "base.dgc0"
+            targ_p = tmp_dir / "targ.dgc0"
+            out_p = tmp_dir / "patched.dgc0"
+            json_p = tmp_dir / "diff.json"
+            base_p.write_bytes(base_raw)
+            targ_p.write_bytes(targ_raw)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_dump = dgc0_dump.main([str(base_p), "--stdout-json"])
+                rc_rt = dgc0_patcher.main([str(base_p), "--roundtrip"])
+                rc_patch = dgc0_patcher.main([str(base_p), "--patch-fc-identity", "16", "-o", str(out_p)])
+                rc_diff = bitstream_diff.main([str(base_p), str(targ_p), "--json", str(json_p)])
+
+            self.assertEqual((rc_dump, rc_rt, rc_patch, rc_diff), (0, 0, 0, 0))
+            self.assertTrue(out_p.is_file())
+            self.assertEqual(len(out_p.read_bytes()), len(base_raw))
+            reports = json.loads(json_p.read_text(encoding="utf-8"))
+            self.assertEqual(len(reports), 1)
+            self.assertTrue(reports[0]["rv64_interpreter_parity"]["identical"])
+            self.assertTrue(reports[0]["parameters_diff"]["identical"])
+            ch0_diff = reports[0]["vliw_chunk_diffs"][0]
+            self.assertEqual(ch0_diff["baseline_dma_head"]["producer_transfer_bytes"], 16384)
+            self.assertEqual(ch0_diff["target_dma_head"]["producer_transfer_bytes"], 65536)
+            self.assertFalse(ch0_diff["vliw_xor"]["identical"])
+            self.assertGreater(ch0_diff["vliw_xor"]["changed_bits_in_common"], 0)
+
+
+class TestSweepGenOfflineValidation(unittest.TestCase):
+    """Verify sweep_gen's pure-Python TFLite v3 FlatBuffer builder & schema validator offline."""
+
+    def test_generated_tflite_v3_models_validate_strictly(self) -> None:
+        for builder in (
+            lambda: sweep_gen.make_relu([1, 16], "test_relu"),
+            lambda: sweep_gen.make_fc_int8(1, 16, 16, "test_fc_1x16x16"),
+        ):
+            blob, in_bytes, ref_bytes, meta = builder()
+            self.assertEqual(blob[4:8], b"TFL3")
+            self.assertGreater(len(in_bytes), 0)
+            self.assertGreater(len(ref_bytes), 0)
+            self.assertIn("op", meta)
+            report = sweep_gen.validate_tflite_strict(blob)
+            self.assertEqual(report["version"], 3)
+            self.assertGreaterEqual(len(report["operators"]), 1)
+
+            bad_magic = bytearray(blob)
+            bad_magic[4:8] = b"NOPE"
+            with self.assertRaises(AssertionError):
+                sweep_gen.validate_tflite_strict(bytes(bad_magic))
+
+
+if __name__ == "__main__":
+    unittest.main()

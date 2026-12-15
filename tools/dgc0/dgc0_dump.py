@@ -174,22 +174,34 @@ class FBReader:
     def __init__(self, data: bytes) -> None:
         self.data = data
 
+    def _check_bounds(self, off: int, size: int) -> None:
+        if off < 0 or size < 0 or off + size > len(self.data):
+            raise ValueError(
+                f"FlatBuffer read out of bounds: offset={off}, size={size}, buffer_len={len(self.data)}"
+            )
+
     def u8(self, off: int) -> int:
+        self._check_bounds(off, 1)
         return self.data[off]
 
     def i16(self, off: int) -> int:
+        self._check_bounds(off, 2)
         return struct.unpack_from("<h", self.data, off)[0]
 
     def u16(self, off: int) -> int:
+        self._check_bounds(off, 2)
         return struct.unpack_from("<H", self.data, off)[0]
 
     def i32(self, off: int) -> int:
+        self._check_bounds(off, 4)
         return struct.unpack_from("<i", self.data, off)[0]
 
     def u32(self, off: int) -> int:
+        self._check_bounds(off, 4)
         return struct.unpack_from("<I", self.data, off)[0]
 
     def u64(self, off: int) -> int:
+        self._check_bounds(off, 8)
         return struct.unpack_from("<Q", self.data, off)[0]
 
     def root_offset(self) -> int:
@@ -205,16 +217,26 @@ class FBReader:
         soff = self.i32(table_pos)
         vt_pos = table_pos - soff
         vt_size = self.u16(vt_pos)
+        if vt_size < 4 or (vt_size & 1) != 0:
+            raise ValueError(f"Invalid FlatBuffer vtable size {vt_size} at 0x{vt_pos:x}")
+        self._check_bounds(vt_pos, vt_size)
         obj_size = self.u16(vt_pos + 2)
-        nslots = max(0, (vt_size - 4) // 2)
+        if obj_size < 4:
+            raise ValueError(f"Invalid FlatBuffer object size {obj_size} at 0x{table_pos:x}")
+        self._check_bounds(table_pos, obj_size)
+        nslots = (vt_size - 4) // 2
         slots = [self.u16(vt_pos + 4 + 2 * i) for i in range(nslots)]
         return vt_pos, vt_size, obj_size, slots
 
     def field_pos(self, table_pos: int, slot_id: int) -> Optional[int]:
-        _, _, _, slots = self.read_vtable(table_pos)
-        if slot_id >= len(slots) or slots[slot_id] == 0:
+        _, _, obj_size, slots = self.read_vtable(table_pos)
+        if slot_id < 0 or slot_id >= len(slots) or slots[slot_id] == 0:
             return None
-        return table_pos + slots[slot_id]
+        if slots[slot_id] >= obj_size:
+            raise ValueError(f"FlatBuffer slot {slot_id} offset {slots[slot_id]} >= object_size {obj_size}")
+        pos = table_pos + slots[slot_id]
+        self._check_bounds(pos, 1)
+        return pos
 
     def uoffset(self, field_pos: int) -> int:
         return field_pos + self.u32(field_pos)
@@ -222,36 +244,43 @@ class FBReader:
     def string(self, field_pos: int) -> str:
         pos = self.uoffset(field_pos)
         length = self.u32(pos)
+        self._check_bounds(pos + 4, length)
         return self.data[pos + 4 : pos + 4 + length].decode("utf-8", errors="replace")
 
     def byte_vector(self, field_pos: int) -> Tuple[int, int, bytes]:
         pos = self.uoffset(field_pos)
         length = self.u32(pos)
         start = pos + 4
+        self._check_bounds(start, length)
         return start, length, self.data[start : start + length]
 
     def uoffset_vector(self, field_pos: int) -> List[int]:
         pos = self.uoffset(field_pos)
         count = self.u32(pos)
+        self._check_bounds(pos + 4, count * 4)
         return [self.uoffset(pos + 4 + 4 * i) for i in range(count)]
 
     def u32_vector(self, field_pos: int) -> List[int]:
         pos = self.uoffset(field_pos)
         count = self.u32(pos)
+        self._check_bounds(pos + 4, count * 4)
         return list(struct.unpack_from(f"<{count}I", self.data, pos + 4))
 
     def i32_vector(self, field_pos: int) -> List[int]:
         pos = self.uoffset(field_pos)
         count = self.u32(pos)
+        self._check_bounds(pos + 4, count * 4)
         return list(struct.unpack_from(f"<{count}i", self.data, pos + 4))
 
     def string_vector(self, field_pos: int) -> List[str]:
         pos = self.uoffset(field_pos)
         count = self.u32(pos)
+        self._check_bounds(pos + 4, count * 4)
         out: List[str] = []
         for i in range(count):
             sp = self.uoffset(pos + 4 + 4 * i)
             slen = self.u32(sp)
+            self._check_bounds(sp + 4, slen)
             out.append(self.data[sp + 4 : sp + 4 + slen].decode("utf-8", errors="replace"))
         return out
 
@@ -625,8 +654,8 @@ def decode_buenos_dma_header(chunk_bytes: bytes) -> Optional[Dict[str, Any]]:
         return None
     seq_id = (words[0] >> 12) & 0xFFFF
     dma_channel_tag = (words[0] >> 32) & 0xFF
-    prod_bytes_minus_1 = (words[6] >> 51) & 0x1FFF
-    cons_bytes_minus_1 = (words[7] >> 19) & 0x1FFF
+    prod_bytes_minus_1 = ((words[6] >> 51) | ((words[7] & 0x7FFFF) << 13)) & 0xFFFFFFFF
+    cons_bytes_minus_1 = (words[7] >> 19) & 0xFFFFFFFF
     return {
         "header_12b": f"0x{header12:03x}",
         "hw_seq_id": seq_id,
@@ -827,6 +856,11 @@ def parse_dgc0(blob: bytes, extract_dir: Optional[Path] = None, prefix: str = ""
         for ei, ep in enumerate(r.uoffset_vector(f7)):
             eoff = r.u64(r.field_pos(ep, 0)) if r.field_pos(ep, 0) is not None else 0
             esz = r.u64(r.field_pos(ep, 1)) if r.field_pos(ep, 1) is not None else 0
+            if eoff + esz > len(blob):
+                raise ValueError(
+                    f"DGC0 ExternalBuffer[{ei}] out of bounds: offset=0x{eoff:x}, "
+                    f"size={esz}, container_size={len(blob)}"
+                )
             eblob = blob[eoff : eoff + esz]
             tname = ext_tensor_names.get(ei, f"ext_{ei}")
             kind = "raw_params_or_data"
@@ -877,6 +911,11 @@ def parse_dmg0(blob: bytes, extract_dir: Optional[Path] = None) -> Dict[str, Any
         for ei, ep in enumerate(r.uoffset_vector(f1)):
             eoff = r.u64(r.field_pos(ep, 0)) if r.field_pos(ep, 0) is not None else 0
             esz = r.u64(r.field_pos(ep, 1)) if r.field_pos(ep, 1) is not None else 0
+            if eoff + esz > len(blob):
+                raise ValueError(
+                    f"DMG0 ExternalBuffer[{ei}] out of bounds: offset=0x{eoff:x}, "
+                    f"size={esz}, container_size={len(blob)}"
+                )
             ext_list.append({"index": ei, "offset": eoff, "size_bytes": esz})
 
     graphs: List[Dict[str, Any]] = []

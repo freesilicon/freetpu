@@ -102,15 +102,17 @@ def diff_vliw_chunks(
     max_words: int = 64,
 ) -> Dict[str, Any]:
     """Perform 64-bit LSB-first word XOR diff between two VLIW bitstream chunks."""
+    if max_words < 0:
+        raise ValueError(f"max_words must be >= 0, got {max_words}")
     common_bytes = min(len(base_bytes), len(targ_bytes))
     common_u64 = common_bytes // 8
+    rem_bytes = common_bytes % 8
     total_changed_words = 0
     total_changed_bits = 0
     word_diffs: List[Dict[str, Any]] = []
 
-    for wi in range(common_u64):
-        wa = struct.unpack_from("<Q", base_bytes, wi * 8)[0]
-        wb = struct.unpack_from("<Q", targ_bytes, wi * 8)[0]
+    def _record_word(wi: int, wa: int, wb: int) -> None:
+        nonlocal total_changed_words, total_changed_bits
         x = wa ^ wb
         if x != 0:
             total_changed_words += 1
@@ -128,6 +130,18 @@ def diff_vliw_chunks(
                     "word_bit_ranges": [[lo, hi] for lo, hi in ranges],
                     "global_bit_ranges": [[lo + wi * 64, hi + wi * 64] for lo, hi in ranges],
                 })
+
+    for wi in range(common_u64):
+        wa = struct.unpack_from("<Q", base_bytes, wi * 8)[0]
+        wb = struct.unpack_from("<Q", targ_bytes, wi * 8)[0]
+        _record_word(wi, wa, wb)
+
+    if rem_bytes:
+        tail_off = common_u64 * 8
+        pad = b"\x00" * (8 - rem_bytes)
+        wa = struct.unpack("<Q", base_bytes[tail_off:common_bytes] + pad)[0]
+        wb = struct.unpack("<Q", targ_bytes[tail_off:common_bytes] + pad)[0]
+        _record_word(common_u64, wa, wb)
 
     return {
         "baseline_bytes": len(base_bytes),
