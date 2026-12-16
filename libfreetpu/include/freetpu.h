@@ -95,6 +95,25 @@ typedef enum freetpu_quant_type {
   FREETPU_QUANT_IQ4_XS = 5  /* 136 B / 256 weights (freetpu_block_iq4_xs_t) */
 } freetpu_quant_type_t;
 
+/* Supported Google Tensor EdgeTPU / SoC targets */
+typedef enum freetpu_target {
+  FREETPU_TARGET_UNKNOWN   = 0,
+  FREETPU_TARGET_BUENOS_A0 = 1, /* Google Tensor G5 (buenos_a0 / laguna) */
+  FREETPU_TARGET_MALIBU    = 2  /* Google Tensor G6 (malibu / santafe) */
+} freetpu_target_t;
+
+/* Hardware & runtime capability flags populated by freetpu_query_device_info() */
+enum freetpu_device_caps {
+  FREETPU_CAP_MOCK            = (1u << 0),
+  FREETPU_CAP_EDGETPU_SOC     = (1u << 1), /* /dev/edgetpu-soc reachable */
+  FREETPU_CAP_GXP_DSP         = (1u << 2), /* /dev/gxp reachable */
+  FREETPU_CAP_IIF             = (1u << 3), /* /dev/iif reachable */
+  FREETPU_CAP_DMABUF_36BIT    = (1u << 4), /* /dev/dma_heap/system + 36-bit IOVA */
+  FREETPU_CAP_DUAL_HEAVY_NANO = (1u << 5), /* Dual Heavy+Nano TPU topology (Malibu) */
+  FREETPU_CAP_SPLIT_MAILBOXES = (1u << 6), /* Split KCI/VII/IIF + VFIO guest mailboxes */
+  FREETPU_CAP_CPU_SME2        = (1u << 7)  /* Host CPU exposes ARMv9 SME2 */
+};
+
 /* =========================================================================
  * Opaque Handles & Public Structs
  * ========================================================================= */
@@ -296,6 +315,40 @@ typedef freetpu_status_t (*freetpu_gemm_emitter_fn)(const freetpu_gemm_desc_t* d
 
 /* Returns 1 if FreeTPU hardware (/dev/edgetpu-soc + /dev/dma_heap/system) can be opened, else 0. */
 int         freetpu_is_available(void);
+
+#define FREETPU_HAS_TARGET_INFO 1
+
+/* Target hardware & live driver descriptor (set struct_size = sizeof(freetpu_device_info_t)) */
+typedef struct freetpu_device_info {
+  uint32_t         struct_size;
+  freetpu_target_t target;
+  uint32_t         caps_flags;            /* Bitmask of enum freetpu_device_caps */
+  uint32_t         iface_major;           /* EdgeTPU driver interface major (0 if unavailable) */
+  uint32_t         iface_minor;           /* EdgeTPU driver interface minor */
+  uint32_t         fw_major;              /* EdgeTPU firmware major */
+  uint32_t         fw_minor;              /* EdgeTPU firmware minor */
+  uint32_t         fw_vii;                /* EdgeTPU VII protocol version */
+  uint32_t         fw_kci;                /* EdgeTPU KCI protocol version */
+  uint32_t         credit_size;           /* Concurrent VII credits */
+  uint64_t         sram_budget_bytes;     /* On-chip SRAM residency knee / narrow floor */
+  uint32_t         tpu_max_freq_mhz;      /* Peak EdgeTPU OPP (MHz) */
+  uint32_t         tpu_sweetspot_mhz;     /* Peak sustained throughput OPP (MHz) */
+  uint32_t         gxp_core_count;        /* Aurora GXP DSP core count */
+  uint32_t         gxp_iface_major;       /* GXP driver interface major (0 if unprobed) */
+  uint32_t         gxp_iface_minor;       /* GXP driver interface minor */
+  uint32_t         gxp_max_freq_mhz;      /* Peak GXP OPP (MHz) */
+  uint64_t         gxp_dma_window_bytes;  /* GXP GCIP DMA aperture size (bytes) */
+  uint32_t         host_perf_cpu_mask;    /* Non-LITTLE CPU mask (e.g. 0x7C on 7-core G6) */
+  uint32_t         host_sme_thread_cap;   /* Recommended SME2 worker thread cap */
+  char             target_name[32];       /* Canonical target name ("buenos_a0", "malibu") */
+  char             tpu_codename[32];      /* Hardware IP codename ("buenos", "santafe") */
+  char             iface_build[64];       /* EdgeTPU driver build tag if probed */
+} freetpu_device_info_t;
+
+const char*      freetpu_target_name(freetpu_target_t target);
+freetpu_target_t freetpu_detect_target(void);
+freetpu_status_t freetpu_query_device_info(const freetpu_context_t* ctx,
+                                           freetpu_device_info_t*   out_info);
 
 freetpu_config_t freetpu_config_default(void);
 

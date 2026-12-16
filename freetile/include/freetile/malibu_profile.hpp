@@ -127,6 +127,17 @@ struct MalibuTpuProfile {
     bool supports_fp16 = true;
     bool supports_bf16 = true;
     bool silicon_abi_verified = false;  // Explicitly false until unlocked Pixel 11 root probe
+    size_t sram_residency_knee_bytes = 4ULL * 1024ULL * 1024ULL;
+    uint32_t sustained_sweetspot_mhz = 1114u;
+};
+
+struct MalibuGxpProfile {
+    const char* dt_compat = "google,gxp-mbu";
+    uint32_t core_count = 2u;
+    uint32_t max_freq_mhz = 1190u;
+    uint64_t dma_window_base = 0x02000000ULL;
+    uint64_t dma_window_bytes = 0xC0000000ULL;  // 3.0 GiB ceiling 0xC2000000
+    uint64_t tpu_mbx_offset = 0x5C000ULL;
 };
 
 struct MalibuHardwareProfile {
@@ -141,13 +152,14 @@ struct MalibuHardwareProfile {
     MalibuCpuClusterProfile cpu;
     MalibuGpuProfile gpu;
     MalibuTpuProfile tpu;
+    MalibuGxpProfile gxp;
 };
 
 // Returns the clean-room empirical Pixel 11 (malibu / Tensor G6 santafe) hardware descriptor.
 const MalibuHardwareProfile& malibu_hardware_profile();
 
-// Returns a FreeTile TargetProfile skeleton for Malibu A0 (day-1 safe supports_s4_native=false,
-// supports_mosaic=false, 768 KiB conservative narrow SRAM floor) without altering ChipTarget.
+// Returns a FreeTile TargetProfile for Malibu A0 (day-1 safe supports_s4_native=false,
+// supports_mosaic=false, 768 KiB conservative narrow SRAM floor).
 TargetProfile malibu_a0_target_profile();
 
 // Returns true if the given engine saturates the shared 68.2 GB/s LPDDR5X bus under LLM streams.

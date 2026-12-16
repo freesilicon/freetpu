@@ -7266,6 +7266,7 @@ int main() {
       "FREETPU_MAX_OUTLIER_COLS",
       "FREETPU_PROFILE",
       "FREETPU_VERBOSE",
+      "FREETPU_TARGET",
   };
   for (const char* name : kIsolatedEnvVars) {
     ::unsetenv(name);

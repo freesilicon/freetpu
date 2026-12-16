@@ -12,6 +12,7 @@ enum class ChipTarget {
     V6E,
     TPU7X,
     BUENOS_A0,
+    MALIBU_A0,
 };
 
 enum class LoweringTarget {

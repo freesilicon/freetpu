@@ -17,6 +17,7 @@ All environment variables read by `libfreetpu/src/` at context creation or runti
 | `FREETPU_CACHE_CAP` | *(auto)* | Alternative byte budget override (bytes or suffixed value) for the weight cache. |
 | `FREETPU_WEIGHT_CACHE_ENTRIES` | *(RLIMIT-clamped)* | Override max cached weight tile descriptors (auto-clamped against `RLIMIT_NOFILE`). |
 | `FREETPU_THREADS` | *(auto)* | Number of internal host worker threads for NEON dequantization and weight packing. |
+| `FREETPU_TARGET` | *(auto-detected)* | Override runtime target classification (`buenos_a0`, `malibu`). |
 
 ## Experimental / Low-Level Tuning Variables
 

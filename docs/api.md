@@ -15,6 +15,9 @@ Public header: [`libfreetpu/include/freetpu.h`](../libfreetpu/include/freetpu.h)
 | Function | Purpose |
 | --- | --- |
 | `int freetpu_is_available(void)` | Lightweight probe returning `1` if `/dev/edgetpu-soc` and `/dev/dma_heap/system` can be opened, else `0`. |
+| `freetpu_target_t freetpu_detect_target(void)` | Detects the active Tensor SoC target (`FREETPU_TARGET_BUENOS_A0`, `FREETPU_TARGET_MALIBU`, or `FREETPU_TARGET_UNKNOWN`), honoring `FREETPU_TARGET`. |
+| `const char* freetpu_target_name(freetpu_target_t target)` | Canonical string for a `freetpu_target_t` (`"buenos_a0"`, `"malibu"`, `"unknown"`). |
+| `freetpu_status_t freetpu_query_device_info(const freetpu_context_t* ctx, freetpu_device_info_t* out_info)` | Populates target topology (`sram_budget_bytes`, `gxp_core_count`, `host_perf_cpu_mask`, `host_sme_thread_cap`), capability flags, and live EdgeTPU/GXP driver versions when reachable. |
 | `freetpu_config_t freetpu_config_default(void)` | Returns default configuration (`mock_mode = 0`, `device_path = "/dev/edgetpu-soc"`, `perf_mode = 5`, `buffer_pool_max_bytes = 64 MiB`). |
 | `freetpu_status_t freetpu_context_create(const freetpu_config_t* cfg, freetpu_context_t** out_ctx)` | Opens the TPU device (or initializes host mock mode when `cfg->mock_mode = 1`). |
 | `void freetpu_context_destroy(freetpu_context_t* ctx)` | Releases graphs, weight caches, DMA-BUF pools, wake locks, and device descriptors. |

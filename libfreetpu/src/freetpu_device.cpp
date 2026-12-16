@@ -410,7 +410,11 @@ freetpu_status_t device_wait_handle_until(freetpu_context* ctx,
 }  // namespace
 
 freetpu_status_t device_open(freetpu_context* ctx) {
+  ctx->detected_target = freetpu_detect_target();
   if (ctx->mock_mode) {
+    if (ctx->detected_target == FREETPU_TARGET_UNKNOWN) {
+      ctx->detected_target = FREETPU_TARGET_BUENOS_A0;
+    }
     ctx->credit_size =
         (ctx->cfg.max_inflight > 0 && ctx->cfg.max_inflight <= FREETPU_MAX_CREDITS)
             ? ctx->cfg.max_inflight
@@ -430,6 +434,14 @@ freetpu_status_t device_open(freetpu_context* ctx) {
     return FREETPU_ERR_DEVICE;
   }
   ctx->dma_heap_fd = ::open(ctx->dma_heap_path.c_str(), O_RDONLY | O_CLOEXEC);
+
+  struct edgetpu_interface_version_ioctl iface {};
+  if (::ioctl(ctx->tpu_fd, EDGETPU_GET_INTERFACE_VERSION, &iface) == 0) {
+    ctx->iface_major = iface.version_major;
+    ctx->iface_minor = iface.version_minor;
+    iface.version_build[sizeof(iface.version_build) - 1] = '\0';
+    std::snprintf(ctx->iface_build, sizeof(ctx->iface_build), "%s", iface.version_build);
+  }
 
   uint64_t dev_credits = FREETPU_MAX_CREDITS;
   if (::ioctl(ctx->tpu_fd, EDGETPU_GET_CREDIT_SIZE, &dev_credits) != 0) {

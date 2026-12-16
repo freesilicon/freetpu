@@ -24,7 +24,7 @@ Clean-room C11/C++17 userspace runtime library, FreeTile VLIW/DGC0 synthesizer, 
 | --- | --- | --- |
 | Google Tensor G5 (`buenos_a0`, Pixel 10 family) | Supported | Linux arm64 (`buenos.ko` ABI `1.4`) & Android arm64 (API 34+) |
 | Linux / macOS host (x86_64, arm64) | Mock mode | Offline unit tests & API validation via `freetpu_config_t::mock_mode = 1` |
-| Google Tensor G6+ | Planned | Same `freetpu.h` C API and `ggml-freetpu` backend surface |
+| Google Tensor G6 (`malibu` / `santafe`, Pixel 11 family) | Phase 1 | Target detection, CPU/SME2 affinity (`0x7C`), GXP/EdgeTPU topology headers & [`gxp_malibu_probe`](libfreetpu/tests/gxp_malibu_probe.cpp) live-verified; bare-metal ioctl bring-up gated on root/SELinux access |
 
 ### Data Types & Operations
 
@@ -158,7 +158,8 @@ Detailed hardware microbenchmarks, DVFS/power sweeps, and quantized kernel repor
 ### Key Documentation
 
 - [C API Reference](docs/api.md) & [Environment Variables](docs/env-vars.md)
-- [Hardware Specs](docs/hardware-specs.md) & [Hardware Errata (`DEQUANTIZE(INT4)` & `W8A16`)](docs/hardware-errata.md)
+- [Hardware Specs (Tensor G5)](docs/hardware-specs.md), [Hardware Specs (Tensor G6 `malibu`)](docs/hardware-specs-malibu.md) & [Hardware Errata (`DEQUANTIZE(INT4)` & `W8A16`)](docs/hardware-errata.md)
+- [Tensor G6 Phase 1 Bring-Up Proof](proof/malibu-tensor-g6-bringup/PROOF.md)
 - [Litebuf VII Wire Protocol](docs/baremetal-vii/litebuf_vii_protocol.md) & [DVFS / Power States / WakeLock](docs/baremetal-vii/dvfs_power_states.md)
 - [Kernel UAPI Reference](docs/kernel-abi/README.md)
 - [Multi-Tile GEMM ISA](docs/isa-gemm/multitile_gemm_isa.md), [Chained Fusion & W8A16](docs/isa-gemm/chained_fusion_and_w8a16_spec.md), [DMA & TTU Bitfields](docs/isa-dma/dma_ttu_bitfields.md), [Vector ALU ISA](docs/isa-vec/vector_alu_isa.md), [`0x640` Minimax Splines](docs/int4-splines/splines_silu_gelu_exp.md)
