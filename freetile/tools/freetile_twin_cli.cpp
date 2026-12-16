@@ -6,12 +6,15 @@
 
 #include <chrono>
 #include <cctype>
+#include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -121,6 +124,96 @@ bool parse_kv_format(const std::string& s, ft_twin_kv_format_t* out) {
     return false;
 }
 
+void json_append_escaped(std::string& out, const char* s) {
+    out.push_back('"');
+    if (s) {
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p != '\0'; ++p) {
+            const unsigned char c = *p;
+            switch (c) {
+                case '"':  out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b";  break;
+                case '\f': out += "\\f";  break;
+                case '\n': out += "\\n";  break;
+                case '\r': out += "\\r";  break;
+                case '\t': out += "\\t";  break;
+                default:
+                    if (c < 0x20u || c == 0x7fu) {
+                        char hex[8];
+                        std::snprintf(hex, sizeof(hex), "\\u%04x", static_cast<unsigned int>(c));
+                        out += hex;
+                    } else {
+                        out.push_back(static_cast<char>(c));
+                    }
+                    break;
+            }
+        }
+    }
+    out.push_back('"');
+}
+
+bool parse_strict_u64(const std::string& s, uint64_t* out) {
+    if (s.empty() || s[0] == '-' || s[0] == '+' || !std::isdigit(static_cast<unsigned char>(s[0]))) {
+        return false;
+    }
+    errno = 0;
+    char* endp = nullptr;
+    const unsigned long long v = std::strtoull(s.c_str(), &endp, 10);
+    if (errno == ERANGE || endp != s.c_str() + s.size()) {
+        return false;
+    }
+    *out = static_cast<uint64_t>(v);
+    return true;
+}
+
+bool parse_strict_u32(const std::string& s, uint32_t* out) {
+    uint64_t v = 0u;
+    if (!parse_strict_u64(s, &v) || v > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        return false;
+    }
+    *out = static_cast<uint32_t>(v);
+    return true;
+}
+
+bool parse_strict_i32(const std::string& s, int* out) {
+    if (s.empty()) return false;
+    if (s == "true") { *out = 1; return true; }
+    if (s == "false") { *out = 0; return true; }
+    const char c0 = s[0];
+    if (!(std::isdigit(static_cast<unsigned char>(c0)) || c0 == '-')) {
+        return false;
+    }
+    errno = 0;
+    char* endp = nullptr;
+    const long v = std::strtol(s.c_str(), &endp, 10);
+    if (errno == ERANGE || endp != s.c_str() + s.size() ||
+        v < static_cast<long>(std::numeric_limits<int>::min()) ||
+        v > static_cast<long>(std::numeric_limits<int>::max())) {
+        return false;
+    }
+    *out = static_cast<int>(v);
+    return true;
+}
+
+bool parse_strict_f64(const std::string& s, double* out) {
+    if (s.empty() || std::isspace(static_cast<unsigned char>(s[0]))) return false;
+    errno = 0;
+    char* endp = nullptr;
+    const double v = std::strtod(s.c_str(), &endp);
+    if (errno == ERANGE || endp != s.c_str() + s.size() || !std::isfinite(v)) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+bool parse_bool_or_int_flag(const std::string& s, int* out) {
+    const std::string l = to_lower(s);
+    if (l == "1" || l == "true") { *out = 1; return true; }
+    if (l == "0" || l == "false") { *out = 0; return true; }
+    return false;
+}
+
 bool print_result_json(const ft_twin_result_t& res, int pretty) {
     size_t need = 0u;
     ft_twin_status_t st = ft_twin_result_to_json(&res, pretty, nullptr, 0u, &need);
@@ -201,10 +294,13 @@ bool parse_jsonl_request(const std::string& line,
         return false;
     }
     ++i;
+    bool closed = false;
+    bool expect_entry = false;
     while (i < line.size()) {
         skip_ws(line, i);
-        if (i < line.size() && line[i] == '}') {
+        if (!expect_entry && i < line.size() && line[i] == '}') {
             ++i;
+            closed = true;
             break;
         }
         std::string key;
@@ -225,63 +321,78 @@ bool parse_jsonl_request(const std::string& line,
             return false;
         }
 
-        const auto to_u32 = [&]() -> uint32_t { return static_cast<uint32_t>(std::strtoul(val.c_str(), nullptr, 10)); };
-        const auto to_u64 = [&]() -> uint64_t { return static_cast<uint64_t>(std::strtoull(val.c_str(), nullptr, 10)); };
-        const auto to_i32 = [&]() -> int {
-            if (val == "true") return 1;
-            if (val == "false") return 0;
-            return static_cast<int>(std::strtol(val.c_str(), nullptr, 10));
+        auto fail_key = [&](const char* reason) -> bool {
+            if (err) *err = std::string("Invalid value for key '") + key + "': " + val + " (" + reason + ")";
+            return false;
         };
-        const auto to_f64 = [&]() -> double { return std::strtod(val.c_str(), nullptr); };
 
         if (key == "target") {
-            if (!parse_target(val, &out_req->target)) { if (err) *err = "Unknown target: " + val; return false; }
+            if (!is_str || !parse_target(val, &out_req->target)) return fail_key("expected buenos-a0|malibu");
         } else if (key == "workload") {
-            if (!parse_workload(val, &out_req->workload)) { if (err) *err = "Unknown workload: " + val; return false; }
+            if (!is_str || !parse_workload(val, &out_req->workload)) return fail_key("unknown workload");
         } else if (key == "workload_label") {
+            if (!is_str) return fail_key("expected string");
             store->workload_label = val;
             out_req->workload_label = store->workload_label.c_str();
-        } else if (key == "m") { out_req->m = to_u32(); }
-        else if (key == "k") { out_req->k = to_u32(); }
-        else if (key == "n") { out_req->n = to_u32(); }
-        else if (key == "h") { out_req->h = to_u32(); }
-        else if (key == "bm") { out_req->bm = to_u32(); }
-        else if (key == "bn") { out_req->bn = to_u32(); }
-        else if (key == "bk") { out_req->bk = to_u32(); }
-        else if (key == "double_buffered") { out_req->double_buffered = to_i32(); }
-        else if (key == "act_dtype") { parse_dtype(val, &out_req->act_dtype); }
-        else if (key == "out_dtype") { parse_dtype(val, &out_req->out_dtype); }
-        else if (key == "activation") { parse_activation(val, &out_req->activation); }
-        else if (key == "swiglu_11chunk") { out_req->swiglu_11chunk = to_i32(); }
-        else if (key == "quant" || key == "quant_type") {
-            if (is_str) parse_quant_type_u32(val, &out_req->quant_type);
-            else out_req->quant_type = to_u32();
-        }
-        else if (key == "fa_phase") { parse_fa_phase(val, &out_req->fa_phase); }
-        else if (key == "head_dim") { out_req->head_dim = to_u32(); }
-        else if (key == "num_q_heads") { out_req->num_q_heads = to_u32(); }
-        else if (key == "num_kv_heads") { out_req->num_kv_heads = to_u32(); }
-        else if (key == "seq_len") { out_req->seq_len = to_u32(); }
-        else if (key == "br") { out_req->br = to_u32(); }
-        else if (key == "bc") { out_req->bc = to_u32(); }
-        else if (key == "kv_tile_align") { out_req->kv_tile_align = to_u32(); }
-        else if (key == "fa_policy" || key == "fa_buf_policy") { parse_fa_policy(val, &out_req->fa_buf_policy); }
-        else if (key == "kv_format") { parse_kv_format(val, &out_req->kv_format); }
-        else if (key == "spline" || key == "spline_kind") { parse_spline_kind(val, &out_req->spline_kind); }
-        else if (key == "spline_samples") { out_req->spline_samples = to_u32(); }
-        else if (key == "sram_limit" || key == "sram_limit_override_bytes") { out_req->sram_limit_override_bytes = to_u64(); }
-        else if (key == "max_nmse") { out_req->max_nmse = to_f64(); }
-        else if (key == "max_abs_err_limit") { out_req->max_abs_err_limit = to_f64(); }
-        else if (key == "malibu_threads") { out_req->malibu_threads = to_u32(); }
-        else if (key == "malibu_active_engine_mask") { out_req->malibu_active_engine_mask = to_u32(); }
-        else if (key == "malibu_mesa_pco_ready") { out_req->malibu_mesa_pco_ready = to_i32(); }
-        else if (key == "seed") { out_req->seed = to_u32(); }
-        else if (key == "verify_dgc0") { out_req->verify_dgc0 = to_i32(); }
+        } else if (key == "m") { if (is_str || !parse_strict_u32(val, &out_req->m)) return fail_key("expected u32"); }
+        else if (key == "k") { if (is_str || !parse_strict_u32(val, &out_req->k)) return fail_key("expected u32"); }
+        else if (key == "n") { if (is_str || !parse_strict_u32(val, &out_req->n)) return fail_key("expected u32"); }
+        else if (key == "h") { if (is_str || !parse_strict_u32(val, &out_req->h)) return fail_key("expected u32"); }
+        else if (key == "bm") { if (is_str || !parse_strict_u32(val, &out_req->bm)) return fail_key("expected u32"); }
+        else if (key == "bn") { if (is_str || !parse_strict_u32(val, &out_req->bn)) return fail_key("expected u32"); }
+        else if (key == "bk") { if (is_str || !parse_strict_u32(val, &out_req->bk)) return fail_key("expected u32"); }
+        else if (key == "double_buffered") {
+            if (is_str && to_lower(val) == "auto") {
+                out_req->double_buffered = -1;
+            } else if (is_str || !parse_strict_i32(val, &out_req->double_buffered)) {
+                return fail_key("expected -1|0|1|bool|\"auto\"");
+            }
+        } else if (key == "act_dtype") {
+            if (!is_str || !parse_dtype(val, &out_req->act_dtype)) return fail_key("invalid act_dtype");
+        } else if (key == "out_dtype") {
+            if (!is_str || !parse_dtype(val, &out_req->out_dtype)) return fail_key("invalid out_dtype");
+        } else if (key == "activation") {
+            if (!is_str || !parse_activation(val, &out_req->activation)) return fail_key("invalid activation");
+        } else if (key == "swiglu_11chunk") {
+            if (is_str || !parse_strict_i32(val, &out_req->swiglu_11chunk)) return fail_key("expected 0|1|bool");
+        } else if (key == "quant" || key == "quant_type") {
+            if (is_str) {
+                if (!parse_quant_type_u32(val, &out_req->quant_type)) return fail_key("invalid quant");
+            } else {
+                if (!parse_strict_u32(val, &out_req->quant_type)) return fail_key("expected u32");
+            }
+        } else if (key == "fa_phase") {
+            if (!is_str || !parse_fa_phase(val, &out_req->fa_phase)) return fail_key("invalid fa_phase");
+        } else if (key == "head_dim") { if (is_str || !parse_strict_u32(val, &out_req->head_dim)) return fail_key("expected u32"); }
+        else if (key == "num_q_heads") { if (is_str || !parse_strict_u32(val, &out_req->num_q_heads)) return fail_key("expected u32"); }
+        else if (key == "num_kv_heads") { if (is_str || !parse_strict_u32(val, &out_req->num_kv_heads)) return fail_key("expected u32"); }
+        else if (key == "seq_len") { if (is_str || !parse_strict_u32(val, &out_req->seq_len)) return fail_key("expected u32"); }
+        else if (key == "br") { if (is_str || !parse_strict_u32(val, &out_req->br)) return fail_key("expected u32"); }
+        else if (key == "bc") { if (is_str || !parse_strict_u32(val, &out_req->bc)) return fail_key("expected u32"); }
+        else if (key == "kv_tile_align") { if (is_str || !parse_strict_u32(val, &out_req->kv_tile_align)) return fail_key("expected u32"); }
+        else if (key == "fa_policy" || key == "fa_buf_policy") {
+            if (!is_str || !parse_fa_policy(val, &out_req->fa_buf_policy)) return fail_key("invalid fa_policy");
+        } else if (key == "kv_format") {
+            if (!is_str || !parse_kv_format(val, &out_req->kv_format)) return fail_key("invalid kv_format");
+        } else if (key == "spline" || key == "spline_kind") {
+            if (!is_str || !parse_spline_kind(val, &out_req->spline_kind)) return fail_key("invalid spline_kind");
+        } else if (key == "spline_samples") { if (is_str || !parse_strict_u32(val, &out_req->spline_samples)) return fail_key("expected u32"); }
+        else if (key == "sram_limit" || key == "sram_limit_override_bytes") {
+            if (is_str || !parse_strict_u64(val, &out_req->sram_limit_override_bytes)) return fail_key("expected u64");
+        } else if (key == "max_nmse") { if (is_str || !parse_strict_f64(val, &out_req->max_nmse)) return fail_key("expected finite number"); }
+        else if (key == "max_abs_err_limit") { if (is_str || !parse_strict_f64(val, &out_req->max_abs_err_limit)) return fail_key("expected finite number"); }
+        else if (key == "malibu_threads") { if (is_str || !parse_strict_u32(val, &out_req->malibu_threads)) return fail_key("expected u32"); }
+        else if (key == "malibu_active_engine_mask") { if (is_str || !parse_strict_u32(val, &out_req->malibu_active_engine_mask)) return fail_key("expected u32"); }
+        else if (key == "malibu_mesa_pco_ready") { if (is_str || !parse_strict_i32(val, &out_req->malibu_mesa_pco_ready)) return fail_key("expected 0|1|bool"); }
+        else if (key == "seed") { if (is_str || !parse_strict_u32(val, &out_req->seed)) return fail_key("expected u32"); }
+        else if (key == "verify_dgc0") { if (is_str || !parse_strict_i32(val, &out_req->verify_dgc0)) return fail_key("expected 0|1|bool"); }
         else if (key == "dgc0_path" || key == "dgc0") {
+            if (!is_str) return fail_key("expected string");
             store->dgc0_path = val;
             out_req->dgc0_path = store->dgc0_path.c_str();
             out_req->workload = FT_TWIN_WORKLOAD_DGC0;
         } else if (key == "expected_sha256") {
+            if (!is_str) return fail_key("expected string");
             store->expected_sha256 = val;
             out_req->expected_sha256 = store->expected_sha256.c_str();
         }
@@ -289,12 +400,25 @@ bool parse_jsonl_request(const std::string& line,
         skip_ws(line, i);
         if (i < line.size() && line[i] == ',') {
             ++i;
+            expect_entry = true;
             continue;
         }
         if (i < line.size() && line[i] == '}') {
             ++i;
+            closed = true;
             break;
         }
+        if (err) *err = "Expected ',' or '}' after value for key '" + key + "'";
+        return false;
+    }
+    if (!closed) {
+        if (err) *err = "Unterminated JSON object (missing '}')";
+        return false;
+    }
+    skip_ws(line, i);
+    if (i < line.size()) {
+        if (err) *err = "Unexpected trailing characters after '}'";
+        return false;
     }
     return true;
 }
@@ -518,6 +642,28 @@ int main(int argc, char** argv) {
         return argv[++idx];
     };
 
+    auto parse_u32_flag = [&](int& idx, const char* flag, uint32_t* out) {
+        const char* val = need_arg(idx, flag);
+        if (!parse_strict_u32(val, out)) {
+            std::fprintf(stderr, "ERROR: invalid unsigned integer for %s: %s\n", flag, val);
+            std::exit(2);
+        }
+    };
+    auto parse_u64_flag = [&](int& idx, const char* flag, uint64_t* out) {
+        const char* val = need_arg(idx, flag);
+        if (!parse_strict_u64(val, out)) {
+            std::fprintf(stderr, "ERROR: invalid unsigned 64-bit integer for %s: %s\n", flag, val);
+            std::exit(2);
+        }
+    };
+    auto parse_f64_flag = [&](int& idx, const char* flag, double* out) {
+        const char* val = need_arg(idx, flag);
+        if (!parse_strict_f64(val, out)) {
+            std::fprintf(stderr, "ERROR: invalid finite number for %s: %s\n", flag, val);
+            std::exit(2);
+        }
+    };
+
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--help" || arg == "-h") {
@@ -532,7 +678,10 @@ int main(int argc, char** argv) {
         } else if (arg == "--bench") {
             bench_mode = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') {
-                bench_count = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+                if (!parse_strict_u32(argv[++i], &bench_count)) {
+                    std::fprintf(stderr, "ERROR: invalid count for --bench: %s\n", argv[i]);
+                    return 2;
+                }
                 if (bench_count == 0u) bench_count = 1000u;
             }
         } else if (arg == "--target") {
@@ -548,17 +697,20 @@ int main(int argc, char** argv) {
         } else if (arg == "--workload-label") {
             workload_label_str = need_arg(i, "--workload-label");
             req.workload_label = workload_label_str.c_str();
-        } else if (arg == "--m") { req.m = static_cast<uint32_t>(std::strtoul(need_arg(i, "--m"), nullptr, 10)); }
-        else if (arg == "--k") { req.k = static_cast<uint32_t>(std::strtoul(need_arg(i, "--k"), nullptr, 10)); }
-        else if (arg == "--n") { req.n = static_cast<uint32_t>(std::strtoul(need_arg(i, "--n"), nullptr, 10)); }
-        else if (arg == "--h") { req.h = static_cast<uint32_t>(std::strtoul(need_arg(i, "--h"), nullptr, 10)); }
-        else if (arg == "--bm") { req.bm = static_cast<uint32_t>(std::strtoul(need_arg(i, "--bm"), nullptr, 10)); }
-        else if (arg == "--bn") { req.bn = static_cast<uint32_t>(std::strtoul(need_arg(i, "--bn"), nullptr, 10)); }
-        else if (arg == "--bk") { req.bk = static_cast<uint32_t>(std::strtoul(need_arg(i, "--bk"), nullptr, 10)); }
+        } else if (arg == "--m") { parse_u32_flag(i, "--m", &req.m); }
+        else if (arg == "--k") { parse_u32_flag(i, "--k", &req.k); }
+        else if (arg == "--n") { parse_u32_flag(i, "--n", &req.n); }
+        else if (arg == "--h") { parse_u32_flag(i, "--h", &req.h); }
+        else if (arg == "--bm") { parse_u32_flag(i, "--bm", &req.bm); }
+        else if (arg == "--bn") { parse_u32_flag(i, "--bn", &req.bn); }
+        else if (arg == "--bk") { parse_u32_flag(i, "--bk", &req.bk); }
         else if (arg == "--double-buffered") {
             const std::string v = to_lower(need_arg(i, "--double-buffered"));
             if (v == "auto") req.double_buffered = -1;
-            else req.double_buffered = (v == "1" || v == "true") ? 1 : 0;
+            else if (!parse_bool_or_int_flag(v, &req.double_buffered)) {
+                std::fprintf(stderr, "ERROR: invalid --double-buffered (expected 0|1|auto)\n");
+                return 2;
+            }
         } else if (arg == "--act-dtype") {
             if (!parse_dtype(need_arg(i, "--act-dtype"), &req.act_dtype)) {
                 std::fprintf(stderr, "ERROR: invalid --act-dtype\n");
@@ -575,7 +727,11 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else if (arg == "--swiglu-11chunk") {
-            req.swiglu_11chunk = (std::strtol(need_arg(i, "--swiglu-11chunk"), nullptr, 10) != 0) ? 1 : 0;
+            const char* v = need_arg(i, "--swiglu-11chunk");
+            if (!parse_bool_or_int_flag(v, &req.swiglu_11chunk)) {
+                std::fprintf(stderr, "ERROR: invalid --swiglu-11chunk (expected 0|1)\n");
+                return 2;
+            }
         } else if (arg == "--quant") {
             if (!parse_quant_type_u32(need_arg(i, "--quant"), &req.quant_type)) {
                 std::fprintf(stderr, "ERROR: invalid --quant\n");
@@ -586,13 +742,13 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "ERROR: invalid --fa-phase\n");
                 return 2;
             }
-        } else if (arg == "--head-dim") { req.head_dim = static_cast<uint32_t>(std::strtoul(need_arg(i, "--head-dim"), nullptr, 10)); }
-        else if (arg == "--q-heads") { req.num_q_heads = static_cast<uint32_t>(std::strtoul(need_arg(i, "--q-heads"), nullptr, 10)); }
-        else if (arg == "--kv-heads") { req.num_kv_heads = static_cast<uint32_t>(std::strtoul(need_arg(i, "--kv-heads"), nullptr, 10)); }
-        else if (arg == "--seq-len") { req.seq_len = static_cast<uint32_t>(std::strtoul(need_arg(i, "--seq-len"), nullptr, 10)); }
-        else if (arg == "--br") { req.br = static_cast<uint32_t>(std::strtoul(need_arg(i, "--br"), nullptr, 10)); }
-        else if (arg == "--bc") { req.bc = static_cast<uint32_t>(std::strtoul(need_arg(i, "--bc"), nullptr, 10)); }
-        else if (arg == "--kv-align") { req.kv_tile_align = static_cast<uint32_t>(std::strtoul(need_arg(i, "--kv-align"), nullptr, 10)); }
+        } else if (arg == "--head-dim") { parse_u32_flag(i, "--head-dim", &req.head_dim); }
+        else if (arg == "--q-heads") { parse_u32_flag(i, "--q-heads", &req.num_q_heads); }
+        else if (arg == "--kv-heads") { parse_u32_flag(i, "--kv-heads", &req.num_kv_heads); }
+        else if (arg == "--seq-len") { parse_u32_flag(i, "--seq-len", &req.seq_len); }
+        else if (arg == "--br") { parse_u32_flag(i, "--br", &req.br); }
+        else if (arg == "--bc") { parse_u32_flag(i, "--bc", &req.bc); }
+        else if (arg == "--kv-align") { parse_u32_flag(i, "--kv-align", &req.kv_tile_align); }
         else if (arg == "--fa-policy") {
             if (!parse_fa_policy(need_arg(i, "--fa-policy"), &req.fa_buf_policy)) {
                 std::fprintf(stderr, "ERROR: invalid --fa-policy\n");
@@ -609,7 +765,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else if (arg == "--spline-samples") {
-            req.spline_samples = static_cast<uint32_t>(std::strtoul(need_arg(i, "--spline-samples"), nullptr, 10));
+            parse_u32_flag(i, "--spline-samples", &req.spline_samples);
         } else if (arg == "--dgc0") {
             dgc0_path_str = need_arg(i, "--dgc0");
             req.dgc0_path = dgc0_path_str.c_str();
@@ -620,13 +776,13 @@ int main(int argc, char** argv) {
         } else if (arg == "--emit-dgc0") {
             emit_dgc0_path = need_arg(i, "--emit-dgc0");
         } else if (arg == "--sram-limit") {
-            req.sram_limit_override_bytes = static_cast<uint64_t>(std::strtoull(need_arg(i, "--sram-limit"), nullptr, 10));
+            parse_u64_flag(i, "--sram-limit", &req.sram_limit_override_bytes);
         } else if (arg == "--max-nmse") {
-            req.max_nmse = std::strtod(need_arg(i, "--max-nmse"), nullptr);
+            parse_f64_flag(i, "--max-nmse", &req.max_nmse);
         } else if (arg == "--no-dgc0") {
             req.verify_dgc0 = 0;
         } else if (arg == "--seed") {
-            req.seed = static_cast<uint32_t>(std::strtoul(need_arg(i, "--seed"), nullptr, 10));
+            parse_u32_flag(i, "--seed", &req.seed);
         } else {
             std::fprintf(stderr, "ERROR: unknown argument: %s\n", arg.c_str());
             return 2;
@@ -655,7 +811,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: failed to write %s\n", emit_dgc0_path.c_str());
             return 1;
         }
-        std::printf("{\"emitted_dgc0\":\"%s\",\"bytes\":%zu}\n", emit_dgc0_path.c_str(), buf.size());
+        std::string escaped_path;
+        json_append_escaped(escaped_path, emit_dgc0_path.c_str());
+        std::printf("{\"emitted_dgc0\":%s,\"bytes\":%zu}\n", escaped_path.c_str(), buf.size());
         return 0;
     }
 

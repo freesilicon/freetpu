@@ -132,43 +132,72 @@ void sha256_transform(uint32_t state[8], const uint8_t block[64]) {
     state[7] += h;
 }
 
-void sha256_compute(const void* data, size_t len, uint8_t out[32]) {
+struct Sha256Stream {
     uint32_t state[8] = {
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
         0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
     };
+    uint64_t total_bytes = 0ULL;
+    uint8_t buf[64]{};
+    size_t buf_len = 0u;
 
-    const uint8_t* p = static_cast<const uint8_t*>(data);
-    const size_t full_blocks = len / 64u;
-    for (size_t i = 0; i < full_blocks; ++i) {
-        sha256_transform(state, p + i * 64u);
+    void update(const void* data, size_t len) {
+        if (len == 0u || data == nullptr) return;
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        total_bytes += static_cast<uint64_t>(len);
+        size_t off = 0u;
+        if (buf_len > 0u) {
+            const size_t need = 64u - buf_len;
+            if (len < need) {
+                std::memcpy(buf + buf_len, p, len);
+                buf_len += len;
+                return;
+            }
+            std::memcpy(buf + buf_len, p, need);
+            sha256_transform(state, buf);
+            buf_len = 0u;
+            off += need;
+        }
+        while (off + 64u <= len) {
+            sha256_transform(state, p + off);
+            off += 64u;
+        }
+        if (off < len) {
+            const size_t rem = len - off;
+            std::memcpy(buf, p + off, rem);
+            buf_len = rem;
+        }
     }
 
-    uint8_t tail[128]{};
-    const size_t rem = len % 64u;
-    if (rem > 0u && p != nullptr) {
-        std::memcpy(tail, p + full_blocks * 64u, rem);
+    void final(uint8_t out[32]) {
+        uint8_t tail[128]{};
+        if (buf_len > 0u) {
+            std::memcpy(tail, buf, buf_len);
+        }
+        tail[buf_len] = 0x80u;
+        const size_t total_tail = (buf_len < 56u) ? 64u : 128u;
+        const uint64_t bit_len = total_bytes * 8ULL;
+        for (int i = 0; i < 8; ++i) {
+            tail[total_tail - 1u - static_cast<size_t>(i)] =
+                static_cast<uint8_t>((bit_len >> (i * 8)) & 0xffu);
+        }
+        sha256_transform(state, tail);
+        if (total_tail == 128u) {
+            sha256_transform(state, tail + 64u);
+        }
+        for (int i = 0; i < 8; ++i) {
+            out[i * 4 + 0] = static_cast<uint8_t>((state[i] >> 24) & 0xffu);
+            out[i * 4 + 1] = static_cast<uint8_t>((state[i] >> 16) & 0xffu);
+            out[i * 4 + 2] = static_cast<uint8_t>((state[i] >> 8) & 0xffu);
+            out[i * 4 + 3] = static_cast<uint8_t>(state[i] & 0xffu);
+        }
     }
-    tail[rem] = 0x80u;
+};
 
-    const size_t total_tail = (rem < 56u) ? 64u : 128u;
-    const uint64_t bit_len = static_cast<uint64_t>(len) * 8ULL;
-    for (int i = 0; i < 8; ++i) {
-        tail[total_tail - 1u - static_cast<size_t>(i)] =
-            static_cast<uint8_t>((bit_len >> (i * 8)) & 0xffu);
-    }
-
-    sha256_transform(state, tail);
-    if (total_tail == 128u) {
-        sha256_transform(state, tail + 64u);
-    }
-
-    for (int i = 0; i < 8; ++i) {
-        out[i * 4 + 0] = static_cast<uint8_t>((state[i] >> 24) & 0xffu);
-        out[i * 4 + 1] = static_cast<uint8_t>((state[i] >> 16) & 0xffu);
-        out[i * 4 + 2] = static_cast<uint8_t>((state[i] >> 8) & 0xffu);
-        out[i * 4 + 3] = static_cast<uint8_t>(state[i] & 0xffu);
-    }
+void sha256_compute(const void* data, size_t len, uint8_t out[32]) {
+    Sha256Stream s;
+    s.update(data, len);
+    s.final(out);
 }
 
 std::string hex_digest_prefix(const uint8_t digest[32], size_t n_bytes) {
@@ -249,29 +278,38 @@ std::vector<Flit> bytes_to_flits(const std::vector<uint8_t>& raw) {
 }
 
 void set_bits_le(uint8_t* buf, size_t buf_len, uint32_t bit_off, uint32_t width, uint64_t val) {
-    for (uint32_t i = 0; i < width; ++i) {
-        const uint32_t pos = bit_off + i;
-        const size_t byte_idx = pos >> 3u;
-        const uint32_t bit_idx = pos & 7u;
+    uint32_t rem = width;
+    uint32_t cur_bit = bit_off;
+    uint64_t v = val;
+    while (rem > 0u) {
+        const size_t byte_idx = static_cast<size_t>(cur_bit >> 3u);
         if (byte_idx >= buf_len) break;
-        if ((val >> i) & 1ULL) {
-            buf[byte_idx] |= static_cast<uint8_t>(1u << bit_idx);
-        } else {
-            buf[byte_idx] &= static_cast<uint8_t>(~(1u << bit_idx));
-        }
+        const uint32_t bit_in_byte = cur_bit & 7u;
+        const uint32_t take = std::min<uint32_t>(rem, 8u - bit_in_byte);
+        const uint8_t mask = static_cast<uint8_t>(((1u << take) - 1u) << bit_in_byte);
+        const uint8_t bits = static_cast<uint8_t>((v & ((1ULL << take) - 1ULL)) << bit_in_byte);
+        buf[byte_idx] = static_cast<uint8_t>((buf[byte_idx] & ~mask) | bits);
+        v >>= take;
+        cur_bit += take;
+        rem -= take;
     }
 }
 
 uint32_t get_bits_le(const uint8_t* buf, size_t buf_len, uint32_t bit_off, uint32_t width) {
     uint32_t out = 0u;
-    for (uint32_t i = 0; i < width; ++i) {
-        const uint32_t pos = bit_off + i;
-        const size_t byte_idx = pos >> 3u;
-        const uint32_t bit_idx = pos & 7u;
+    uint32_t rem = width;
+    uint32_t cur_bit = bit_off;
+    uint32_t out_shift = 0u;
+    while (rem > 0u) {
+        const size_t byte_idx = static_cast<size_t>(cur_bit >> 3u);
         if (byte_idx >= buf_len) break;
-        if ((buf[byte_idx] >> bit_idx) & 1u) {
-            out |= (1u << i);
-        }
+        const uint32_t bit_in_byte = cur_bit & 7u;
+        const uint32_t take = std::min<uint32_t>(rem, 8u - bit_in_byte);
+        const uint32_t chunk = (static_cast<uint32_t>(buf[byte_idx]) >> bit_in_byte) & ((1u << take) - 1u);
+        out |= (chunk << out_shift);
+        out_shift += take;
+        cur_bit += take;
+        rem -= take;
     }
     return out;
 }
@@ -5682,17 +5720,24 @@ struct FbView {
     bool table_field(size_t table_pos, uint16_t slot, size_t* field_pos) const {
         int32_t vtoff_rel = 0;
         if (!read(table_pos, &vtoff_rel)) return false;
-        const int64_t vtable_s = static_cast<int64_t>(table_pos) - static_cast<int64_t>(vtoff_rel);
-        if (vtable_s < 0) return false;
-        const size_t vtable = static_cast<size_t>(vtable_s);
+        size_t vtable = 0;
+        if (vtoff_rel >= 0) {
+            const uint64_t back = static_cast<uint64_t>(vtoff_rel);
+            if (back > table_pos) return false;
+            vtable = table_pos - static_cast<size_t>(back);
+        } else {
+            const uint64_t fwd = static_cast<uint64_t>(-static_cast<int64_t>(vtoff_rel));
+            if (fwd > size - table_pos) return false;
+            vtable = table_pos + static_cast<size_t>(fwd);
+        }
         uint16_t vsz = 0, osz = 0;
         if (!read(vtable, &vsz) || !read(vtable + 2u, &osz)) return false;
         const size_t slot_off = 4u + static_cast<size_t>(slot) * 2u;
         if (slot_off + 2u > vsz) return false;
         uint16_t foff = 0;
         if (!read(vtable + slot_off, &foff) || foff == 0u || foff >= osz) return false;
-        if (table_pos + foff > size) return false;
-        *field_pos = table_pos + foff;
+        if (static_cast<size_t>(foff) > size - table_pos) return false;
+        *field_pos = table_pos + static_cast<size_t>(foff);
         return true;
     }
 
@@ -7666,32 +7711,60 @@ size_t buenos_pack_ext2_size(uint32_t n, uint32_t k, bool include_bias) {
     return grp_sz * n_groups;
 }
 
-std::vector<uint8_t> buenos_pack_ext2(uint32_t n,
-                                      uint32_t k,
-                                      const int8_t* weights_nk,
-                                      const int32_t* bias_n,
-                                      bool include_bias) {
+void buenos_pack_ext2_into(uint8_t* dst,
+                           uint32_t n,
+                           uint32_t k,
+                           const int8_t* weights_nk,
+                           const int32_t* bias_n,
+                           bool include_bias) {
     const uint32_t k4 = pad4(k);
     const uint32_t n4 = pad4(n);
     const uint32_t n_blk = (n <= 32u) ? std::max<uint32_t>(8u, ((n + 7u) / 8u) * 8u) : 32u;
     const uint32_t n_groups = (n <= 32u) ? 1u : ((n + 31u) / 32u);
-    const size_t grp_sz = (include_bias ? static_cast<size_t>(n_blk) * 4u : 0u) +
-                          static_cast<size_t>(k4) * static_cast<size_t>(n_blk);
+    const bool aligned_nk = ((n % 4u) == 0u) && ((k % 4u) == 0u);
+    size_t pos = 0u;
 
-    std::vector<uint8_t> out;
-    out.reserve(grp_sz * n_groups);
     for (uint32_t g = 0u; g < n_groups; ++g) {
         const uint32_t n0 = g * 32u;
         if (include_bias) {
-            for (uint32_t ni = 0u; ni < n_blk; ++ni) {
-                const uint32_t nn = n0 + ni;
-                const int32_t b = (bias_n != nullptr && nn < n) ? bias_n[nn] : 0;
-                const uint32_t u = static_cast<uint32_t>(b);
-                out.push_back(static_cast<uint8_t>(u & 0xFFu));
-                out.push_back(static_cast<uint8_t>((u >> 8) & 0xFFu));
-                out.push_back(static_cast<uint8_t>((u >> 16) & 0xFFu));
-                out.push_back(static_cast<uint8_t>((u >> 24) & 0xFFu));
+            if (bias_n != nullptr) {
+                for (uint32_t ni = 0u; ni < n_blk; ++ni) {
+                    const uint32_t nn = n0 + ni;
+                    const int32_t b = (nn < n) ? bias_n[nn] : 0;
+                    const uint32_t u = static_cast<uint32_t>(b);
+                    dst[pos + 0u] = static_cast<uint8_t>(u & 0xFFu);
+                    dst[pos + 1u] = static_cast<uint8_t>((u >> 8) & 0xFFu);
+                    dst[pos + 2u] = static_cast<uint8_t>((u >> 16) & 0xFFu);
+                    dst[pos + 3u] = static_cast<uint8_t>((u >> 24) & 0xFFu);
+                    pos += 4u;
+                }
+            } else {
+                const size_t bbytes = static_cast<size_t>(n_blk) * 4u;
+                std::memset(dst + pos, 0, bbytes);
+                pos += bbytes;
             }
+        }
+        if (weights_nk == nullptr && aligned_nk && (n0 + n_blk <= n)) {
+            const size_t wbytes = static_cast<size_t>(k4) * static_cast<size_t>(n_blk);
+            std::memset(dst + pos, 0x80, wbytes);
+            pos += wbytes;
+            continue;
+        }
+        if (weights_nk != nullptr && aligned_nk && (n0 + n_blk <= n)) {
+            const uint32_t kg_cnt = k4 / 4u;
+            for (uint32_t kg = 0u; kg < kg_cnt; ++kg) {
+                const uint32_t k0 = kg * 4u;
+                for (uint32_t ni = 0u; ni < n_blk; ++ni) {
+                    const uint8_t* src = reinterpret_cast<const uint8_t*>(
+                        weights_nk + static_cast<size_t>(n0 + ni) * k + k0);
+                    dst[pos + 0u] = static_cast<uint8_t>(src[0] ^ 0x80u);
+                    dst[pos + 1u] = static_cast<uint8_t>(src[1] ^ 0x80u);
+                    dst[pos + 2u] = static_cast<uint8_t>(src[2] ^ 0x80u);
+                    dst[pos + 3u] = static_cast<uint8_t>(src[3] ^ 0x80u);
+                    pos += 4u;
+                }
+            }
+            continue;
         }
         for (uint32_t kg = 0u; kg < k4 / 4u; ++kg) {
             for (uint32_t ni = 0u; ni < n_blk; ++ni) {
@@ -7699,32 +7772,42 @@ std::vector<uint8_t> buenos_pack_ext2(uint32_t n,
                 for (uint32_t kk = 0u; kk < 4u; ++kk) {
                     const uint32_t kkk = kg * 4u + kk;
                     if (nn < n && kkk < k) {
-                        const int32_t w = (weights_nk != nullptr)
-                                              ? static_cast<int32_t>(weights_nk[static_cast<size_t>(nn) * k + kkk])
-                                              : 0;
-                        out.push_back(static_cast<uint8_t>((w + 128) & 0xFF));
+                        const uint8_t w = (weights_nk != nullptr)
+                                              ? static_cast<uint8_t>(weights_nk[static_cast<size_t>(nn) * k + kkk])
+                                              : 0u;
+                        dst[pos++] = static_cast<uint8_t>(w ^ 0x80u);
                     } else if (nn < n4 && kkk < k4) {
-                        out.push_back(0x80u);
+                        dst[pos++] = 0x80u;
                     } else {
-                        out.push_back(0x00u);
+                        dst[pos++] = 0x00u;
                     }
                 }
             }
         }
     }
+}
+
+std::vector<uint8_t> buenos_pack_ext2(uint32_t n,
+                                      uint32_t k,
+                                      const int8_t* weights_nk,
+                                      const int32_t* bias_n,
+                                      bool include_bias) {
+    std::vector<uint8_t> out(buenos_pack_ext2_size(n, k, include_bias), 0u);
+    buenos_pack_ext2_into(out.data(), n, k, weights_nk, bias_n, include_bias);
     return out;
 }
 
-std::vector<uint8_t> buenos_pack_ext2_lt_64x(uint32_t n,
-                                             uint32_t k,
-                                             const int8_t* weights_nk,
-                                             const int32_t* bias_n) {
-    std::vector<uint8_t> out(static_cast<size_t>(n) * k + static_cast<size_t>(n) * 16u, 0u);
+void buenos_pack_ext2_lt_64x_into(uint8_t* out_buf,
+                                  uint32_t n,
+                                  uint32_t k,
+                                  const int8_t* weights_nk,
+                                  const int32_t* bias_n) {
     const size_t grp_sz = 128u + static_cast<size_t>(k) * 8u;
     const uint32_t n_groups = n / 8u;
     for (uint32_t ng = 0u; ng < n_groups; ++ng) {
-        uint8_t* dst = out.data() + static_cast<size_t>(ng) * grp_sz;
+        uint8_t* dst = out_buf + static_cast<size_t>(ng) * grp_sz;
         const uint32_t n0 = ng * 8u;
+        std::memset(dst, 0, 128u);
         if (bias_n != nullptr) {
             std::memcpy(dst, bias_n + n0, 16u);
             std::memcpy(dst + 64u, bias_n + n0 + 4u, 16u);
@@ -7745,16 +7828,25 @@ std::vector<uint8_t> buenos_pack_ext2_lt_64x(uint32_t n,
             std::memset(dst, 0x80, static_cast<size_t>(k) * 8u);
         }
     }
+}
+
+std::vector<uint8_t> buenos_pack_ext2_lt_64x(uint32_t n,
+                                             uint32_t k,
+                                             const int8_t* weights_nk,
+                                             const int32_t* bias_n) {
+    std::vector<uint8_t> out(static_cast<size_t>(n) * k + static_cast<size_t>(n) * 16u);
+    buenos_pack_ext2_lt_64x_into(out.data(), n, k, weights_nk, bias_n);
     return out;
 }
 
 std::vector<uint8_t> buenos_pack_w8a16_ext2(uint32_t n,
                                             uint32_t k,
                                             const int8_t* weights_nk) {
-    std::vector<uint8_t> out(static_cast<size_t>(n) * k, 0x80u);
+    const size_t total = static_cast<size_t>(n) * k;
     if (weights_nk == nullptr || (n % 32u) != 0u || (k % 2u) != 0u) {
-        return out;
+        return std::vector<uint8_t>(total, 0x80u);
     }
+    std::vector<uint8_t> out(total);
     const uint32_t n_groups = n / 32u;
     const uint32_t k_pairs = k / 2u;
     const size_t grp_stride = static_cast<size_t>(k_pairs) * 64u;
@@ -8110,9 +8202,12 @@ bool inspect_buenos_dgc0(const uint8_t* data,
         out->ext2_size = root_fb.field_u64(eb_tbls[2], 1u, 0ULL);
     }
 
-    if (out->ext0_offset + out->ext0_size > size ||
-        out->ext1_offset + out->ext1_size > size ||
-        (out->has_params && out->ext2_offset + out->ext2_size > size)) {
+    auto valid_slice = [&](uint64_t off, uint64_t len) -> bool {
+        return len > 0ULL && off <= size && len <= size - off;
+    };
+    if (!valid_slice(out->ext0_offset, out->ext0_size) ||
+        !valid_slice(out->ext1_offset, out->ext1_size) ||
+        (out->has_params && !valid_slice(out->ext2_offset, out->ext2_size))) {
         return set_err(err, "DGC0 external buffer slice out of bounds");
     }
 
@@ -8144,20 +8239,40 @@ bool inspect_buenos_dgc0(const uint8_t* data,
             std::vector<uint32_t> dims;
             if (dws_fb.u32_vector_field(t, 0u, &dims) && !dims.empty()) {
                 uint64_t sz = 1ULL;
-                for (uint32_t d : dims) sz *= d;
-                out->dive_scratch_size = sz;
+                for (uint32_t d : dims) {
+                    if (d == 0u) {
+                        sz = 0ULL;
+                        break;
+                    }
+                    if (sz > std::numeric_limits<uint64_t>::max() / d) {
+                        return set_err(err, "DWS0 scratchpad tensor size overflow");
+                    }
+                    sz *= d;
+                }
+                if (sz > out->dive_scratch_size) {
+                    out->dive_scratch_size = sz;
+                }
             }
         }
     }
 
-    // Parse embedded MultiExecutable inside op0 detail (slot 1 -> slot 0 byte vector).
-    size_t op0_det_fp = 0u, op0_det = 0u;
-    if (!dws_fb.table_field(ops[0], 1u, &op0_det_fp) ||
-        !dws_fb.follow_uoffset(op0_det_fp, &op0_det)) {
+    // Locate OpExecutableCall (detail_type == 2) and parse embedded MultiExecutable.
+    size_t op_det = 0u;
+    bool found_call = false;
+    for (size_t op : ops) {
+        if (dws_fb.field_u8(op, 0u, 0u) == 2u) {
+            size_t fp = 0u;
+            if (dws_fb.table_field(op, 1u, &fp) && dws_fb.follow_uoffset(fp, &op_det)) {
+                found_call = true;
+                break;
+            }
+        }
+    }
+    if (!found_call) {
         return set_err(err, "Missing OpExecutableCall detail in DWS0");
     }
     FbView me_fb{};
-    if (!dws_fb.byte_vector_field(op0_det, 0u, &me_fb) || me_fb.size < 8u) {
+    if (!dws_fb.byte_vector_field(op_det, 0u, &me_fb) || me_fb.size < 8u) {
         return set_err(err, "Missing MultiExecutable blob in DWS0");
     }
     uint32_t me_root = 0u;
@@ -8178,10 +8293,14 @@ bool inspect_buenos_dgc0(const uint8_t* data,
         return set_err(err, "Missing input/output layers in MultiExecutable");
     }
     for (size_t lyr : in_layers) {
-        out->input_sizes.push_back(me_fb.field_u64(lyr, 3u, 0ULL));
+        const uint64_t sz64 = me_fb.field_u64(lyr, 3u, 0ULL);
+        const uint32_t sz32 = me_fb.field_u32(lyr, 1u, 0u);
+        out->input_sizes.push_back(sz64 != 0ULL ? sz64 : static_cast<uint64_t>(sz32));
     }
     for (size_t lyr : out_layers) {
-        out->output_sizes.push_back(me_fb.field_u64(lyr, 3u, 0ULL));
+        const uint64_t sz64 = me_fb.field_u64(lyr, 3u, 0ULL);
+        const uint32_t sz32 = me_fb.field_u32(lyr, 1u, 0u);
+        out->output_sizes.push_back(sz64 != 0ULL ? sz64 : static_cast<uint64_t>(sz32));
     }
     return true;
 }
@@ -8266,15 +8385,13 @@ bool try_emit_buenos_kernel(const TileKernel& kernel,
         }
         res.ext0_dive = build_dive_ext0_clean(res.chunks, M, K, N, 7u);
 
-        std::vector<uint8_t> hash_in;
-        hash_in.reserve(16u + res.ext0_dive.size() + res.ext2_params.size());
         const uint32_t hdr_tag[4] = {0x57384136u, M, K, N};
-        const uint8_t* hp = reinterpret_cast<const uint8_t*>(hdr_tag);
-        hash_in.insert(hash_in.end(), hp, hp + sizeof(hdr_tag));
-        hash_in.insert(hash_in.end(), res.ext0_dive.begin(), res.ext0_dive.end());
-        hash_in.insert(hash_in.end(), res.ext2_params.begin(), res.ext2_params.end());
         uint8_t digest[32]{};
-        sha256_compute(hash_in.data(), hash_in.size(), digest);
+        Sha256Stream hs;
+        hs.update(hdr_tag, sizeof(hdr_tag));
+        hs.update(res.ext0_dive.data(), res.ext0_dive.size());
+        hs.update(res.ext2_params.data(), res.ext2_params.size());
+        hs.final(digest);
 
         if (opts.dive_interp != nullptr && opts.dive_interp_size > 0u) {
             uint64_t exec_hash = 0ULL, model_hash = 0ULL, tok_raw = 0ULL;
@@ -8469,15 +8586,13 @@ bool try_emit_buenos_kernel(const TileKernel& kernel,
         res.dive_scratch_size = compute_dive_scratch_size(M, N);
     }
 
-    std::vector<uint8_t> hash_in;
-    hash_in.reserve(12u + res.ext0_dive.size() + res.ext2_params.size());
     const uint32_t dims[3] = {M, K, N};
-    const uint8_t* dp = reinterpret_cast<const uint8_t*>(dims);
-    hash_in.insert(hash_in.end(), dp, dp + sizeof(dims));
-    hash_in.insert(hash_in.end(), res.ext0_dive.begin(), res.ext0_dive.end());
-    hash_in.insert(hash_in.end(), res.ext2_params.begin(), res.ext2_params.end());
     uint8_t digest[32]{};
-    sha256_compute(hash_in.data(), hash_in.size(), digest);
+    Sha256Stream hs;
+    hs.update(dims, sizeof(dims));
+    hs.update(res.ext0_dive.data(), res.ext0_dive.size());
+    hs.update(res.ext2_params.data(), res.ext2_params.size());
+    hs.final(digest);
 
     if (opts.dive_interp != nullptr && opts.dive_interp_size > 0u) {
         uint64_t exec_hash = 0ULL;
@@ -8559,22 +8674,17 @@ std::vector<uint8_t> buenos_pack_swiglu_ext2(uint32_t m, uint32_t k, uint32_t h,
                                              const int8_t* wg_hk, const int32_t* bg_h,
                                              const int8_t* wu_hk, const int32_t* bu_h,
                                              const int8_t* wd_nh, const int32_t* bd_n) {
-    std::vector<uint8_t> out;
-    out.reserve(buenos_pack_swiglu_ext2_size(m, k, h, n));
+    std::vector<uint8_t> out(buenos_pack_swiglu_ext2_size(m, k, h, n));
     if (m == 64u) {
-        const std::vector<uint8_t> pg = buenos_pack_ext2_lt_64x(h, k, wg_hk, bg_h);
-        const std::vector<uint8_t> pu = buenos_pack_ext2_lt_64x(h, k, wu_hk, bu_h);
-        const std::vector<uint8_t> pd = buenos_pack_ext2_lt_64x(n, h, wd_nh, bd_n);
-        out.insert(out.end(), pg.begin(), pg.end());
-        out.insert(out.end(), pu.begin(), pu.end());
-        out.insert(out.end(), pd.begin(), pd.end());
+        const size_t sg = static_cast<size_t>(h) * (static_cast<size_t>(k) + 16u);
+        buenos_pack_ext2_lt_64x_into(out.data(), h, k, wg_hk, bg_h);
+        buenos_pack_ext2_lt_64x_into(out.data() + sg, h, k, wu_hk, bu_h);
+        buenos_pack_ext2_lt_64x_into(out.data() + 2u * sg, n, h, wd_nh, bd_n);
     } else {
-        const std::vector<uint8_t> pg = buenos_pack_ext2(h, k, wg_hk, bg_h, true);
-        const std::vector<uint8_t> pu = buenos_pack_ext2(h, k, wu_hk, bu_h, true);
-        const std::vector<uint8_t> pd = buenos_pack_ext2(n, h, wd_nh, bd_n, true);
-        out.insert(out.end(), pg.begin(), pg.end());
-        out.insert(out.end(), pu.begin(), pu.end());
-        out.insert(out.end(), pd.begin(), pd.end());
+        const size_t sg = buenos_pack_ext2_size(h, k, true);
+        buenos_pack_ext2_into(out.data(), h, k, wg_hk, bg_h, true);
+        buenos_pack_ext2_into(out.data() + sg, h, k, wu_hk, bu_h, true);
+        buenos_pack_ext2_into(out.data() + 2u * sg, n, h, wd_nh, bd_n, true);
     }
     return out;
 }
@@ -8652,17 +8762,19 @@ bool buenos_simulate_swiglu_exact(const int8_t* x_mk,
         const int8_t* x_row = x_mk + static_cast<size_t>(m) * K;
         int8_t* p_row = q_prod.data() + static_cast<size_t>(m) * H;
         for (uint32_t h = 0u; h < H; ++h) {
-            int64_t acc_g = desc.bg_h ? static_cast<int64_t>(desc.bg_h[h]) : 0LL;
-            int64_t acc_u = desc.bu_h ? static_cast<int64_t>(desc.bu_h[h]) : 0LL;
+            int32_t dot_g = 0;
+            int32_t dot_u = 0;
             const int8_t* wg_row = desc.wg_hk ? (desc.wg_hk + static_cast<size_t>(h) * K) : nullptr;
             const int8_t* wu_row = desc.wu_hk ? (desc.wu_hk + static_cast<size_t>(h) * K) : nullptr;
             if (wg_row && wu_row) {
                 for (uint32_t k = 0u; k < K; ++k) {
-                    const int64_t xv = static_cast<int64_t>(x_row[k]);
-                    acc_g += xv * static_cast<int64_t>(wg_row[k]);
-                    acc_u += xv * static_cast<int64_t>(wu_row[k]);
+                    const int32_t xv = static_cast<int32_t>(x_row[k]);
+                    dot_g += xv * static_cast<int32_t>(wg_row[k]);
+                    dot_u += xv * static_cast<int32_t>(wu_row[k]);
                 }
             }
+            const int64_t acc_g = static_cast<int64_t>(dot_g) + (desc.bg_h ? static_cast<int64_t>(desc.bg_h[h]) : 0LL);
+            const int64_t acc_u = static_cast<int64_t>(dot_u) + (desc.bu_h ? static_cast<int64_t>(desc.bu_h[h]) : 0LL);
             const int32_t q_g = quant_clip_i8_f32(static_cast<float>(acc_g) * m_g);
             const int32_t q_u = quant_clip_i8_f32(static_cast<float>(acc_u) * m_u);
             const float x_g = static_cast<float>(q_g) * desc.s_gate;
@@ -8676,13 +8788,14 @@ bool buenos_simulate_swiglu_exact(const int8_t* x_mk,
         const int8_t* p_row = q_prod.data() + static_cast<size_t>(m) * H;
         int8_t* y_row = y_mn + static_cast<size_t>(m) * N;
         for (uint32_t n = 0u; n < N; ++n) {
-            int64_t acc_d = desc.bd_n ? static_cast<int64_t>(desc.bd_n[n]) : 0LL;
+            int32_t dot_d = 0;
             const int8_t* wd_row = desc.wd_nh ? (desc.wd_nh + static_cast<size_t>(n) * H) : nullptr;
             if (wd_row) {
                 for (uint32_t h = 0u; h < H; ++h) {
-                    acc_d += static_cast<int64_t>(p_row[h]) * static_cast<int64_t>(wd_row[h]);
+                    dot_d += static_cast<int32_t>(p_row[h]) * static_cast<int32_t>(wd_row[h]);
                 }
             }
+            const int64_t acc_d = static_cast<int64_t>(dot_d) + (desc.bd_n ? static_cast<int64_t>(desc.bd_n[n]) : 0LL);
             y_row[n] = static_cast<int8_t>(
                 quant_clip_i8_f32(static_cast<float>(acc_d) * m_d));
         }

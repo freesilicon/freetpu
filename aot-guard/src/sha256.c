@@ -144,7 +144,7 @@ void ftpu_sha256_update(ftpu_sha256_ctx_t *ctx, const void *data, size_t len)
     const uint8_t *bytes = (const uint8_t *)data;
     size_t offset = 0U;
 
-    if (ctx == NULL || len == 0U || bytes == NULL) {
+    if (ctx == NULL || len == 0U || bytes == NULL || ctx->buf_len >= 64U) {
         return;
     }
 
@@ -181,7 +181,7 @@ void ftpu_sha256_final(ftpu_sha256_ctx_t *ctx,
     uint64_t total_bits;
     size_t i;
 
-    if (ctx == NULL || out_digest == NULL) {
+    if (ctx == NULL || out_digest == NULL || ctx->buf_len >= 64U) {
         return;
     }
 

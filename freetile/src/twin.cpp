@@ -662,6 +662,11 @@ bool validate_dgc0_payload_internal(const uint8_t* data,
     res->dgc0_cluster_id = freetpu_parsed.cluster_id;
 
     uint64_t total_io_bytes = 0u;
+    auto checked_add_u64 = [](uint64_t a, uint64_t b, uint64_t* out) -> bool {
+        if (b > std::numeric_limits<uint64_t>::max() - a) return false;
+        *out = a + b;
+        return true;
+    };
     for (size_t i = 0u; i < freetpu_parsed.input_sizes.size(); ++i) {
         if (freetpu_parsed.input_sizes[i] == 0u) {
             res->check_dgc0_wire_ok = 0;
@@ -669,7 +674,12 @@ bool validate_dgc0_payload_internal(const uint8_t* data,
             if (out_fault_class) *out_fault_class = "DGC0";
             return false;
         }
-        total_io_bytes += freetpu_parsed.input_sizes[i];
+        if (!checked_add_u64(total_io_bytes, freetpu_parsed.input_sizes[i], &total_io_bytes)) {
+            res->check_sram_budget_ok = 0;
+            set_fault(res, "DGC0_SRAM_OVERFLOW", "DGC0 input tensor sizes overflow uint64_t");
+            if (out_fault_class) *out_fault_class = "SRAM";
+            return false;
+        }
     }
     for (size_t i = 0u; i < freetpu_parsed.output_sizes.size(); ++i) {
         if (freetpu_parsed.output_sizes[i] == 0u) {
@@ -678,7 +688,12 @@ bool validate_dgc0_payload_internal(const uint8_t* data,
             if (out_fault_class) *out_fault_class = "DGC0";
             return false;
         }
-        total_io_bytes += freetpu_parsed.output_sizes[i];
+        if (!checked_add_u64(total_io_bytes, freetpu_parsed.output_sizes[i], &total_io_bytes)) {
+            res->check_sram_budget_ok = 0;
+            set_fault(res, "DGC0_SRAM_OVERFLOW", "DGC0 output tensor sizes overflow uint64_t");
+            if (out_fault_class) *out_fault_class = "SRAM";
+            return false;
+        }
     }
 
     if (freetpu_parsed.cluster_id == 0u) {
@@ -703,13 +718,14 @@ bool validate_dgc0_payload_internal(const uint8_t* data,
         const uint64_t sram_limit = (sram_limit_override > 0u)
                                         ? sram_limit_override
                                         : target_default_sram_limit(target, false);
-        const uint64_t sram_est = freetpu_parsed.dive_scratch_size + total_io_bytes;
+        uint64_t sram_est = 0u;
+        const bool sram_sum_ok = checked_add_u64(freetpu_parsed.dive_scratch_size, total_io_bytes, &sram_est);
         res->has_sram_bytes = 1;
-        res->sram_bytes = sram_est;
+        res->sram_bytes = sram_sum_ok ? sram_est : std::numeric_limits<uint64_t>::max();
         res->has_sram_limit_bytes = 1;
         res->sram_limit_bytes = sram_limit;
 
-        if (sram_est > sram_limit) {
+        if (!sram_sum_ok || sram_est > sram_limit) {
             res->check_sram_budget_ok = 0;
             set_fault(res, "DGC0_SRAM_OVERFLOW",
                       "DGC0 working SRAM (" + std::to_string(sram_est) +
@@ -1036,13 +1052,14 @@ void eval_gemm_workload(ft_twin_session_t* session,
         const uint32_t cands[] = {2048u, 1024u, 512u, 256u, 128u, 64u, 32u, 16u};
         uint32_t pick_bn = (bn > 0u) ? bn : n;
         uint32_t pick_bk = (bk > 0u) ? bk : k;
+        const bool db_hint = (req.double_buffered > 0);
         if (bn == 0u) {
             pick_bn = n;
             for (uint32_t c : cands) {
                 if (c <= n && (n % c) == 0u) {
                     const uint64_t est = compute_gemm_tile_sram_bytes(
                         bm, c, (bk > 0u ? bk : std::min(k, 256u)), act_b, w_bits, out_b,
-                        false, false, 1u, false, false, false);
+                        false, false, 1u, db_hint, false, false);
                     if (est <= sram_limit) {
                         pick_bn = c;
                         break;
@@ -1055,9 +1072,10 @@ void eval_gemm_workload(ft_twin_session_t* session,
             for (uint32_t c : cands) {
                 if (c <= k && (k % c) == 0u) {
                     const bool sk = (c < k);
+                    const bool db_cand = (req.double_buffered < 0) ? sk : (req.double_buffered != 0);
                     const uint64_t est = compute_gemm_tile_sram_bytes(
                         bm, pick_bn, c, act_b, w_bits, out_b,
-                        false, false, 1u, sk, false, sk);
+                        false, false, 1u, db_cand, false, sk);
                     if (est <= sram_limit) {
                         pick_bk = c;
                         break;
@@ -1927,10 +1945,11 @@ void eval_flash_attn_workload(const ft_twin_request_t& req, ft_twin_result_t* re
     std::vector<double> O_hw(static_cast<size_t>(sim_br) * head_dim, 0.0);
     std::vector<float> scores(sim_bc, 0.0f);
     std::vector<float> probs(sim_bc, 0.0f);
+    std::vector<float> acc(head_dim, 0.0f);
     for (uint32_t r = 0u; r < sim_br; ++r) {
         float m_running = -std::numeric_limits<float>::infinity();
         float l_running = 0.0f;
-        std::vector<float> acc(head_dim, 0.0f);
+        std::fill(acc.begin(), acc.end(), 0.0f);
 
         for (uint32_t c0 = 0u; c0 < sim_seq; c0 += sim_bc) {
             const uint32_t tc = std::min<uint32_t>(sim_bc, sim_seq - c0);
@@ -2859,6 +2878,14 @@ ft_twin_status_t ft_twin_session_eval(ft_twin_session_t* session,
             break;
         case FT_TWIN_WORKLOAD_DGC0:
             eval_dgc0_workload(*req, out_res);
+            break;
+        default:
+            copy_cstr(out_res->workload, sizeof(out_res->workload), "unknown_workload");
+            out_res->check_schedule_valid = 0;
+            set_fault(out_res, "INVALID_WORKLOAD",
+                      "Unsupported ft_twin_workload_t enum value: " +
+                          std::to_string(static_cast<int>(req->workload)));
+            finalize_reward(out_res, 1e-3, 1000.0, "SCHEDULE");
             break;
     }
 

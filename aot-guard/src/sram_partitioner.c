@@ -184,10 +184,13 @@ ftpu_sram_status_t ftpu_partition_graph(const ftpu_op_desc_t *ops,
     ftpu_partition_plan_t plan;
     size_t i;
     size_t start_op = 0U;
-    size_t cut_op;
+    size_t cut_op = 0U;
     size_t trigger_op = SIZE_MAX;
     uint64_t trigger_bytes = 0U;
     uint64_t peak_delegated = 0U;
+    uint64_t first_ws = 0U;
+    bool in_leading_cpu = true;
+    bool cut_found = false;
     ftpu_cut_reason_t cut_reason = FTPU_CUT_NONE;
 
     if (out_plan == NULL) {
@@ -226,55 +229,73 @@ ftpu_sram_status_t ftpu_partition_graph(const ftpu_op_desc_t *ops,
         return FTPU_SRAM_OK;
     }
 
-    /* Validate all operator footprints upfront (fail closed on overflow). */
+    /*
+     * Single-pass footprint validation + prefix partitioning: every op is
+     * checked for uint64_t overflow (fail-closed) while computing start_op,
+     * cut_op, trigger_op, and peak delegated working set in one scan.
+     */
     for (i = 0U; i < num_ops; ++i) {
         uint64_t ws = 0U;
-        uint64_t max_out = 0U;
-        ftpu_sram_status_t rc = ftpu_op_working_set_bytes(&ops[i], &ws, &max_out);
+        ftpu_sram_status_t rc = ftpu_op_working_set_bytes(&ops[i], &ws, NULL);
+        bool cpu_only;
         if (rc != FTPU_SRAM_OK) {
             return rc;
         }
-    }
+        if (i == 0U) {
+            first_ws = ws;
+        }
+        cpu_only = (!ops[i].hal_supported ||
+                    ops[i].kind == FTPU_OP_DETECTION_POSTPROCESS);
 
-    /* Skip leading CPU-only ops (e.g. input QUANTIZE when unsupported). */
-    while (start_op < num_ops &&
-           (!ops[start_op].hal_supported ||
-            ops[start_op].kind == FTPU_OP_DETECTION_POSTPROCESS)) {
-        ++start_op;
-    }
-
-    cut_op = start_op;
-    while (cut_op < num_ops) {
-        uint64_t ws = 0U;
-        uint64_t max_out = 0U;
-        (void)ftpu_op_working_set_bytes(&ops[cut_op], &ws, &max_out);
-
-        if (!ops[cut_op].hal_supported ||
-            ops[cut_op].kind == FTPU_OP_DETECTION_POSTPROCESS) {
-            cut_reason = FTPU_CUT_UNSUPPORTED_OP;
-            trigger_op = cut_op;
-            trigger_bytes = ws;
-            break;
+        if (in_leading_cpu) {
+            if (cpu_only) {
+                start_op = i + 1U;
+                cut_op = start_op;
+                continue;
+            }
+            in_leading_cpu = false;
         }
 
-        /* Enforce strict < sram_budget_bytes working-set invariant. */
-        if (ws >= eff_cfg.sram_budget_bytes) {
-            cut_reason = FTPU_CUT_SRAM_EXCEEDED;
-            trigger_op = cut_op;
-            trigger_bytes = ws;
-            break;
+        if (!cut_found) {
+            if (cpu_only) {
+                cut_reason = FTPU_CUT_UNSUPPORTED_OP;
+                trigger_op = i;
+                trigger_bytes = ws;
+                cut_op = i;
+                cut_found = true;
+            } else if (ws >= eff_cfg.sram_budget_bytes) {
+                /* Enforce strict < sram_budget_bytes working-set invariant. */
+                cut_reason = FTPU_CUT_SRAM_EXCEEDED;
+                trigger_op = i;
+                trigger_bytes = ws;
+                cut_op = i;
+                cut_found = true;
+            } else {
+                cut_op = i + 1U;
+                if (ws > peak_delegated) {
+                    peak_delegated = ws;
+                }
+            }
         }
-
-        ++cut_op;
     }
 
-    /*
-     * When an oversize FP32 tail op (e.g. [1, 19206, 90] DEQUANTIZE) exceeds
-     * the SRAM budget, peel back any immediately preceding wide tail
-     * CONCATENATION / LOGISTIC cascade into the CPU tail subgraph so the
-     * EdgeTPU prefix terminates cleanly before the tail cascade.
-     */
-    if (cut_reason == FTPU_CUT_SRAM_EXCEEDED && eff_cfg.peel_tail_cascades) {
+    if (start_op == num_ops) {
+        /* Every op in the graph is CPU-only: report an empty [0..0) prefix
+         * and a full [0..num_ops) CPU tail rather than tail_start_op == num_ops. */
+        start_op = 0U;
+        cut_op = 0U;
+        trigger_op = 0U;
+        trigger_bytes = first_ws;
+        peak_delegated = 0U;
+        cut_reason = FTPU_CUT_UNSUPPORTED_OP;
+    } else if (cut_reason == FTPU_CUT_SRAM_EXCEEDED &&
+               eff_cfg.peel_tail_cascades) {
+        /*
+         * When an oversize FP32 tail op (e.g. [1, 19206, 90] DEQUANTIZE) exceeds
+         * the SRAM budget, peel back any immediately preceding wide tail
+         * CONCATENATION / LOGISTIC cascade into the CPU tail subgraph so the
+         * EdgeTPU prefix terminates cleanly before the tail cascade.
+         */
         size_t peeled = cut_op;
         while (peeled > start_op && is_tail_cascade_op(ops[peeled - 1U].kind)) {
             --peeled;
@@ -282,14 +303,14 @@ ftpu_sram_status_t ftpu_partition_graph(const ftpu_op_desc_t *ops,
         if (peeled < cut_op) {
             cut_op = peeled;
             cut_reason = FTPU_CUT_TAIL_CASCADE_BEFORE_SRAM;
-        }
-    }
-
-    for (i = start_op; i < cut_op; ++i) {
-        uint64_t ws = 0U;
-        (void)ftpu_op_working_set_bytes(&ops[i], &ws, NULL);
-        if (ws > peak_delegated) {
-            peak_delegated = ws;
+            peak_delegated = 0U;
+            for (i = start_op; i < cut_op; ++i) {
+                uint64_t ws = 0U;
+                (void)ftpu_op_working_set_bytes(&ops[i], &ws, NULL);
+                if (ws > peak_delegated) {
+                    peak_delegated = ws;
+                }
+            }
         }
     }
 

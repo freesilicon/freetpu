@@ -55,6 +55,26 @@ bool checked_align_up(uint64_t val, uint64_t align, uint64_t* out) {
     return checked_add(val, align - rem, out);
 }
 
+bool is_valid_dtype(FlashAttnDType dt) {
+    return dt == FlashAttnDType::FP16 || dt == FlashAttnDType::BF16 || dt == FlashAttnDType::INT8;
+}
+
+bool is_valid_policy(FlashAttnBufferPolicy pol) {
+    return pol == FlashAttnBufferPolicy::PING_PONG_FULL ||
+           pol == FlashAttnBufferPolicy::KV_DOUBLE_BUFFERED_FP32_ACC ||
+           pol == FlashAttnBufferPolicy::SINGLE_BUFFERED;
+}
+
+bool is_valid_phase(FlashAttnPhase ph) {
+    return ph == FlashAttnPhase::PREFILL || ph == FlashAttnPhase::DECODE;
+}
+
+bool is_valid_kv_format(KvCacheQuantFormat fmt) {
+    return fmt == KvCacheQuantFormat::F16 ||
+           fmt == KvCacheQuantFormat::Q8_0 ||
+           fmt == KvCacheQuantFormat::Q4_0;
+}
+
 bool compute_sram_terms(uint32_t br,
                         uint32_t bc,
                         uint32_t head_dim,
@@ -231,6 +251,9 @@ bool compute_flash_attn_sram_footprint(uint32_t br,
     if (out_sram == nullptr) {
         return set_err(err, "out_sram must not be null");
     }
+    if (!is_valid_dtype(dtype) || !is_valid_policy(policy)) {
+        return set_err(err, "Unsupported FlashAttention dtype or buffer policy");
+    }
     if (br == 0u || bc == 0u || head_dim == 0u || sram_budget_bytes == 0u) {
         return set_err(err, "br, bc, head_dim, and sram_budget_bytes must be > 0");
     }
@@ -251,7 +274,8 @@ uint32_t flash_attn_max_bc(uint32_t br,
                            FlashAttnBufferPolicy policy,
                            size_t sram_budget_bytes,
                            uint32_t kv_tile_align) {
-    if (br == 0u || head_dim == 0u || sram_budget_bytes == 0u || kv_tile_align == 0u) {
+    if (!is_valid_dtype(dtype) || !is_valid_policy(policy) ||
+        br == 0u || head_dim == 0u || sram_budget_bytes == 0u || kv_tile_align == 0u) {
         return 0u;
     }
     uint64_t fixed = 0ULL;
@@ -280,6 +304,10 @@ bool plan_flash_attn_tile(const FlashAttnTileRequest& req,
     }
     *out_plan = FlashAttnTilePlan{};
 
+    if (!is_valid_phase(req.phase) || !is_valid_dtype(req.dtype) ||
+        !is_valid_policy(req.buffer_policy)) {
+        return set_err(err, "Unsupported FlashAttention phase, dtype, or buffer policy");
+    }
     if (req.head_dim == 0u || (req.head_dim % 16u) != 0u) {
         return set_err(err, "head_dim must be a positive multiple of 16");
     }
@@ -316,7 +344,10 @@ bool plan_flash_attn_tile(const FlashAttnTileRequest& req,
     const uint32_t max_bc_aligned = flash_attn_max_bc(
         br, req.head_dim, req.dtype, req.buffer_policy, req.sram_budget_bytes, req.kv_tile_align);
 
-    if (max_bc_aligned == 0u) {
+    if (req.override_bc > 0u && (req.override_bc % req.kv_tile_align) != 0u) {
+        return set_err(err, "override_bc must be a multiple of kv_tile_align");
+    }
+    if (req.override_bc == 0u && max_bc_aligned == 0u) {
         return set_err(err, "No aligned B_c fits within SRAM budget for requested (B_r, head_dim)");
     }
 
@@ -379,6 +410,9 @@ bool plan_kv_cache_dmabuf_pages(const KvCachePageRequest& req,
     out_plan->format = req.format;
     out_plan->page_tokens = req.page_tokens;
 
+    if (!is_valid_kv_format(req.format)) {
+        return set_err(err, "Unsupported KvCacheQuantFormat");
+    }
     if (req.num_layers == 0u || req.num_kv_heads == 0u || req.head_dim == 0u ||
         req.page_tokens == 0u || req.max_seq_len == 0u) {
         return set_err(err, "KV cache dimensions, page_tokens, and max_seq_len must be > 0");

@@ -3,6 +3,7 @@
 
 #include "freetile/buenos_splines.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -31,33 +32,42 @@ inline float u32_to_f32(uint32_t bits) {
 }
 
 void write_bits_le(uint8_t* buf, size_t buf_len, uint32_t bit_off, uint32_t width, uint64_t val) {
-    for (uint32_t i = 0u; i < width; ++i) {
-        const uint32_t pos = bit_off + i;
-        const size_t byte_idx = static_cast<size_t>(pos >> 3u);
-        const uint32_t bit_idx = pos & 7u;
+    uint32_t rem = width;
+    uint32_t cur_bit = bit_off;
+    uint64_t v = val;
+    while (rem > 0u) {
+        const size_t byte_idx = static_cast<size_t>(cur_bit >> 3u);
         if (byte_idx >= buf_len) {
             break;
         }
-        if (((val >> i) & 1ULL) != 0ULL) {
-            buf[byte_idx] |= static_cast<uint8_t>(1u << bit_idx);
-        } else {
-            buf[byte_idx] &= static_cast<uint8_t>(~(1u << bit_idx));
-        }
+        const uint32_t bit_in_byte = cur_bit & 7u;
+        const uint32_t take = std::min<uint32_t>(rem, 8u - bit_in_byte);
+        const uint8_t mask = static_cast<uint8_t>(((1u << take) - 1u) << bit_in_byte);
+        const uint8_t bits = static_cast<uint8_t>((v & ((1ULL << take) - 1ULL)) << bit_in_byte);
+        buf[byte_idx] = static_cast<uint8_t>((buf[byte_idx] & ~mask) | bits);
+        v >>= take;
+        cur_bit += take;
+        rem -= take;
     }
 }
 
 uint64_t read_bits_le(const uint8_t* buf, size_t buf_len, uint32_t bit_off, uint32_t width) {
     uint64_t out = 0ULL;
-    for (uint32_t i = 0u; i < width; ++i) {
-        const uint32_t pos = bit_off + i;
-        const size_t byte_idx = static_cast<size_t>(pos >> 3u);
-        const uint32_t bit_idx = pos & 7u;
+    uint32_t rem = width;
+    uint32_t cur_bit = bit_off;
+    uint32_t out_shift = 0u;
+    while (rem > 0u) {
+        const size_t byte_idx = static_cast<size_t>(cur_bit >> 3u);
         if (byte_idx >= buf_len) {
             break;
         }
-        if (((buf[byte_idx] >> bit_idx) & 1u) != 0u) {
-            out |= (1ULL << i);
-        }
+        const uint32_t bit_in_byte = cur_bit & 7u;
+        const uint32_t take = std::min<uint32_t>(rem, 8u - bit_in_byte);
+        const uint64_t chunk = (static_cast<uint64_t>(buf[byte_idx]) >> bit_in_byte) & ((1ULL << take) - 1ULL);
+        out |= (chunk << out_shift);
+        out_shift += take;
+        cur_bit += take;
+        rem -= take;
     }
     return out;
 }

@@ -485,6 +485,23 @@ int test_flash_attn_sram_planner() {
         CHECK_TRUE(!plan_flash_attn_tile(bad_req, &bad_plan, &err),
                    "Reject B_c=753 exceeding 768 KiB ceiling");
         CHECK_TRUE(!bad_plan.valid && !err.empty(), "Rejection provides diagnostic");
+
+        // Unaligned override_bc must be rejected against kv_tile_align
+        bad_req.override_bc = 100u;
+        bad_req.kv_tile_align = 64u;
+        CHECK_TRUE(!plan_flash_attn_tile(bad_req, &bad_plan, &err),
+                   "Reject override_bc not divisible by kv_tile_align");
+
+        // Invalid enum values must fail closed
+        FlashAttnTileRequest bad_enum;
+        bad_enum.dtype = static_cast<FlashAttnDType>(99);
+        CHECK_TRUE(!plan_flash_attn_tile(bad_enum, &bad_plan, &err),
+                   "Reject invalid FlashAttnDType enum");
+        KvCachePageRequest bad_kv;
+        bad_kv.format = static_cast<KvCacheQuantFormat>(99);
+        KvCachePagePlan bad_kv_plan;
+        CHECK_TRUE(!plan_kv_cache_dmabuf_pages(bad_kv, &bad_kv_plan, &err),
+                   "Reject invalid KvCacheQuantFormat enum");
     }
 
     // Verify KV_DOUBLE_BUFFERED_FP32_ACC is strictly <= PING_PONG_FULL for canonical shapes

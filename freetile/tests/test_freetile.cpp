@@ -3,6 +3,8 @@
 #include "freetile/tile_ir.hpp"
 
 #include <cstdio>
+#include <cstring>
+#include <limits>
 #include <locale>
 #include <stdexcept>
 #include <string>
@@ -591,6 +593,58 @@ int main() {
                        freetile::DType::BF16, freetile::DType::F32, false, &k_1536, &reason),
                    ("Dense V5E K=1536 plan failed: " + reason).c_str());
         CHECK_TRUE(k_1536.validate(&reason), ("Dense V5E K=1536 validate failed: " + reason).c_str());
+    }
+
+    // 18. inspect_buenos_dgc0 rejects uint64_t offset+size wraparound & zero-size ext slices
+    {
+        std::vector<uint8_t> dummy_interp(4096u, 0xABu);
+        dummy_interp[0] = 0x7fu;
+        dummy_interp[1] = 'E';
+        dummy_interp[2] = 'L';
+        dummy_interp[3] = 'F';
+        freetile::TileKernel tk;
+        std::string reason;
+        CHECK_TRUE(freetile::plan_buenos_matmul_kernel(
+                       1, 64, 64, freetile::QuantFormat::Q8_0,
+                       freetile::DType::S8, freetile::DType::S8,
+                       freetile::EpilogueActivation::NONE, &tk, &reason),
+                   "Plan 1x64x64 for DGC0 wraparound test");
+        freetile::BuenosEmitOptions opts;
+        opts.dive_interp = dummy_interp.data();
+        opts.dive_interp_size = dummy_interp.size();
+        const auto emitted = freetile::emit_buenos_kernel(tk, opts);
+        CHECK_TRUE(!emitted.dgc0.empty(), "Emitted DGC0 non-empty");
+
+        // Locate external_buffers[0] offset inside DGC0 FlatBuffer by finding ext0_offset u64.
+        freetile::BuenosDgc0Summary sum;
+        CHECK_TRUE(freetile::inspect_buenos_dgc0(emitted.dgc0.data(), emitted.dgc0.size(), &sum, &reason),
+                   "Baseline inspect_buenos_dgc0 passes");
+
+        std::vector<uint8_t> wrapped = emitted.dgc0;
+        bool patched = false;
+        for (size_t i = 0; i + 16u <= wrapped.size(); ++i) {
+            uint64_t v0 = 0, v1 = 0;
+            std::memcpy(&v0, wrapped.data() + i, 8u);
+            std::memcpy(&v1, wrapped.data() + i + 8u, 8u);
+            if ((v0 == sum.ext0_offset && v1 == sum.ext0_size) ||
+                (v1 == sum.ext0_offset && v0 == sum.ext0_size)) {
+                const uint64_t huge_off = std::numeric_limits<uint64_t>::max() - 8ULL;
+                const uint64_t huge_sz = 16ULL;
+                if (v0 == sum.ext0_offset) {
+                    std::memcpy(wrapped.data() + i, &huge_off, 8u);
+                    std::memcpy(wrapped.data() + i + 8u, &huge_sz, 8u);
+                } else {
+                    std::memcpy(wrapped.data() + i + 8u, &huge_off, 8u);
+                    std::memcpy(wrapped.data() + i, &huge_sz, 8u);
+                }
+                patched = true;
+                break;
+            }
+        }
+        CHECK_TRUE(patched, "Located ext0 (offset, size) pair in DGC0");
+        freetile::BuenosDgc0Summary bad_sum;
+        CHECK_TRUE(!freetile::inspect_buenos_dgc0(wrapped.data(), wrapped.size(), &bad_sum, &reason),
+                   "inspect_buenos_dgc0 rejects uint64_t offset+size wraparound");
     }
 
     std::printf("PASS: all freetile unit tests succeeded!\n");
