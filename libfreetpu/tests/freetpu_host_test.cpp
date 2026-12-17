@@ -6538,7 +6538,7 @@ void test_external_dmabuf_map_unmap() {
 
   CHECK(ctx->ext_dmabuf_maps.size() == 2u);
 
-  // Verify freetpu_gemm_matmul_f32_w8a16_dmabuf validation, bounds, and mock execution.
+  // Verify freetpu_gemm_matmul_f32_w8a16_dmabuf validation, bounds, and fail-closed mock behavior.
   std::vector<int8_t> w_nk(512u * 512u, 1);
   freetpu_invoke_stats_t dmabuf_stats{};
   CHECK(freetpu_gemm_matmul_f32_w8a16_dmabuf(nullptr, iova1, 2048u, w_nk.data(), 512u, 512u, iova2,
@@ -6553,9 +6553,19 @@ void test_external_dmabuf_map_unmap() {
                                         2048u, &dmabuf_stats) == FREETPU_ERR_INVALID_ARG);
   CHECK(freetpu_gemm_matmul_f32_w8a16_dmabuf(ctx, 0xdeadbeefULL, 2048u, w_nk.data(), 512u, 512u, iova2,
                                         2048u, &dmabuf_stats) == FREETPU_ERR_NOT_FOUND);
+  dmabuf_stats.hw_execution_us = 999u;
+  dmabuf_stats.wall_time_us = 888u;
+  dmabuf_stats.tiles_dispatched = 77u;
+  dmabuf_stats.cache_hits = 66u;
+  dmabuf_stats.flags = FREETPU_STAT_FLAG_EMITTER_USED | FREETPU_STAT_FLAG_FREETILE |
+                       FREETPU_STAT_FLAG_CACHE_HIT | FREETPU_STAT_FLAG_CPU_FALLBACK;
   CHECK(freetpu_gemm_matmul_f32_w8a16_dmabuf(ctx, iova1, 2048u, w_nk.data(), 512u, 512u, iova2,
-                                        2048u, &dmabuf_stats) == FREETPU_OK);
-  CHECK((dmabuf_stats.flags & FREETPU_STAT_FLAG_MOCK) != 0u);
+                                        2048u, &dmabuf_stats) == FREETPU_ERR_UNSUPPORTED);
+  CHECK(dmabuf_stats.hw_execution_us == 0u);
+  CHECK(dmabuf_stats.tiles_dispatched == 0u);
+  CHECK(dmabuf_stats.cache_hits == 0u);
+  CHECK(dmabuf_stats.wall_time_us == 0u);
+  CHECK(dmabuf_stats.flags == FREETPU_STAT_FLAG_MOCK);
 
   CHECK(freetpu_dmabuf_unmap(ctx, iova1) == FREETPU_OK);
   CHECK(freetpu_dmabuf_unmap(ctx, iova1) == FREETPU_ERR_NOT_FOUND);
@@ -7240,6 +7250,682 @@ void test_rlimit_nofile_weight_cache_caps() {
   std::printf("[PASS] test_rlimit_nofile_weight_cache_caps (1024/2048/4096/8192/16384/65536/INF + FREETPU_WEIGHT_CACHE_ENTRIES)\n");
 }
 
+void test_w8a16_fail_closed_output_and_counters() {
+  constexpr uint32_t K = 512u;
+  constexpr uint32_t N = 512u;
+  constexpr float kPoison = -999.25f;
+  constexpr uint64_t kHwExecUs = 245u;
+
+  std::vector<float> a_k(K, 0.0f);
+  std::vector<float> sb_n(N, 1.0f);
+  std::vector<int8_t> w_nk(static_cast<size_t>(N) * K, 0);
+  for (uint32_t k = 0u; k < K; ++k) {
+    a_k[k] = static_cast<float>(static_cast<int>(k % 17u) - 8) * 0.25f;
+  }
+  a_k[0] = 1.0f;
+  a_k[1] = 1.0001f;
+  for (uint32_t n = 0u; n < N; ++n) {
+    sb_n[n] = 0.01f + 0.0001f * static_cast<float>(n & 31u);
+    for (uint32_t k = 0u; k < K; ++k) {
+      w_nk[static_cast<size_t>(n) * K + k] =
+          static_cast<int8_t>(static_cast<int>((n * 5u + k * 11u) % 127u) - 63);
+    }
+  }
+
+  // Exact FP16-input + FP32-accum references (unscaled for dmabuf, scaled by sb_n for tile).
+  std::vector<float> ref_dmabuf(N, 0.0f);
+  std::vector<float> ref_tile(N, 0.0f);
+  {
+    std::vector<float> a_fp16(K, 0.0f);
+    for (uint32_t k = 0u; k < K; ++k) {
+      a_fp16[k] = ob::round_f32_to_fp16_f32(a_k[k]);
+    }
+    for (uint32_t n = 0u; n < N; ++n) {
+      const int8_t* wrow = w_nk.data() + static_cast<size_t>(n) * K;
+      float acc = 0.0f;
+      for (uint32_t k = 0u; k < K; ++k) {
+        acc += a_fp16[k] * static_cast<float>(wrow[k]);
+      }
+      ref_dmabuf[n] = acc;
+      ref_tile[n] = acc * sb_n[n];
+    }
+  }
+
+  auto make_stale_stats = []() {
+    freetpu_invoke_stats_t s{};
+    s.hw_execution_us = 12345u;
+    s.wall_time_us = 67890u;
+    s.seq = 999u;
+    s.model_handle = 0xdeadbeefu;
+    s.vii_resp_code = 42u;
+    s.flags = 0xffffu;
+    s.tiles_dispatched = 88u;
+    s.cache_hits = 77u;
+    return s;
+  };
+  auto check_all_poison = [&](const std::vector<float>& buf) {
+    for (float v : buf) {
+      CHECK(v == kPoison);
+    }
+  };
+  auto check_matches_ref = [&](const std::vector<float>& buf, const std::vector<float>& ref) {
+    for (uint32_t n = 0u; n < N; ++n) {
+      CHECK(std::isfinite(buf[n]));
+      const float diff = std::fabs(buf[n] - ref[n]);
+      CHECK(diff <= 1e-4f + 1e-5f * std::fabs(ref[n]));
+    }
+  };
+  auto check_zero_stats = [](const freetpu_invoke_stats_t& s, uint16_t expected_flags) {
+    CHECK(s.hw_execution_us == 0u);
+    CHECK(s.wall_time_us == 0u);
+    CHECK(s.seq == 0u);
+    CHECK(s.model_handle == 0u);
+    CHECK(s.vii_resp_code == 0u);
+    CHECK(s.tiles_dispatched == 0u);
+    CHECK(s.cache_hits == 0u);
+    CHECK(s.flags == expected_flags);
+  };
+
+  struct W8A16TestTransport {
+    enum class FailureMode {
+      NONE,
+      SUBMIT_EIO,
+      SUBMIT_EAGAIN,
+      RESP_ERROR,
+      VII_NONZERO_CODE,
+      POLL_TIMEOUT
+    };
+    struct PendingExec {
+      uint64_t seq = 0u;
+      uint16_t cmd_type = 0u;
+      uint64_t in_iova = 0u;
+      uint64_t out_iova = 0u;
+      uint64_t param_iova = 0u;
+      uint32_t k_dim = 0u;
+      uint32_t n_dim = 0u;
+      bool is_abandoned = false;
+    };
+
+    const int8_t* w_nk = nullptr;
+    uint32_t k_dim = 0u;
+    uint32_t n_dim = 0u;
+    uint64_t ext_in_iova = 0u;
+    const float* ext_in_ptr = nullptr;
+    uint64_t ext_out_iova = 0u;
+    float* ext_out_ptr = nullptr;
+
+    FailureMode failure_mode = FailureMode::NONE;
+    uint64_t clock_ns = 1'000'000'000ULL;
+    uint32_t next_handle = 0x3000u;
+    std::deque<PendingExec> q;
+    std::deque<PendingExec> deferred_timeout;
+
+    static const void* find_buf_data(freetpu_context* ctx,
+                                     uint64_t iova,
+                                     bool is_input,
+                                     const W8A16TestTransport* t) {
+      if (is_input && iova == t->ext_in_iova) return t->ext_in_ptr;
+      if (!is_input && iova == t->ext_out_iova) return t->ext_out_ptr;
+      const auto& arr_4k = is_input ? ctx->gemm_in_bufs_4k : ctx->gemm_out_bufs_4k;
+      const auto& arr_std = is_input ? ctx->gemm_in_bufs : ctx->gemm_out_bufs;
+      for (uint32_t i = 0u; i < FREETPU_MAX_CREDITS; ++i) {
+        if (arr_4k[i] && arr_4k[i]->slab.iova == iova) return arr_4k[i]->slab.data;
+        if (arr_std[i] && arr_std[i]->slab.iova == iova) return arr_std[i]->slab.data;
+      }
+      return nullptr;
+    }
+
+    static uint64_t now_ns(void* ud) {
+      return static_cast<W8A16TestTransport*>(ud)->clock_ns;
+    }
+
+    static int submit_cmd(freetpu_context* ctx,
+                          const void* outer_buf,
+                          size_t outer_len,
+                          uint64_t seq,
+                          int* out_errno,
+                          void* ud) {
+      auto* t = static_cast<W8A16TestTransport*>(ud);
+      const auto* p = static_cast<const uint8_t*>(outer_buf);
+      struct litebuf_header hdr{};
+      struct litebuf_vii_command_root root{};
+      if (!p || outer_len < sizeof(hdr)) {
+        if (out_errno) *out_errno = EINVAL;
+        return -1;
+      }
+      std::memcpy(&hdr, p, sizeof(hdr));
+      if (hdr.root_offset + sizeof(root) > outer_len) {
+        if (out_errno) *out_errno = EINVAL;
+        return -1;
+      }
+      std::memcpy(&root, p + hdr.root_offset, sizeof(root));
+
+      if (root.union_type == LITEBUF_VII_CMD_EXECUTE) {
+        if (t->failure_mode == FailureMode::SUBMIT_EIO) {
+          if (out_errno) *out_errno = EIO;
+          return -1;
+        }
+        if (t->failure_mode == FailureMode::SUBMIT_EAGAIN) {
+          if (out_errno) *out_errno = EAGAIN;
+          return -1;
+        }
+        const int64_t ex_pos = static_cast<int64_t>(hdr.root_offset) + root.union_offset;
+        if (ex_pos < 0 || static_cast<size_t>(ex_pos) + sizeof(litebuf_vii_execute) > outer_len) {
+          if (out_errno) *out_errno = EINVAL;
+          return -1;
+        }
+        struct litebuf_vii_execute vex{};
+        std::memcpy(&vex, p + ex_pos, sizeof(vex));
+
+        const uint8_t* inner = nullptr;
+        size_t inner_cap = 0u;
+        for (uint32_t i = 0u; i < ctx->credit_size; ++i) {
+          if (ctx->credits[i].exec_cmd_buf &&
+              ctx->credits[i].exec_cmd_buf->slab.iova == vex.dive_cmd_address) {
+            inner = ctx->credits[i].exec_cmd_buf->slab.data;
+            inner_cap = ctx->credits[i].exec_cmd_buf->slab.alloc_size;
+            break;
+          }
+        }
+        if (!inner || vex.dive_cmd_size_bytes > inner_cap ||
+            vex.dive_cmd_size_bytes < sizeof(litebuf_header) + sizeof(litebuf_dive_command_root)) {
+          if (out_errno) *out_errno = EINVAL;
+          return -1;
+        }
+        struct litebuf_header dhdr{};
+        struct litebuf_dive_command_root droot{};
+        std::memcpy(&dhdr, inner, sizeof(dhdr));
+        std::memcpy(&droot, inner + dhdr.root_offset, sizeof(droot));
+        const int64_t dex_pos = static_cast<int64_t>(dhdr.root_offset) + droot.union_offset;
+        if (droot.union_type != LITEBUF_DIVE_CMD_EXECUTE || dex_pos < 0 ||
+            static_cast<size_t>(dex_pos) + sizeof(litebuf_dive_execute) > vex.dive_cmd_size_bytes) {
+          if (out_errno) *out_errno = EINVAL;
+          return -1;
+        }
+        struct litebuf_dive_execute dex{};
+        std::memcpy(&dex, inner + dex_pos, sizeof(dex));
+        if (dex.inputs_count != 1u || dex.outputs_count != 1u || dex.parameters_count != 1u) {
+          if (out_errno) *out_errno = EINVAL;
+          return -1;
+        }
+        struct litebuf_dive_buffer_slice in_sl{}, out_sl{}, p_sl{};
+        std::memcpy(&in_sl, inner + dex_pos + dex.inputs_offset, sizeof(in_sl));
+        std::memcpy(&out_sl, inner + dex_pos + dex.outputs_offset, sizeof(out_sl));
+        std::memcpy(&p_sl, inner + dex_pos + dex.parameters_offset, sizeof(p_sl));
+
+        PendingExec pe{};
+        pe.seq = seq;
+        pe.cmd_type = root.union_type;
+        pe.in_iova = in_sl.address;
+        pe.out_iova = out_sl.address;
+        pe.param_iova = p_sl.address;
+        pe.k_dim = static_cast<uint32_t>(in_sl.size_bytes / sizeof(float));
+        pe.n_dim = static_cast<uint32_t>(out_sl.size_bytes / sizeof(float));
+        if (pe.k_dim != t->k_dim || pe.n_dim != t->n_dim ||
+            p_sl.size_bytes != static_cast<uint64_t>(t->k_dim) * t->n_dim) {
+          if (out_errno) *out_errno = EINVAL;
+          return -1;
+        }
+        if (t->failure_mode == FailureMode::POLL_TIMEOUT) {
+          pe.is_abandoned = true;
+          t->deferred_timeout.push_back(pe);
+        } else {
+          t->q.push_back(pe);
+        }
+        return 0;
+      }
+
+      PendingExec pe{};
+      pe.seq = seq;
+      pe.cmd_type = root.union_type;
+      t->q.push_back(pe);
+      return 0;
+    }
+
+    static int pop_resp(freetpu_context* ctx,
+                        uint8_t resp_buf[LITEBUF_VII_RESPONSE_BYTES],
+                        uint64_t* out_seq,
+                        uint16_t* out_code,
+                        int* out_errno,
+                        void* ud) {
+      auto* t = static_cast<W8A16TestTransport*>(ud);
+      if (t->q.empty()) {
+        if (out_errno) *out_errno = ENOENT;
+        return -1;
+      }
+      const PendingExec item = t->q.front();
+      t->q.pop_front();
+      *out_seq = item.seq;
+      *out_code = 0u;
+      t->clock_ns += 50'000ULL;
+
+      if (item.cmd_type == LITEBUF_VII_CMD_REGISTER_MODEL) {
+        build_test_vii_response(resp_buf, LITEBUF_VII_RESP_REGISTER_MODEL);
+        uint16_t m_sz = 8u;
+        uint32_t handle = t->next_handle++;
+        std::memcpy(resp_buf + 0x20u, &m_sz, 2u);
+        std::memcpy(resp_buf + 0x24u, &handle, 4u);
+      } else if (item.cmd_type == LITEBUF_VII_CMD_EXECUTE) {
+        if (item.is_abandoned || t->failure_mode == FailureMode::RESP_ERROR) {
+          build_test_vii_response(resp_buf, LITEBUF_VII_RESP_ERROR);
+          uint16_t m_sz = 8u;
+          uint32_t err_code = 5u;
+          std::memcpy(resp_buf + 0x20u, &m_sz, 2u);
+          std::memcpy(resp_buf + 0x24u, &err_code, 4u);
+          return 0;
+        }
+        if (t->failure_mode == FailureMode::VII_NONZERO_CODE) {
+          build_test_vii_response(resp_buf, LITEBUF_VII_RESP_EXECUTE, kHwExecUs);
+          *out_code = 7u;
+          return 0;
+        }
+        const float* in_ptr =
+            static_cast<const float*>(find_buf_data(ctx, item.in_iova, true, t));
+        float* out_ptr =
+            const_cast<float*>(static_cast<const float*>(find_buf_data(ctx, item.out_iova, false, t)));
+        if (!in_ptr || !out_ptr || item.param_iova == 0u) {
+          if (out_errno) *out_errno = EFAULT;
+          return -1;
+        }
+        for (uint32_t n = 0u; n < item.n_dim; ++n) {
+          const int8_t* wrow = t->w_nk + static_cast<size_t>(n) * item.k_dim;
+          float acc = 0.0f;
+          for (uint32_t k = 0u; k < item.k_dim; ++k) {
+            acc += ob::round_f32_to_fp16_f32(in_ptr[k]) * static_cast<float>(wrow[k]);
+          }
+          out_ptr[n] = acc;
+        }
+        build_test_vii_response(resp_buf, LITEBUF_VII_RESP_EXECUTE, kHwExecUs);
+      } else {
+        build_test_vii_response(resp_buf, LITEBUF_VII_RESP_VOID_OK);
+      }
+      return 0;
+    }
+
+    static int poll_fds(freetpu_context*,
+                        int timeout_ms,
+                        bool* out_resp,
+                        bool* out_err,
+                        int*,
+                        void* ud) {
+      auto* t = static_cast<W8A16TestTransport*>(ud);
+      *out_err = false;
+      if (!t->q.empty()) {
+        *out_resp = true;
+        return 1;
+      }
+      *out_resp = false;
+      const uint64_t step_ns =
+          (timeout_ms > 0) ? static_cast<uint64_t>(timeout_ms) * 1'000'000ULL : 1'000'000ULL;
+      t->clock_ns += step_ns;
+      return 0;
+    }
+  };
+
+  std::vector<uint8_t> synth_interp = make_synthetic_dive_interp(0x91u);
+  TempBinaryFile interp_file;
+  CHECK(interp_file.write(synth_interp.data(), synth_interp.size()));
+
+  // (a) Mock path (mock_mode=1, test_hooks=nullptr), without and with builtin emitter.
+  for (int with_emitter = 0; with_emitter <= 1; ++with_emitter) {
+    freetpu_config_t cfg = freetpu_config_default();
+    cfg.mock_mode = 1;
+    freetpu_context_t* ctx = nullptr;
+    CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK);
+    if (with_emitter) {
+      CHECK(freetpu_gemm_register_builtin_emitter(ctx, interp_file.path()) == FREETPU_OK);
+    }
+
+    uint64_t in_iova = 0u, out_iova = 0u;
+    CHECK(freetpu_dmabuf_map(ctx, 21, 0u, 4096u, FREETPU_BUF_TO_DEVICE, &in_iova) == FREETPU_OK);
+    CHECK(freetpu_dmabuf_map(ctx, 22, 0u, 4096u, FREETPU_BUF_FROM_DEVICE, &out_iova) == FREETPU_OK);
+
+    std::vector<float> ext_out(N, kPoison);
+    freetpu_invoke_stats_t stats = make_stale_stats();
+    CHECK(freetpu_gemm_matmul_f32_w8a16_dmabuf(
+              ctx, in_iova, K * sizeof(float), w_nk.data(), K, N, out_iova, N * sizeof(float),
+              &stats) == FREETPU_ERR_UNSUPPORTED);
+    check_all_poison(ext_out);
+    check_zero_stats(stats, FREETPU_STAT_FLAG_MOCK);
+    CHECK(ctx->prof.calls == 0u && ctx->prof.tiles_dispatched == 0u && ctx->prof.hw_us == 0u);
+
+    // (c) Null-stats on mock dmabuf
+    CHECK(freetpu_gemm_matmul_f32_w8a16_dmabuf(
+              ctx, in_iova, K * sizeof(float), w_nk.data(), K, N, out_iova, N * sizeof(float),
+              nullptr) == FREETPU_ERR_UNSUPPORTED);
+    CHECK(ctx->prof.calls == 0u && ctx->prof.tiles_dispatched == 0u && ctx->prof.hw_us == 0u);
+
+    std::vector<float> c_n(N, kPoison);
+    stats = make_stale_stats();
+    CHECK(freetpu_gemm_matmul_f32_w8a16_tile(
+              ctx, a_k.data(), w_nk.data(), sb_n.data(), K, N, c_n.data(), &stats) == FREETPU_OK);
+    check_matches_ref(c_n, ref_tile);
+    CHECK(stats.tiles_dispatched == 0u);
+    CHECK(stats.hw_execution_us == 0u);
+    CHECK(stats.cache_hits == 0u);
+    CHECK(stats.flags == (FREETPU_STAT_FLAG_MOCK | FREETPU_STAT_FLAG_CPU_FALLBACK));
+    CHECK(ctx->prof.calls == 1u && ctx->prof.tiles_dispatched == 0u && ctx->prof.hw_us == 0u);
+
+    // (c) Null-stats on mock tile
+    std::fill(c_n.begin(), c_n.end(), kPoison);
+    CHECK(freetpu_gemm_matmul_f32_w8a16_tile(
+              ctx, a_k.data(), w_nk.data(), sb_n.data(), K, N, c_n.data(), nullptr) == FREETPU_OK);
+    check_matches_ref(c_n, ref_tile);
+    CHECK(ctx->prof.calls == 2u && ctx->prof.tiles_dispatched == 0u && ctx->prof.hw_us == 0u);
+
+    freetpu_context_destroy(ctx);
+  }
+
+  // (b) Missing-emitter path (test_hooks active): both unregistered and empty DIVE interp.
+  for (int empty_interp_case = 0; empty_interp_case <= 1; ++empty_interp_case) {
+    W8A16TestTransport tp{};
+    tp.w_nk = w_nk.data();
+    tp.k_dim = K;
+    tp.n_dim = N;
+    ob::DeviceTestHooks hooks{};
+    hooks.user_data = &tp;
+    hooks.now_ns = W8A16TestTransport::now_ns;
+    hooks.submit_cmd = W8A16TestTransport::submit_cmd;
+    hooks.pop_resp = W8A16TestTransport::pop_resp;
+    hooks.poll_fds = W8A16TestTransport::poll_fds;
+
+    freetpu_config_t cfg = freetpu_config_default();
+    cfg.mock_mode = 1;
+    freetpu_context_t* ctx = nullptr;
+    CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK);
+    ctx->test_hooks = &hooks;
+    if (empty_interp_case) {
+      ctx->builtin_emitter_active = true;
+      ctx->builtin_dive_interp.clear();
+    }
+
+    uint64_t in_iova = 0u, out_iova = 0u;
+    CHECK(freetpu_dmabuf_map(ctx, 23, 0u, 4096u, FREETPU_BUF_TO_DEVICE, &in_iova) == FREETPU_OK);
+    CHECK(freetpu_dmabuf_map(ctx, 24, 0u, 4096u, FREETPU_BUF_FROM_DEVICE, &out_iova) == FREETPU_OK);
+
+    std::vector<float> ext_out(N, kPoison);
+    freetpu_invoke_stats_t stats = make_stale_stats();
+    CHECK(freetpu_gemm_matmul_f32_w8a16_dmabuf(
+              ctx, in_iova, K * sizeof(float), w_nk.data(), K, N, out_iova, N * sizeof(float),
+              &stats) == FREETPU_ERR_UNSUPPORTED);
+    check_all_poison(ext_out);
+    check_zero_stats(stats, 0u);
+    CHECK(ctx->prof.calls == 0u && ctx->prof.tiles_dispatched == 0u && ctx->prof.hw_us == 0u);
+
+    // (c) Null-stats on missing-emitter dmabuf
+    CHECK(freetpu_gemm_matmul_f32_w8a16_dmabuf(
+              ctx, in_iova, K * sizeof(float), w_nk.data(), K, N, out_iova, N * sizeof(float),
+              nullptr) == FREETPU_ERR_UNSUPPORTED);
+    CHECK(ctx->prof.calls == 0u && ctx->prof.tiles_dispatched == 0u && ctx->prof.hw_us == 0u);
+
+    std::vector<float> c_n(N, kPoison);
+    stats = make_stale_stats();
+    CHECK(freetpu_gemm_matmul_f32_w8a16_tile(
+              ctx, a_k.data(), w_nk.data(), sb_n.data(), K, N, c_n.data(), &stats) == FREETPU_OK);
+    check_matches_ref(c_n, ref_tile);
+    CHECK(stats.tiles_dispatched == 0u);
+    CHECK(stats.hw_execution_us == 0u);
+    CHECK(stats.cache_hits == 0u);
+    CHECK(stats.flags == FREETPU_STAT_FLAG_CPU_FALLBACK);
+    CHECK(ctx->prof.calls == 1u && ctx->prof.tiles_dispatched == 0u && ctx->prof.hw_us == 0u);
+
+    // (c) Null-stats on missing-emitter tile
+    std::fill(c_n.begin(), c_n.end(), kPoison);
+    CHECK(freetpu_gemm_matmul_f32_w8a16_tile(
+              ctx, a_k.data(), w_nk.data(), sb_n.data(), K, N, c_n.data(), nullptr) == FREETPU_OK);
+    check_matches_ref(c_n, ref_tile);
+    CHECK(ctx->prof.calls == 2u && ctx->prof.tiles_dispatched == 0u && ctx->prof.hw_us == 0u);
+
+    ctx->test_hooks = nullptr;
+    freetpu_context_destroy(ctx);
+  }
+
+  // (d) Dispatch/wait failures & (e) valid hardware-transport path (cold + warm) for BOTH APIs.
+  for (int use_dmabuf = 0; use_dmabuf <= 1; ++use_dmabuf) {
+    std::vector<float> ext_in = a_k;
+    std::vector<float> ext_out(N, kPoison);
+    std::vector<float> c_n(N, kPoison);
+
+    W8A16TestTransport tp{};
+    tp.w_nk = w_nk.data();
+    tp.k_dim = K;
+    tp.n_dim = N;
+    tp.ext_in_ptr = ext_in.data();
+    tp.ext_out_ptr = ext_out.data();
+
+    ob::DeviceTestHooks hooks{};
+    hooks.user_data = &tp;
+    hooks.now_ns = W8A16TestTransport::now_ns;
+    hooks.submit_cmd = W8A16TestTransport::submit_cmd;
+    hooks.pop_resp = W8A16TestTransport::pop_resp;
+    hooks.poll_fds = W8A16TestTransport::poll_fds;
+
+    freetpu_config_t cfg = freetpu_config_default();
+    cfg.mock_mode = 1;
+    cfg.timeout_ms = 5u;
+    freetpu_context_t* ctx = nullptr;
+    CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK);
+    CHECK(freetpu_gemm_register_builtin_emitter(ctx, interp_file.path()) == FREETPU_OK);
+    ctx->test_hooks = &hooks;
+
+    uint64_t in_iova = 0u, out_iova = 0u;
+    freetpu_buffer* ext_in_buf = nullptr;
+    freetpu_buffer* ext_out_buf = nullptr;
+    if (use_dmabuf) {
+      CHECK(freetpu_dmabuf_map(ctx, 25, 0u, 4096u, FREETPU_BUF_TO_DEVICE, &in_iova) == FREETPU_OK);
+      CHECK(freetpu_dmabuf_map(ctx, 26, 0u, 4096u, FREETPU_BUF_FROM_DEVICE, &out_iova) == FREETPU_OK);
+      tp.ext_in_iova = in_iova;
+      tp.ext_out_iova = out_iova;
+      ext_in_buf = ctx->ext_dmabuf_maps[in_iova].buf;
+      ext_out_buf = ctx->ext_dmabuf_maps[out_iova].buf;
+      CHECK(ext_in_buf && ext_out_buf);
+    }
+
+    auto invoke_fn = [&](freetpu_invoke_stats_t* stats_ptr) -> freetpu_status_t {
+      if (use_dmabuf) {
+        return freetpu_gemm_matmul_f32_w8a16_dmabuf(
+            ctx, in_iova, K * sizeof(float), w_nk.data(), K, N, out_iova, N * sizeof(float),
+            stats_ptr);
+      }
+      return freetpu_gemm_matmul_f32_w8a16_tile(
+          ctx, a_k.data(), w_nk.data(), sb_n.data(), K, N, c_n.data(), stats_ptr);
+    };
+    auto reset_poison = [&]() {
+      if (use_dmabuf) {
+        std::fill(ext_out.begin(), ext_out.end(), kPoison);
+      } else {
+        std::fill(c_n.begin(), c_n.end(), kPoison);
+      }
+    };
+    auto verify_poison_intact = [&]() {
+      if (use_dmabuf) {
+        check_all_poison(ext_out);
+      } else {
+        check_all_poison(c_n);
+      }
+    };
+
+    // (d1..d4) Failure modes before any valid completion: EIO, EAGAIN, RESP_ERROR, VII code=7.
+    const struct {
+      W8A16TestTransport::FailureMode mode;
+      freetpu_status_t expected_status;
+    } kFailCases[] = {
+        {W8A16TestTransport::FailureMode::SUBMIT_EIO, FREETPU_ERR_IOCTL},
+        {W8A16TestTransport::FailureMode::SUBMIT_EAGAIN, FREETPU_ERR_BUSY},
+        {W8A16TestTransport::FailureMode::RESP_ERROR, FREETPU_ERR_FW_ERROR},
+        {W8A16TestTransport::FailureMode::VII_NONZERO_CODE, FREETPU_ERR_FW_ERROR},
+    };
+    for (const auto& fc_item : kFailCases) {
+      tp.failure_mode = fc_item.mode;
+      reset_poison();
+      freetpu_invoke_stats_t stats = make_stale_stats();
+      CHECK(invoke_fn(&stats) == fc_item.expected_status);
+      verify_poison_intact();
+      check_zero_stats(stats, 0u);
+      CHECK(ctx->prof.calls == 0u && ctx->prof.tiles_dispatched == 0u && ctx->prof.hw_us == 0u);
+
+      // (c) Null-stats on dispatch/wait failure
+      CHECK(invoke_fn(nullptr) == fc_item.expected_status);
+      verify_poison_intact();
+      CHECK(ctx->prof.calls == 0u && ctx->prof.tiles_dispatched == 0u && ctx->prof.hw_us == 0u);
+    }
+
+    // (d5) poll_fds timeout -> FREETPU_ERR_TIMEOUT with clean detach/refcount verification.
+    tp.failure_mode = W8A16TestTransport::FailureMode::POLL_TIMEOUT;
+    reset_poison();
+    {
+      freetpu_invoke_stats_t stats = make_stale_stats();
+      CHECK(invoke_fn(&stats) == FREETPU_ERR_TIMEOUT);
+      verify_poison_intact();
+      check_zero_stats(stats, 0u);
+      CHECK(ctx->prof.calls == 0u && ctx->prof.tiles_dispatched == 0u && ctx->prof.hw_us == 0u);
+      CHECK(ctx->inflight_count == 1u);
+      CHECK(ctx->weight_cache_map.empty());
+      if (use_dmabuf) {
+        CHECK(ext_in_buf->refcnt.load() == 2u);
+        CHECK(ext_out_buf->refcnt.load() == 2u);
+      } else {
+        CHECK(ctx->gemm_in_bufs_4k[0] == nullptr && ctx->gemm_in_bufs[0] == nullptr);
+        CHECK(ctx->gemm_out_bufs_4k[0] == nullptr && ctx->gemm_out_bufs[0] == nullptr);
+      }
+      CHECK(tp.deferred_timeout.size() == 1u);
+      // Deliver late response for abandoned slot and verify clean reap via device_wait_all.
+      tp.q.push_back(tp.deferred_timeout.front());
+      tp.deferred_timeout.pop_front();
+      CHECK(ob::device_wait_all(ctx, cfg.timeout_ms) == FREETPU_ERR_FW_ERROR);
+      CHECK(ctx->inflight_count == 0u);
+      if (use_dmabuf) {
+        CHECK(ext_in_buf->refcnt.load() == 1u);
+        CHECK(ext_out_buf->refcnt.load() == 1u);
+      }
+    }
+
+    ctx->test_hooks = nullptr;
+    freetpu_context_destroy(ctx);
+  }
+
+  // (e) Valid hardware-transport path (cold miss + warm cache hit + null-stats) on fresh context.
+  for (int use_dmabuf = 0; use_dmabuf <= 1; ++use_dmabuf) {
+    std::vector<float> ext_in = a_k;
+    std::vector<float> ext_out(N, kPoison);
+    std::vector<float> c_n(N, kPoison);
+
+    W8A16TestTransport tp{};
+    tp.w_nk = w_nk.data();
+    tp.k_dim = K;
+    tp.n_dim = N;
+    tp.ext_in_ptr = ext_in.data();
+    tp.ext_out_ptr = ext_out.data();
+
+    ob::DeviceTestHooks hooks{};
+    hooks.user_data = &tp;
+    hooks.now_ns = W8A16TestTransport::now_ns;
+    hooks.submit_cmd = W8A16TestTransport::submit_cmd;
+    hooks.pop_resp = W8A16TestTransport::pop_resp;
+    hooks.poll_fds = W8A16TestTransport::poll_fds;
+
+    freetpu_config_t cfg = freetpu_config_default();
+    cfg.mock_mode = 1;
+    cfg.timeout_ms = 5u;
+    freetpu_context_t* ctx = nullptr;
+    CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK);
+    CHECK(freetpu_gemm_register_builtin_emitter(ctx, interp_file.path()) == FREETPU_OK);
+    ctx->test_hooks = &hooks;
+
+    uint64_t in_iova = 0u, out_iova = 0u;
+    freetpu_buffer* ext_in_buf = nullptr;
+    freetpu_buffer* ext_out_buf = nullptr;
+    if (use_dmabuf) {
+      CHECK(freetpu_dmabuf_map(ctx, 27, 0u, 4096u, FREETPU_BUF_TO_DEVICE, &in_iova) == FREETPU_OK);
+      CHECK(freetpu_dmabuf_map(ctx, 28, 0u, 4096u, FREETPU_BUF_FROM_DEVICE, &out_iova) == FREETPU_OK);
+      tp.ext_in_iova = in_iova;
+      tp.ext_out_iova = out_iova;
+      ext_in_buf = ctx->ext_dmabuf_maps[in_iova].buf;
+      ext_out_buf = ctx->ext_dmabuf_maps[out_iova].buf;
+      CHECK(ext_in_buf && ext_out_buf);
+    }
+
+    auto invoke_fn = [&](freetpu_invoke_stats_t* stats_ptr) -> freetpu_status_t {
+      if (use_dmabuf) {
+        return freetpu_gemm_matmul_f32_w8a16_dmabuf(
+            ctx, in_iova, K * sizeof(float), w_nk.data(), K, N, out_iova, N * sizeof(float),
+            stats_ptr);
+      }
+      return freetpu_gemm_matmul_f32_w8a16_tile(
+          ctx, a_k.data(), w_nk.data(), sb_n.data(), K, N, c_n.data(), stats_ptr);
+    };
+    auto reset_poison = [&]() {
+      if (use_dmabuf) {
+        std::fill(ext_out.begin(), ext_out.end(), kPoison);
+      } else {
+        std::fill(c_n.begin(), c_n.end(), kPoison);
+      }
+    };
+
+    // Cold miss
+    reset_poison();
+    {
+      freetpu_invoke_stats_t stats = make_stale_stats();
+      CHECK(invoke_fn(&stats) == FREETPU_OK);
+      if (use_dmabuf) {
+        check_matches_ref(ext_out, ref_dmabuf);
+        CHECK(ext_in_buf->refcnt.load() == 1u);
+        CHECK(ext_out_buf->refcnt.load() == 1u);
+      } else {
+        check_matches_ref(c_n, ref_tile);
+      }
+      CHECK(ctx->inflight_count == 0u);
+      CHECK(stats.tiles_dispatched == 1u);
+      CHECK(stats.hw_execution_us == kHwExecUs);
+      CHECK(stats.cache_hits == 0u);
+      CHECK((stats.flags & FREETPU_STAT_FLAG_EMITTER_USED) != 0u);
+      CHECK((stats.flags & (FREETPU_STAT_FLAG_MOCK | FREETPU_STAT_FLAG_CPU_FALLBACK |
+                            FREETPU_STAT_FLAG_CACHE_HIT)) == 0u);
+      CHECK(ctx->prof.calls == 1u);
+      CHECK(ctx->prof.tiles_dispatched == 1u);
+      CHECK(ctx->prof.hw_us == kHwExecUs);
+    }
+
+    // Warm cache hit
+    reset_poison();
+    {
+      freetpu_invoke_stats_t stats = make_stale_stats();
+      CHECK(invoke_fn(&stats) == FREETPU_OK);
+      if (use_dmabuf) {
+        check_matches_ref(ext_out, ref_dmabuf);
+      } else {
+        check_matches_ref(c_n, ref_tile);
+      }
+      CHECK(stats.tiles_dispatched == 1u);
+      CHECK(stats.hw_execution_us == kHwExecUs);
+      CHECK(stats.cache_hits == 1u);
+      CHECK((stats.flags & FREETPU_STAT_FLAG_EMITTER_USED) != 0u);
+      CHECK((stats.flags & FREETPU_STAT_FLAG_CACHE_HIT) != 0u);
+      CHECK((stats.flags & (FREETPU_STAT_FLAG_MOCK | FREETPU_STAT_FLAG_CPU_FALLBACK)) == 0u);
+      CHECK(ctx->prof.calls == 2u);
+      CHECK(ctx->prof.tiles_dispatched == 2u);
+      CHECK(ctx->prof.hw_us == 2u * kHwExecUs);
+    }
+
+    // (c) Null-stats on valid hardware path
+    reset_poison();
+    CHECK(invoke_fn(nullptr) == FREETPU_OK);
+    if (use_dmabuf) {
+      check_matches_ref(ext_out, ref_dmabuf);
+    } else {
+      check_matches_ref(c_n, ref_tile);
+    }
+    CHECK(ctx->prof.calls == 3u);
+    CHECK(ctx->prof.tiles_dispatched == 3u);
+    CHECK(ctx->prof.hw_us == 3u * kHwExecUs);
+
+    ctx->test_hooks = nullptr;
+    freetpu_context_destroy(ctx);
+  }
+
+  std::printf("[PASS] test_w8a16_fail_closed_output_and_counters (mock, missing-emitter, null-stats, EIO/EAGAIN/RESP_ERROR/VII_CODE/TIMEOUT, cold+warm HW transport for dmabuf+tile)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -7300,9 +7986,10 @@ int main() {
   test_external_dmabuf_map_unmap();
   test_weight_cache_cap_autosize_and_telemetry();
   test_rlimit_nofile_weight_cache_caps();
+  test_w8a16_fail_closed_output_and_counters();
 
   if (g_failures == 0) {
-    std::printf("ALL LIBFREETPU HOST TESTS PASSED (29/29 suites)\n");
+    std::printf("ALL LIBFREETPU HOST TESTS PASSED (30/30 suites)\n");
     return 0;
   }
   std::fprintf(stderr, "LIBFREETPU HOST TESTS FAILED (%d failures)\n", g_failures);

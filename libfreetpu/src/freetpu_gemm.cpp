@@ -3036,6 +3036,14 @@ freetpu_status_t pack_quant_group_tile_locked(freetpu_context* ctx,
   return FREETPU_OK;
 }
 
+inline bool has_hw_transport(const freetpu_context* ctx) {
+  return ctx != nullptr &&
+         (!ctx->mock_mode ||
+          (ctx->test_hooks != nullptr &&
+           ctx->test_hooks->submit_cmd != nullptr &&
+           ctx->test_hooks->pop_resp != nullptr));
+}
+
 }  // namespace ob
 
 extern "C" {
@@ -3194,6 +3202,7 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
                                 int32_t zp_a,
                                 int32_t zp_b,
                                 freetpu_invoke_stats_t* out_stats) {
+  if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
   if (!ctx || !a_mk || !b_nk || !c_mn || m_dim == 0u || k_dim == 0u || n_dim == 0u) {
     return FREETPU_ERR_INVALID_ARG;
   }
@@ -3688,6 +3697,7 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
                                            const freetpu_gemm_f32_quant_job_t* jobs,
                                            uint32_t num_jobs,
                                            freetpu_invoke_stats_t* out_stats) {
+  if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
   if (!ctx || !a_mk || !jobs || num_jobs == 0u ||
       m_dim == 0u || k_dim == 0u || (k_dim % FREETPU_QK8_0) != 0u) {
     return FREETPU_ERR_INVALID_ARG;
@@ -3723,8 +3733,7 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
   const bool horiz_fusion = ctx->horiz_fusion_enabled;
   const uint32_t param_swap_slots = ctx->param_swap_slots;
   const uint32_t w8a16_mode = ctx->w8a16_mode;
-  const bool hw_transport =
-      !ctx->mock_mode || (ctx->test_hooks != nullptr && ctx->test_hooks->pop_resp != nullptr);
+  const bool hw_transport = ob::has_hw_transport(ctx);
   const uint32_t ring_depth =
       std::max<uint32_t>(1u, std::min<uint32_t>(ctx->credit_size, FREETPU_MAX_CREDITS));
   // Engage lock-free 1-helper SPSC async dequant ONLY for batched prefill (m_dim > 8);
@@ -5106,6 +5115,7 @@ freetpu_status_t freetpu_gemm_swiglu_int8(freetpu_context_t* ctx,
                                 const freetpu_swiglu_int8_desc_t* desc,
                                 int8_t* y_mn,
                                 freetpu_invoke_stats_t* out_stats) {
+  if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
   if (!ctx || !x_mk || !desc || !y_mn ||
       !desc->wg_hk || !desc->wu_hk || !desc->wd_nh) {
     return FREETPU_ERR_INVALID_ARG;
@@ -5408,6 +5418,7 @@ freetpu_status_t freetpu_gemm_swiglu_f32_quant(freetpu_context_t* ctx,
                                      const freetpu_gemm_swiglu_quant_desc_t* desc,
                                      float* c_mn,
                                      freetpu_invoke_stats_t* out_stats) {
+  if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
   if (!ctx || !a_mk || !desc || !c_mn ||
       !desc->w_gate_hk || !desc->w_up_hk || !desc->w_down_nh ||
       desc->m_dim == 0u || desc->k_dim == 0u || desc->h_dim == 0u || desc->n_dim == 0u ||
@@ -5467,7 +5478,7 @@ freetpu_status_t freetpu_gemm_swiglu_f32_quant(freetpu_context_t* ctx,
         ctx->prof.swiglu_fallbacks += 1u;
       }
     }
-    if (out_stats) {
+    if (st == FREETPU_OK && out_stats) {
       *out_stats = fb;
       out_stats->wall_time_us = (ob::monotonic_now_ns() - t0_ns) / 1000ULL;
     }
@@ -6586,6 +6597,7 @@ freetpu_status_t freetpu_gemm_matmul_f32_w8a16_tile(freetpu_context_t* ctx,
                                           uint32_t n_dim,
                                           float* c_n,
                                           freetpu_invoke_stats_t* out_stats) {
+  if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
   if (!ctx || !a_k || !w_nk || !sb_n || !c_n) {
     return FREETPU_ERR_INVALID_ARG;
   }
@@ -6598,9 +6610,10 @@ freetpu_status_t freetpu_gemm_matmul_f32_w8a16_tile(freetpu_context_t* ctx,
 
   std::vector<float> in_f32(k_dim);
   const float prescale_inv = ob::prepare_w8a16_input_row_f32(a_k, k_dim, k_dim, in_f32.data());
+  const bool hw_transport = ob::has_hw_transport(ctx);
 
-  if (ctx->mock_mode || !ctx->builtin_emitter_active || ctx->builtin_dive_interp.empty()) {
-    // Exact FP16-input + FP32-accumulator hardware simulator for host/mock verification
+  if (!hw_transport || !ctx->builtin_emitter_active || ctx->builtin_dive_interp.empty()) {
+    // Exact FP16-input + FP32-accumulator hardware simulator for host/mock/CPU-fallback path
     std::vector<float> a_fp16_f32(k_dim);
     for (uint32_t ki = 0u; ki < k_dim; ++ki) {
       // Exact IEEE-754 RNE FP16 round trip on every architecture (ARM64 and portable x86/host)
@@ -6620,12 +6633,18 @@ freetpu_status_t freetpu_gemm_matmul_f32_w8a16_tile(freetpu_context_t* ctx,
       y_raw[ni] = acc;
     }
     ob::w8a16_pt_epilogue_f32(c_n, y_raw.data(), sb_n, n_dim, prescale_inv, true);
+    const uint64_t wall_ns = ob::monotonic_now_ns() - t0_ns;
+    ctx->prof.calls += 1u;
+    ctx->prof.total_wall_ns += wall_ns;
     if (out_stats) {
       std::memset(out_stats, 0, sizeof(*out_stats));
-      out_stats->wall_time_us = (ob::monotonic_now_ns() - t0_ns) / 1000ULL;
+      out_stats->wall_time_us = wall_ns / 1000ULL;
+      out_stats->hw_execution_us = 0u;
       out_stats->tiles_dispatched = 0u;
-      if (ctx->mock_mode) out_stats->flags |= FREETPU_STAT_FLAG_MOCK;
-      out_stats->flags |= FREETPU_STAT_FLAG_CPU_FALLBACK;
+      out_stats->cache_hits = 0u;
+      out_stats->flags = static_cast<uint16_t>(
+          FREETPU_STAT_FLAG_CPU_FALLBACK |
+          ((!hw_transport && ctx->mock_mode) ? FREETPU_STAT_FLAG_MOCK : 0u));
     }
     return FREETPU_OK;
   }
@@ -6674,6 +6693,10 @@ freetpu_status_t freetpu_gemm_matmul_f32_w8a16_tile(freetpu_context_t* ctx,
   st = ob::device_wait_handle(ctx, exec_h, ctx->cfg.timeout_ms, &istats);
   if (st != FREETPU_OK) {
     ob::detach_timed_out_buffers_locked(ctx, exec_h, w_tile, in_buf, out_buf);
+  } else if (istats.vii_resp_code != 0u || istats.tiles_dispatched == 0u) {
+    ob::set_last_error(
+        ctx, "freetpu_gemm_matmul_f32_w8a16_tile: inconsistent hardware completion stats");
+    st = FREETPU_ERR_FW_ERROR;
   } else {
     st = ob::buffer_sync_begin_read(out_buf);
     if (st == FREETPU_OK) {
@@ -6684,14 +6707,23 @@ freetpu_status_t freetpu_gemm_matmul_f32_w8a16_tile(freetpu_context_t* ctx,
   }
   freetpu_buffer_free(in_buf);
   freetpu_buffer_free(out_buf);
-  if (st == FREETPU_OK && out_stats) {
-    *out_stats = istats;
-    out_stats->wall_time_us = (ob::monotonic_now_ns() - t0_ns) / 1000ULL;
-    out_stats->tiles_dispatched = 1u;
-    out_stats->cache_hits = was_hit ? 1u : 0u;
-    out_stats->flags |= FREETPU_STAT_FLAG_EMITTER_USED;
-    if (entry_freetile) out_stats->flags |= FREETPU_STAT_FLAG_FREETILE;
-    if (was_hit) out_stats->flags |= FREETPU_STAT_FLAG_CACHE_HIT;
+  if (st == FREETPU_OK) {
+    const uint64_t wall_ns = ob::monotonic_now_ns() - t0_ns;
+    ctx->prof.calls += 1u;
+    ctx->prof.tiles_dispatched += 1u;
+    ctx->prof.hw_us += istats.hw_execution_us;
+    ctx->prof.total_wall_ns += wall_ns;
+    if (out_stats) {
+      *out_stats = istats;
+      out_stats->wall_time_us = wall_ns / 1000ULL;
+      out_stats->tiles_dispatched = 1u;
+      out_stats->cache_hits = was_hit ? 1u : 0u;
+      out_stats->flags &= static_cast<uint16_t>(
+          ~(FREETPU_STAT_FLAG_MOCK | FREETPU_STAT_FLAG_CPU_FALLBACK));
+      out_stats->flags |= FREETPU_STAT_FLAG_EMITTER_USED;
+      if (entry_freetile) out_stats->flags |= FREETPU_STAT_FLAG_FREETILE;
+      if (was_hit) out_stats->flags |= FREETPU_STAT_FLAG_CACHE_HIT;
+    }
   }
   return st;
 }
@@ -6705,6 +6737,7 @@ freetpu_status_t freetpu_gemm_matmul_f32_w8a16_dmabuf(freetpu_context_t* ctx,
                                             uint64_t out_iova,
                                             size_t out_bytes,
                                             freetpu_invoke_stats_t* out_stats) {
+  if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
   if (!ctx || !w_nk || in_iova == 0u || out_iova == 0u || in_iova == out_iova) {
     return FREETPU_ERR_INVALID_ARG;
   }
@@ -6741,17 +6774,22 @@ freetpu_status_t freetpu_gemm_matmul_f32_w8a16_dmabuf(freetpu_context_t* ctx,
   const uint64_t t0_ns = ob::monotonic_now_ns();
   std::lock_guard<std::mutex> lk(ctx->gemm_mu);
 
-  if (ctx->mock_mode || !ctx->builtin_emitter_active || ctx->builtin_dive_interp.empty()) {
+  if (!ob::has_hw_transport(ctx)) {
+    ob::set_last_error(
+        ctx, "freetpu_gemm_matmul_f32_w8a16_dmabuf: hardware TPU execution required (unavailable in mock mode)");
     freetpu_buffer_free(in_buf);
     freetpu_buffer_free(out_buf);
-    if (out_stats) {
-      std::memset(out_stats, 0, sizeof(*out_stats));
-      out_stats->wall_time_us = (ob::monotonic_now_ns() - t0_ns) / 1000ULL;
-      out_stats->tiles_dispatched = 0u;
-      if (ctx->mock_mode) out_stats->flags |= FREETPU_STAT_FLAG_MOCK;
-      out_stats->flags |= FREETPU_STAT_FLAG_CPU_FALLBACK;
+    if (out_stats && ctx->mock_mode) {
+      out_stats->flags = static_cast<uint16_t>(FREETPU_STAT_FLAG_MOCK);
     }
-    return FREETPU_OK;
+    return FREETPU_ERR_UNSUPPORTED;
+  }
+  if (!ctx->builtin_emitter_active || ctx->builtin_dive_interp.empty()) {
+    ob::set_last_error(
+        ctx, "freetpu_gemm_matmul_f32_w8a16_dmabuf: builtin emitter with loaded DIVE interpreter required");
+    freetpu_buffer_free(in_buf);
+    freetpu_buffer_free(out_buf);
+    return FREETPU_ERR_UNSUPPORTED;
   }
 
   ob::CachedGraph* entry = nullptr;
@@ -6788,19 +6826,36 @@ freetpu_status_t freetpu_gemm_matmul_f32_w8a16_dmabuf(freetpu_context_t* ctx,
   st = ob::device_wait_handle(ctx, exec_h, ctx->cfg.timeout_ms, &istats);
   if (st != FREETPU_OK) {
     ob::detach_timed_out_buffers_locked(ctx, exec_h, w_tile, in_buf, out_buf);
+    freetpu_buffer_free(in_buf);
+    freetpu_buffer_free(out_buf);
+    return st;
+  }
+  if (istats.vii_resp_code != 0u || istats.tiles_dispatched == 0u) {
+    ob::set_last_error(
+        ctx, "freetpu_gemm_matmul_f32_w8a16_dmabuf: inconsistent hardware completion stats");
+    freetpu_buffer_free(in_buf);
+    freetpu_buffer_free(out_buf);
+    return FREETPU_ERR_FW_ERROR;
   }
   freetpu_buffer_free(in_buf);
   freetpu_buffer_free(out_buf);
-  if (st == FREETPU_OK && out_stats) {
+  const uint64_t wall_ns = ob::monotonic_now_ns() - t0_ns;
+  ctx->prof.calls += 1u;
+  ctx->prof.tiles_dispatched += 1u;
+  ctx->prof.hw_us += istats.hw_execution_us;
+  ctx->prof.total_wall_ns += wall_ns;
+  if (out_stats) {
     *out_stats = istats;
-    out_stats->wall_time_us = (ob::monotonic_now_ns() - t0_ns) / 1000ULL;
+    out_stats->wall_time_us = wall_ns / 1000ULL;
     out_stats->tiles_dispatched = 1u;
     out_stats->cache_hits = was_hit ? 1u : 0u;
+    out_stats->flags &= static_cast<uint16_t>(
+        ~(FREETPU_STAT_FLAG_MOCK | FREETPU_STAT_FLAG_CPU_FALLBACK));
     out_stats->flags |= FREETPU_STAT_FLAG_EMITTER_USED;
     if (entry_freetile) out_stats->flags |= FREETPU_STAT_FLAG_FREETILE;
     if (was_hit) out_stats->flags |= FREETPU_STAT_FLAG_CACHE_HIT;
   }
-  return st;
+  return FREETPU_OK;
 }
 
 }  // extern "C"
