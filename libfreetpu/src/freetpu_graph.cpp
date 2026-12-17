@@ -252,7 +252,7 @@ freetpu_status_t upload_and_register_graph(freetpu_context* ctx,
     st = freetpu_buffer_write(e->reg_cmd_buf, inner_reg, inner_reg_len, 0u);
     if (st != FREETPU_OK) break;
 
-    uint8_t cluster = (ctx->cfg.cluster_id != 0u) ? ctx->cfg.cluster_id : parsed.cluster_id;
+    uint8_t cluster = resolve_cluster_id(ctx, &parsed);
     struct litebuf_register_model_params rp {};
     rp.dive_cmd_address = e->reg_cmd_buf->slab.iova;
     rp.dive_cmd_size_bytes = static_cast<uint32_t>(inner_reg_len);
@@ -264,7 +264,7 @@ freetpu_status_t upload_and_register_graph(freetpu_context* ctx,
     rp.exec_field_29 = parsed.exec_field_29;
     rp.core_session_handle = 0u;
     rp.cluster_id = cluster;
-    rp.exec_field_31 = parsed.exec_field_31;
+    rp.exec_field_31 = resolve_tile_group_mask(ctx, &parsed);
     rp.exec_field_14 = parsed.exec_field_14;
     rp.compiler_cl = parsed.compiler_cl;
     rp.subgraph_flag_18 = parsed.subgraph_flag_18;

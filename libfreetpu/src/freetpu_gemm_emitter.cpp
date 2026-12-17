@@ -2772,7 +2772,8 @@ std::vector<uint8_t> build_multi_executable_clean(uint32_t M, uint32_t K, uint32
                                                   uint32_t ext2_size,
                                                   uint32_t exec_field_14,
                                                   uint64_t exec_hash,
-                                                  uint32_t io_elem_bytes = 1u) {
+                                                  uint32_t io_elem_bytes = 1u,
+                                                  bool is_malibu = false) {
   FbBuilder fb;
   auto make_layer = [&](uint64_t sz, const char* name) -> uint32_t {
     uint32_t nm = fb.create_string(name);
@@ -2793,15 +2794,20 @@ std::vector<uint8_t> build_multi_executable_clean(uint32_t M, uint32_t K, uint32
   uint32_t empty_meta = fb.create_vector_bytes(nullptr, 0u);
   uint32_t empty_bb = fb.create_vector_uoffsets(nullptr, 0u);
   uint32_t empty_dma = fb.create_vector_uoffsets(nullptr, 0u);
-  uint32_t arch_str = fb.create_string("buenos_a0");
-  uint32_t name_str = fb.create_string("main_STAND_ALONE_cluster2");
+  uint32_t arch_str = fb.create_string(is_malibu ? "santafe_a0" : "buenos_a0");
+  uint32_t name_str = fb.create_string(is_malibu ? "main_STAND_ALONE_cluster0" : "main_STAND_ALONE_cluster2");
 
   fb.start_table();
   fb.add_uoffset(32u, empty_dma);
+  if (is_malibu) {
+    fb.add_u64(31u, 3ULL, 0ULL, true);
+  }
   fb.add_u64(29u, 81920ULL, 0ULL, true);
   fb.add_u64(28u, 32768ULL, 0ULL, true);
   fb.add_uoffset(25u, empty_bb);
-  fb.add_u32(24u, 2u, 0u, true);
+  if (!is_malibu) {
+    fb.add_u32(24u, 2u, 0u, true);
+  }
   fb.add_u32(23u, 311296u, 0u, true);
   fb.add_u64(22u, exec_hash, 0ULL, true);
   fb.add_uoffset(20u, params_vec);
@@ -2830,9 +2836,10 @@ std::vector<uint8_t> build_dws0_clean(uint32_t M, uint32_t K, uint32_t N,
                                       uint32_t ext0_size, uint32_t ext1_size, uint32_t ext2_size,
                                       uint32_t scratch_sz, uint32_t exec_field_14,
                                       uint64_t exec_hash, const char* token_str,
-                                      uint8_t io_dt = 1u, uint32_t io_elem_bytes = 1u) {
-  std::vector<uint8_t> mexec =
-      build_multi_executable_clean(M, K, N, ext2_size, exec_field_14, exec_hash, io_elem_bytes);
+                                      uint8_t io_dt = 1u, uint32_t io_elem_bytes = 1u,
+                                      bool is_malibu = false) {
+  std::vector<uint8_t> mexec = build_multi_executable_clean(
+      M, K, N, ext2_size, exec_field_14, exec_hash, io_elem_bytes, is_malibu);
 
   FbBuilder fb;
   auto make_tref = [&](uint32_t idx) -> uint32_t {
@@ -2952,7 +2959,7 @@ std::vector<uint8_t> build_dws0_clean(uint32_t M, uint32_t K, uint32_t N,
   uint32_t sgs_vec = fb.create_vector_uoffsets(&sg0, 1u);
 
   // PackageHeaderV1
-  uint32_t hdr_arch = fb.create_string("buenos_a0");
+  uint32_t hdr_arch = fb.create_string(is_malibu ? "santafe_a0" : "buenos_a0");
   fb.start_table();
   fb.add_uoffset(0u, hdr_arch);
   uint32_t pkg_hdr = fb.end_table();
@@ -4572,6 +4579,919 @@ inline float eval_0x640_horner_scalar(float x_in,
   return y;
 }
 
+// ---------------------------------------------------------------------------
+// 10c. Google Tensor G6 (malibu / santafe_a0) Clean-Room Synthesizers
+// ---------------------------------------------------------------------------
+
+constexpr uint32_t kSnake16Sf[16] = {
+    0u, 1u, 2u, 3u, 7u, 6u, 5u, 4u, 8u, 9u, 10u, 11u, 15u, 14u, 13u, 12u,
+};
+
+using CsrBank63 = std::array<uint32_t, 0x63>;
+
+CsrBank63 unpack_hdr63_sf(const Pkt& hdr_flits) {
+  std::vector<uint8_t> raw = flits_to_bytes(hdr_flits);
+  CsrBank63 out{};
+  for (uint32_t r = 0u; r < 0x63u; ++r) {
+    out[r] = get_bits_le(raw.data(), raw.size(), 77u + 25u * r, 25u);
+  }
+  return out;
+}
+
+bool is_santafe_w8a16_dim(uint32_t d) {
+  return d == 512u || d == 1024u || d == 1536u || d == 2048u;
+}
+
+bool is_santafe_i8_shape(uint32_t m, uint32_t k, uint32_t n) {
+  return m == 1u &&
+         ((k == 64u && n == 64u) ||
+          (k == 128u && n == 128u) ||
+          (k == 512u && n == 512u));
+}
+
+bool validate_santafe_gemm_desc(const freetpu_gemm_desc_t& d, std::string* err) {
+  if (!is_santafe_i8_shape(d.m_dim, d.k_dim, d.n_dim)) {
+    if (err) {
+      *err = "santafe_a0 INT8 GEMM currently supports M=1 with (K,N) in {(64,64), (128,128), (512,512)}";
+    }
+    return false;
+  }
+  if (d.zp_in != 0 || d.zp_w != 0 || d.zp_out != 0) {
+    if (err) *err = "santafe_a0 INT8 GEMM currently requires zero-points == 0";
+    return false;
+  }
+  if (d.activation != kActNone) {
+    if (err) *err = "santafe_a0 INT8 GEMM currently supports kActNone activation only";
+    return false;
+  }
+  if (d.s_in <= 0.0f || d.s_w <= 0.0f || d.s_out <= 0.0f) {
+    if (err) *err = "Quantization scales must be strictly positive";
+    return false;
+  }
+  return true;
+}
+
+Pkt pkt_680_3f9_sf(uint64_t lo1 = 0ULL) {
+  return pkt_680(0xFFFFu, 0x0FFFFF8000003FF9ULL, lo1, 0xFFFFULL);
+}
+
+Pkt pkt_680_3c0_sf(uint64_t lo1 = 0x8000ULL) {
+  return pkt_680(0xFFFFu, 0x0FFFFF8000003F00ULL, lo1, 0ULL);
+}
+
+Pkt pkt_900_bar_all_sf(uint64_t hi5 = 0x000EC000ULL) {
+  return {
+      {0x0000FFFF00000900ULL, 0xF000000800000000ULL},
+      {0x0FFFULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+      {0ULL, hi5},
+  };
+}
+
+std::vector<uint8_t> santafe_chunk0() {
+  static constexpr Flit kChunk0[22] = {
+      {0x000000000000F680ULL, 0x0040030000000100ULL},
+      {0x0000000621000000ULL, 0x0000000000000000ULL},
+      {0x00000000100F0680ULL, 0x0040030000000100ULL},
+      {0x0000000641000000ULL, 0x0000000000000000ULL},
+      {0x0000000020F00680ULL, 0x0040030000000100ULL},
+      {0x0000000681000000ULL, 0x0000000000000000ULL},
+      {0x000000003F000680ULL, 0x0040030000000100ULL},
+      {0x0000000701000000ULL, 0x0000000000000000ULL},
+      {0x0000FFFF00004900ULL, 0xF000000800000000ULL},
+      {0x0000000000000FFFULL, 0x0000000000000000ULL},
+      {0x0000000000000000ULL, 0x0000000000000000ULL},
+      {0x0000000000000000ULL, 0x0000000000000000ULL},
+      {0x0000000000000000ULL, 0x0000000000000000ULL},
+      {0x0000000000000000ULL, 0x0000000080008000ULL},
+      {0xFFFF00005FFFF680ULL, 0x0FFFFF8000003FFFULL},
+      {0x0000000001000000ULL, 0x0000000000000000ULL},
+      {0xFFF0FFFF00006900ULL, 0xF0000008000003FFULL},
+      {0x0000000000000FFFULL, 0x0000000000000000ULL},
+      {0x0000000000000000ULL, 0x0000000000000000ULL},
+      {0x0000000000000000ULL, 0x0000000000000000ULL},
+      {0x0000000000000000ULL, 0x0000000000000000ULL},
+      {0x0000000000000000ULL, 0x00000000000FF000ULL},
+  };
+  return flits_to_bytes(Pkt(std::begin(kChunk0), std::end(kChunk0)));
+}
+
+std::vector<uint8_t> santafe_chunk1(uint32_t in_bytes) {
+  if (in_bytes <= 64u) {
+    return flits_to_bytes({
+        {0x000000007FFFF680ULL, 0x0FFFFF8000003F00ULL},
+        {0ULL, 0ULL},
+        {0x0000400100008940ULL, 0ULL},
+        {0x0420000000000000ULL, 0xE040210000000020ULL},
+        {0x0000004000003FFFULL, 0ULL},
+    });
+  }
+  const uint64_t c_in = static_cast<uint64_t>((in_bytes / 64u - 1u) * 8u);
+  const uint64_t top_in = (0x7F9ULL - c_in) & 0x7FFULL;
+  return flits_to_bytes({
+      {0x000000007FFFF680ULL, 0x0FFFFF8000003F00ULL},
+      {0ULL, 0ULL},
+      {0xF000400100008940ULL, 0x8003F010007E020FULL},
+      {0x042000FC04001F80ULL, 0xE040210000000020ULL | (top_in << 24) | (c_in << 8)},
+      {0x0000004000003FFFULL, 0ULL},
+  });
+}
+
+std::vector<uint8_t> santafe_a40_chunk(uint32_t pid, uint32_t total_bytes, uint32_t base_flag) {
+  const uint64_t dma_enc = static_cast<uint64_t>(total_bytes - 1u) * 8ULL;
+  const uint64_t lo0 = (base_flag == 1u) ? 0x0000000100000A40ULL : 0x0000002200000A40ULL;
+  PacketStream ps(pid);
+  ps.emit({
+      {lo0, 0x0000002000000000ULL},
+      {0ULL, 0ULL},
+      {0ULL, 0x0000020000000000ULL},
+      {((dma_enc & 0xFFFFULL) << 48) | (1ULL << 47), (dma_enc << 16) | (dma_enc >> 16)},
+      {0ULL, 0ULL},
+      {0ULL, 0ULL},
+  });
+  return flits_to_bytes(ps.flits);
+}
+
+void santafe_emit_c5_dma(PacketStream* ps, uint32_t ext2_bytes, uint32_t n_groups, bool w8a16_mode) {
+  const uint32_t grp_bytes = ext2_bytes / n_groups;
+  const uint32_t rem_128k = ext2_bytes % 0x20000u;
+  const uint64_t d1_e = (rem_128k != 0u)
+      ? static_cast<uint64_t>(ext2_bytes / 0x20000u)
+      : static_cast<uint64_t>(ext2_bytes / 0x20000u - 1u);
+  uint64_t f0h_940 = 0x800380100070027FULL | (d1_e << 23);
+  uint64_t f1h_940 = 0x0040310000000100ULL;
+  if (w8a16_mode && (ext2_bytes % 16384u) == 0u) {
+    const uint64_t n16k_m1 = static_cast<uint64_t>(ext2_bytes / 16384u - 1u);
+    f0h_940 = 0x800380100000027FULL | (n16k_m1 << 20);
+  } else if (rem_128k != 0u) {
+    const uint64_t b64 = static_cast<uint64_t>(rem_128k / 64u);
+    const uint64_t slack = (0x400ULL - (b64 / 2ULL)) & 0x3FFULL;
+    f1h_940 |= (slack << 28) | (1ULL << 24) | ((b64 - 1ULL) << 11);
+  }
+  ps->emit({
+      {0xF000400000000940ULL, f0h_940},
+      {0x042000E004001C00ULL, f1h_940},
+      {0x0000004000003FFFULL, 0ULL},
+  });
+  ps->emit({
+      {0x0000000000000900ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+      {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0x4000ULL},
+  });
+
+  const uint32_t rem_g = grp_bytes % 0x20000u;
+  const uint64_t d1_g = (rem_g != 0u)
+      ? static_cast<uint64_t>(grp_bytes / 0x20000u)
+      : static_cast<uint64_t>(grp_bytes / 0x20000u - 1u);
+  uint64_t gw1h = 0x200ULL;
+  if (rem_g != 0u) {
+    const uint64_t slack64 = (0x800ULL - static_cast<uint64_t>(rem_g / 64u)) & 0x7FFULL;
+    gw1h |= (slack64 << 28) | (1ULL << 25) |
+            ((static_cast<uint64_t>(rem_g / 64u) - 1ULL) << 12);
+  }
+  const uint64_t f3h_base = w8a16_mode ? 0x0404000000008000ULL : 0x8000ULL;
+  for (uint32_t g = 0u; g < n_groups; ++g) {
+    const uint32_t byte_off = g * grp_bytes;
+    const uint64_t sram_off16 = static_cast<uint64_t>((byte_off % 0x40000u) / 16u);
+    const uint64_t abs64 = static_cast<uint64_t>(byte_off / 64u);
+    const uint32_t tb = kSnake16Sf[g];
+    ps->emit({
+        {(0xE000ULL << 48) | ((0x8000ULL + sram_off16) << 32) | 0x980ULL,
+         0x0007002000E004FFULL | (d1_g << 24)},
+        {0x084001C008003801ULL, gw1h},
+        {0x10FFF18000000000ULL, 0x0400000200000101ULL | (abs64 << 8)},
+        {0x0040000000000000ULL, f3h_base | (1ULL << (21u + tb))},
+    });
+    if (g + 1u < n_groups) {
+      ps->emit({
+          {0x0000000000000900ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+          {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0x4000ULL},
+      });
+    }
+  }
+
+  ps->emit(pkt_680_3f9_sf());
+  ps->emit({
+      {0x0000000000000900ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+      {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0x000EC000ULL},
+  });
+  ps->emit(pkt_680_3f9_sf(0x01000000ULL));
+  ps->emit(pkt_900_bar_all_sf(0x000EC000ULL));
+}
+
+std::vector<uint8_t> santafe_build_c6(uint32_t c6_pid0, uint32_t out_bytes,
+                                      uint32_t n_groups, uint32_t tok_base,
+                                      uint64_t b_enc_out, uint64_t sram_base) {
+  PacketStream ps(c6_pid0);
+  const uint64_t dma_out = static_cast<uint64_t>(out_bytes - 1u) * 8ULL;
+  ps.emit({
+      {0x0000004300000A40ULL, 0x0000002000000000ULL},
+      {0ULL, 0ULL},
+      {0ULL, 0x0000020000000000ULL},
+      {((dma_out & 0xFFFFULL) << 48) | (1ULL << 47), (dma_out << 16) | (dma_out >> 16)},
+      {0ULL, 0ULL},
+      {0ULL, 0ULL},
+  });
+  ps.emit({
+      {0x0000000000000900ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+      {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0x8000ULL},
+  });
+  const uint32_t n64_out = (out_bytes + 63u) / 64u;
+  const uint64_t f0l_9c0 = ((n64_out == 1u) ? 0x0004000000000000ULL : 0ULL) | 0x9C0ULL;
+  const uint64_t f2l_9c0 = 0x3FFC000000000000ULL | ((n64_out > 1u) ? (1ULL << 45) : 0ULL);
+  ps.emit({
+      {f0l_9c0, static_cast<uint64_t>(n64_out - 1u) * 0x20ULL},
+      {0ULL, 0ULL},
+      {f2l_9c0, 0ULL},
+      {((static_cast<uint64_t>(out_bytes) / 2ULL) << 16) | 0x4100ULL, 0ULL},
+  });
+  const uint64_t f4l_out = 0x0000000100000000ULL | (0x80ULL * static_cast<uint64_t>(n_groups));
+  for (uint32_t g = 0u; g < n_groups; ++g) {
+    const uint64_t tok = static_cast<uint64_t>(tok_base + g);
+    const uint64_t ch_hi = ((4ULL * tok + 1ULL) << 12) | 0x44CULL;
+    ps.emit({
+        {(static_cast<uint64_t>(1u << g) << 12) | 0x400ULL,
+         0x0000000200000000ULL | (sram_base << 13)},
+        {0ULL, 0ULL},
+        {0ULL, 0ULL},
+        {b_enc_out << 52, (ch_hi << 32) | (b_enc_out << 8)},
+        {f4l_out, 0ULL},
+        {0ULL, 0ULL},
+        {0ULL, 0ULL},
+        {0ULL, 0x0010000040000000ULL},
+    });
+  }
+  for (uint32_t k = 0u; k < n_groups; ++k) {
+    ps.emit({
+        {0x0000000000000900ULL, 0ULL},
+        {0ULL, 0ULL},
+        {(1ULL + 2ULL * static_cast<uint64_t>(k)) << 13, 0ULL},
+        {0ULL, 0ULL},
+        {0ULL, 0ULL},
+        {0x0800000000000000ULL, 0x00100000ULL},
+    });
+  }
+  ps.emit(pkt_680_3f9_sf());
+  ps.emit({
+      {0x0200FFFF00000900ULL, 0ULL},
+      {0ULL, 0ULL},
+      {static_cast<uint64_t>(n_groups) * 0x4000ULL, 0ULL},
+      {0ULL, 0ULL},
+      {0ULL, 0ULL},
+      {0x0800000000000000ULL, 0x000EC000ULL},
+  });
+  ps.emit(pkt_680(0xFFFFu, 0x0FFFFF8000003F02ULL, 0x01000000ULL, 0ULL));
+  ps.emit(pkt_900_bar_all_sf(0x000EC000ULL));
+  ps.emit(pkt_680_3c0_sf(0x01000000ULL));
+  ps.emit(pkt_900_bar_all_sf(0x000EC000ULL));
+  ps.emit({
+      {0x000FFFFF40000900ULL, 0xF000000000000000ULL},
+      {0xFFFFULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+      {0ULL, 0ULL}, {0ULL, 0x00000001000FF000ULL},
+  }, false);
+  return flits_to_bytes(ps.flits);
+}
+
+Pkt build_op5c0_sf_i8(bool zero_f0) {
+  return {
+      {0x000FFFF5C0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+      {zero_f0 ? 0x0200000000000000ULL : 0x0200010000000000ULL, 0x001FFFC40000F000ULL},
+      {0xFF1000003FFF8800ULL, 0x0000FFFE2000007FULL},
+      {0x10ULL, 0xC000006000060000ULL},
+      {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+      {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+      {0x110ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+  };
+}
+
+Pkt build_op4c0_sf_i8(bool zero_f0) {
+  return {
+      {0x000FFFF4C0ULL, zero_f0 ? 0x200000000ULL : 0x200040000ULL},
+      {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+      {0x000000FC000FC000ULL, 4ULL}, {0ULL, 0ULL},
+      {0x000024533F7E0000ULL, 0x80000000ULL},
+      {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+      {0x03C0000000000000ULL, 0x1F98000000000000ULL},
+  };
+}
+
+Pkt build_op640_sf_i8(uint32_t N, float scale, bool is_c3, bool has_bias) {
+  const uint32_t n_mask = (1u << ((N + 31u) / 32u)) - 1u;
+  const uint32_t inv_s = fp32_bits_f(1.0f / scale);
+  std::array<uint8_t, 13u * 16u> raw{};
+  auto put_flit = [&](size_t idx, uint64_t a, uint64_t b) {
+    std::memcpy(raw.data() + idx * 16u, &a, 8u);
+    std::memcpy(raw.data() + idx * 16u + 8u, &b, 8u);
+  };
+  const uint64_t f0h = 0x0000043000000000ULL |
+      ((is_c3 && !has_bias) ? 0x0000800000000000ULL : 0ULL);
+  put_flit(0u, (static_cast<uint64_t>(n_mask) << 12) | 0x640ULL, f0h);
+  put_flit(11u, 0x000007F8000007F8ULL, 0x000007F8000007F8ULL);
+  put_flit(12u, 0x1F8017F8000007F8ULL, 0ULL);
+  for (uint32_t l = 0u; l < 8u; ++l) {
+    set_bits_le(raw.data(), raw.size(), 108u + 160u * l, 32u, inv_s);
+    if (l < 7u) {
+      set_bits_le(raw.data(), raw.size(), 256u + 160u * l, 12u, 0xC30ULL);
+    }
+  }
+  return bytes_to_flits(std::vector<uint8_t>(raw.begin(), raw.end()));
+}
+
+Pkt build_hdr_sf_i8(uint32_t mask, uint32_t sw_unit, float s, float fmax, float fmin) {
+  uint64_t words[40] = {
+      ((static_cast<uint64_t>(mask) & 0xFFFFULL) << 12) | 0x200ULL, 0x2000ULL,
+      0ULL, 0x8000000000ULL,
+      0xFF00000100008000ULL, 0x0003FFFE000001FFULL,
+      0xFFF8000007FFFC00ULL, 0x00001FFFF000000FULL,
+      0x00000C00003FFFE0ULL, 0xE020000000000000ULL,
+      0x000040002000001FULL, 0xFFFF8000007FFFC0ULL,
+      0x000001FFFF000000ULL, 0x07FFFC000003FFFEULL,
+      0xF000000FFFF80000ULL, 0x0000000200001FFFULL,
+      0x00F0100000000000ULL, 0xF00ULL,
+      0x20ULL, 0ULL,
+      0ULL, 0ULL, 0ULL, 0ULL,
+      0x10000000ULL, 0ULL,
+      0ULL, 0x1000000000ULL,
+      0x0000009B40008400ULL, 0x02000001ULL,
+      0ULL, 0ULL, 0ULL, 0ULL,
+      0x0008500000000000ULL, 0x80000070ULL,
+      0x8000000000007BC0ULL, 0ULL,
+      0x10ULL, 0x800000ULL,
+  };
+  if (sw_unit > 0u) {
+    words[3] |= (static_cast<uint64_t>(sw_unit) << 21);
+    words[10] |= (static_cast<uint64_t>(sw_unit) << 12);
+  }
+  std::vector<uint8_t> raw(20u * 16u, 0u);
+  for (size_t i = 0u; i < 20u; ++i) {
+    std::memcpy(raw.data() + i * 16u, &words[2u * i], 8u);
+    std::memcpy(raw.data() + i * 16u + 8u, &words[2u * i + 1u], 8u);
+  }
+  set_bits_le(raw.data(), raw.size(), 17u * 128u + 197u, 32u, fp32_bits_f(s));
+  set_bits_le(raw.data(), raw.size(), 17u * 128u + 230u, 32u, fp32_bits_f(fmax));
+  set_bits_le(raw.data(), raw.size(), 17u * 128u + 267u, 32u, fp32_bits_f(fmin));
+  return bytes_to_flits(raw);
+}
+
+// Pack A/H/B stream descriptor CSRs (0x06..0x12, 0x17..0x24, 0x2A..0x36) for santafe_a0.
+void santafe_pack_mac_loops(CsrBank& bank, uint32_t k_unit, uint32_t k_passes,
+                            bool partial_k, uint32_t r, uint32_t sw_unit) {
+  if (!partial_k) {
+    const int64_t sb = -(static_cast<int64_t>(k_unit) - 1LL);
+    const std::array<std::pair<int64_t, int64_t>, 7> sa = {{
+        {11LL, 1LL},
+        {static_cast<int64_t>(k_passes - 1u), sb},
+        {static_cast<int64_t>(r), sb},
+        {0LL, sb},
+        {0LL, sb},
+        {0LL, sb},
+        {0LL, sb},
+    }};
+    pack_stream_a(bank, 2u, sa);
+  } else {
+    const int64_t st0 = static_cast<int64_t>(k_unit) - 11LL;
+    const int64_t st2 = -(12LL * static_cast<int64_t>(k_passes) - 1LL);
+    const std::array<std::pair<int64_t, int64_t>, 7> sa = {{
+        {11LL, st0},
+        {0LL, 1LL},
+        {static_cast<int64_t>(k_passes - 1u), st2},
+        {static_cast<int64_t>(r), st2},
+        {0LL, st2},
+        {0LL, st2},
+        {0LL, st2},
+    }};
+    pack_stream_a(bank, 2u, sa);
+  }
+  if (r == 0u) {
+    const std::array<std::pair<int64_t, int64_t>, 8> sh{};
+    pack_stream_h(bank, 0x2000u | sw_unit, sh);
+  } else {
+    const int64_t st_h = -32LL * static_cast<int64_t>(r);
+    const std::array<std::pair<int64_t, int64_t>, 8> sh = {{
+        {32LL, static_cast<int64_t>(r)},
+        {st_h, 0LL},
+        {st_h, 0LL},
+        {st_h, 0LL},
+        {st_h, 0LL},
+        {st_h, 0LL},
+        {st_h, 0LL},
+        {st_h, 0LL},
+    }};
+    pack_stream_h(bank, sw_unit, sh);
+    bank[0x24] |= 0x10000u;
+  }
+  const std::array<std::pair<int64_t, int64_t>, 7> sb_arr = {{
+      {11LL, -44LL},
+      {static_cast<int64_t>(k_passes - 1u), -44LL},
+      {static_cast<int64_t>(r), -44LL},
+      {0LL, -44LL},
+      {0LL, -44LL},
+      {0LL, -44LL},
+      {0LL, -44LL},
+  }};
+  pack_stream_b(bank, 0x800u, sb_arr);
+}
+
+freetpu_status_t synthesize_santafe_i8_parts(const freetpu_gemm_desc_t& desc,
+                                             bool include_bias,
+                                             GemmSynthResult* out) {
+  const uint32_t K = desc.k_dim;
+  const uint32_t N = desc.n_dim;
+  const uint32_t n_groups = (N + 31u) / 32u;
+  const uint32_t n_mask = (1u << n_groups) - 1u;
+  const uint32_t k_tiles = K / 32u;
+  const uint32_t k_mask = (1u << k_tiles) - 1u;
+  const uint32_t sw_unit = (K >= 512u) ? (K / 128u) : 0u;
+  const uint32_t ext2_bytes = static_cast<uint32_t>(out->ext2_params.size());
+
+  out->chunks[0] = santafe_chunk0();
+  out->chunks[1] = santafe_chunk1(K);
+  out->chunks[2] = santafe_a40_chunk(9u, K, 1u);
+
+  PacketStream ps(10u);
+  const uint64_t f0h_3c0_a = (K == 64u) ? 0x4000080000ULL : ((K == 128u) ? 0x200080000ULL : 0x200000000ULL);
+  const uint64_t f0h_3c0_b = (K == 64u) ? 0x40000C0000ULL : ((K == 128u) ? 0x2000C0000ULL : 0x200040000ULL);
+  const uint64_t f2l_3c0 = (K == 64u) ? 0x20ULL : 0x40200ULL;
+  const uint64_t f2h_3c0 = 0x0000007C0007C000ULL | ((K == 512u) ? 0x8000000000000000ULL : 0ULL);
+  const uint64_t f5l_3c0 = (K == 64u) ? 0x00014E000000F800ULL : 0x00014E030000F800ULL;
+  for (uint32_t p = 0u; p < 2u; ++p) {
+    const uint64_t m3 = (p == 0u) ? (k_mask & 0x5555u) : (k_mask & 0xAAAAu);
+    const uint64_t h3 = (p == 0u) ? f0h_3c0_a : f0h_3c0_b;
+    ps.emit({
+        {(m3 << 12) | 0x3C0ULL, h3}, {0ULL, 0ULL}, {f2l_3c0, f2h_3c0}, {0x8000ULL, 0ULL},
+        {0x0000400000000000ULL, 0x0F80000000000000ULL}, {f5l_3c0, 0x0000000400000200ULL},
+        {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+        {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+        {0ULL, 0ULL}, {1ULL, 0ULL},
+    });
+  }
+
+  if (K == 64u) {
+    ps.emit(pkt_680(0x000Fu, 0x0040030000000100ULL, 0x421000000ULL));
+    ps.emit(pkt_680(0x00F0u, 0x0040030000000100ULL, 0x441000000ULL));
+    ps.emit(pkt_680(0x0F00u, 0x0040030000000100ULL, 0x481000000ULL));
+    ps.emit(pkt_680(0xF000u, 0x0040030000000100ULL, 0x501000000ULL));
+    ps.emit(pkt_900_bar_all_sf(0x80008000ULL));
+    ps.emit(pkt_680(3u, 0x0040030000000100ULL, 0x621000000ULL));
+    ps.emit({
+        {0x000300000900ULL, 0x3000000800000000ULL},
+        {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0x80008000ULL},
+    });
+    ps.emit({
+        {0x0000000000003440ULL, 0x200080000ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+        {0x07E0000000000000ULL, 0x00000000C0007E00ULL},
+        {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+        {0ULL, 0x80000000ULL}, {0x0002000000000000ULL, 0ULL},
+    });
+    ps.emit({
+        {0x900ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+        {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0x4000ULL},
+    });
+    ps.emit({
+        {0x0000800100000980ULL, 0ULL}, {0x0840000000000000ULL, 0x40ULL},
+        {0x10FFF18000000000ULL, 0x0400000200000100ULL}, {0x0040000000000000ULL, 0x700000ULL},
+    });
+  } else {
+    const uint32_t n_pre_grp = k_tiles / 4u;
+    for (uint32_t grp = 0u; grp < n_pre_grp; ++grp) {
+      for (uint32_t j = 0u; j < 4u; ++j) {
+        const uint32_t core_idx = grp * 4u + j;
+        const uint64_t f0h_p = 0x8000000000ULL | ((K <= 128u) ? 0x80000ULL : 0ULL);
+        const uint64_t f7h = ((j % 2u == 1u) ? 0x0000002000000000ULL : 0x0000002400000000ULL) |
+                             ((j >= 2u) ? 0x0000800000000000ULL : 0ULL) |
+                             (0x08000000ULL << grp);
+        const uint64_t f8l = 0x0002000000000000ULL | (static_cast<uint64_t>(3u - j) * 0x40000000ULL);
+        ps.emit({
+            {(static_cast<uint64_t>(1u << core_idx) << 12) | 0x440ULL, f0h_p},
+            {0ULL, 0ULL},
+            {0x40220ULL, 0ULL},
+            {(j % 2u == 0u) ? 0x03E6000000000000ULL : 0x07E2000000000000ULL,
+             (j % 2u == 0u) ? 0xFFFFFD4CC0003E00ULL : 0xFFFFFD4CC0007E00ULL},
+            {0x11000000FULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+            {0ULL, f7h}, {f8l, 0ULL},
+        });
+      }
+      ps.emit({
+          {0x900ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+          {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0x4000ULL},
+      });
+      ps.emit({
+          {(0xE000ULL << 48) | ((0x8001ULL + static_cast<uint64_t>(grp) * 8ULL) << 32) | 0x0980ULL,
+           0x0007E02000FC041FULL},
+          {0x084001F808003F01ULL, 0x0000000FE2001040ULL},
+          {0x10FFF18000000000ULL, 0x0400000200000100ULL + static_cast<uint64_t>(grp) * 0x200ULL},
+          {0x0040000000000000ULL, (0xFULL << (21u + 4u * grp)) | (1ULL << (16u + grp))},
+      });
+    }
+  }
+
+  ps.emit(pkt_680_3f9_sf());
+  ps.emit(pkt_680_3f9_sf());
+  ps.emit(build_op5c0_sf_i8(K >= 512u));
+  ps.emit(build_op4c0_sf_i8(K >= 512u));
+  ps.emit(pkt_680(0xFFFFu, 0x0FC0008000003F20ULL, 0ULL, 7ULL));
+  ps.emit(build_op640_sf_i8(N, desc.s_in, true, include_bias));
+  const Pkt hdr3 = build_hdr_sf_i8(n_mask, sw_unit, desc.s_in,
+                                   127.0f * desc.s_in, -128.0f * desc.s_in);
+  ps.emit(hdr3);
+  const CsrBank63 h3_csrs = unpack_hdr63_sf(hdr3);
+
+  ps.emit(pkt_680_3f9_sf());
+  ps.emit(pkt_680_3f9_sf());
+  if (K == 64u) {
+    const uint64_t km = static_cast<uint64_t>(k_mask);
+    ps.emit(pkt_680(k_mask, 0x0040030000000100ULL, 0x421000000ULL));
+    ps.emit({{(km << 32) | 0x900ULL, (km << 60) | 0x800000000ULL},
+             {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0x80008000ULL}});
+    ps.emit(pkt_680(k_mask, 0x0040030000000100ULL, 0x621000000ULL));
+    ps.emit({{(km << 32) | 0x900ULL, (km << 60) | 0x800000000ULL},
+             {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0x80008000ULL}});
+  } else if (K == 128u) {
+    static constexpr uint64_t kSyncVals[4] = {
+        0x421000000ULL, 0x441000000ULL, 0x481000000ULL, 0x501000000ULL};
+    for (uint32_t gi = 0u; gi < 4u; ++gi) {
+      ps.emit(pkt_680(0xFu << (4u * gi), 0x0040030000000100ULL, kSyncVals[gi]));
+    }
+    ps.emit(pkt_900_bar_all_sf(0x80008000ULL));
+    ps.emit(pkt_680(k_mask, 0x0040030000000100ULL, 0x621000000ULL));
+    const uint64_t km = static_cast<uint64_t>(k_mask);
+    ps.emit({{(km << 32) | 0x900ULL, (km << 60) | 0x800000000ULL},
+             {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0x80008000ULL}});
+  }
+
+  const uint32_t ym1 = k_tiles - 1u;
+  const uint64_t f0h_bc = (static_cast<uint64_t>(ym1) << 54) | 0x0000004000000000ULL |
+                          ((K >= 512u) ? 0ULL : 0x200000ULL);
+  const uint64_t f1l_bc = (mask_s(-0x100LL * static_cast<int64_t>(ym1), 16u) << 48) |
+                          ((0x80000000ULL - 0x8000ULL * ym1) & 0xFFFFFFFFULL);
+  const uint64_t f1h_bc = (static_cast<uint64_t>(0x20000u - 2u * ym1) << 32) | 0xFFULL;
+  ps.emit({
+      {(static_cast<uint64_t>(k_mask) << 12) | 0x440ULL, f0h_bc},
+      {f1l_bc, f1h_bc},
+      {0x20ULL, 0ULL},
+      {0x03E0000000000000ULL, 0x0000000040003E00ULL},
+      {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+      {0ULL, 0x80000000ULL}, {0x0002000000000000ULL, 0ULL},
+  });
+
+  const uint64_t sram_base = static_cast<uint64_t>(sw_unit) * 128ULL;
+  const uint64_t f4l_bc = 0x100000000ULL | (0x80ULL * static_cast<uint64_t>(n_groups));
+  const uint64_t f7h_bc = ((1ULL << (k_tiles + 1u)) - 1ULL) << 35;
+  for (uint32_t kt = 0u; kt < k_tiles; ++kt) {
+    const uint64_t ch_hi = ((4ULL * kt + 1ULL) << 12) | 0x44CULL;
+    ps.emit({
+        {(static_cast<uint64_t>(1u << kt) << 12) | 0x400ULL, 0x200000000ULL | (sram_base << 13)},
+        {0ULL, 0ULL}, {0ULL, 0ULL},
+        {0x03E0000000000000ULL, (ch_hi << 32) | 0x3E00ULL},
+        {f4l_bc, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, f7h_bc},
+    });
+  }
+  ps.emit(pkt_680_3c0_sf(0ULL));
+
+  const uint32_t k_unit = K / 4u;
+  const uint32_t k_passes = (k_unit + 11u) / 12u;
+  const uint32_t k_rem12 = k_unit % 12u;
+  const bool partial_k = (k_rem12 != 0u);
+  const uint64_t f1l_p = 0xFFA800007FFFD400ULL + (static_cast<uint64_t>(k_passes - 1u) << 31);
+  const uint64_t p440_f2l = partial_k
+      ? ((static_cast<uint64_t>((12u - k_rem12) * 0x40u + 0x10u) << 48) |
+         (static_cast<uint64_t>(k_rem12 - 1u) << 32) | 0x6220ULL)
+      : 0x6220ULL;
+  const uint64_t p440_f2h = include_bias ? 0x0320000000031400ULL : 0ULL;
+  const uint64_t p440_f3l = include_bias ? 0x0FE2000FE0000200ULL : 0x0FE2000000000000ULL;
+  for (uint32_t g = 0u; g < n_groups; ++g) {
+    ps.emit({
+        {(static_cast<uint64_t>(1u << g) << 12) | 0x440ULL, 0x02C0000200000000ULL},
+        {f1l_p, 0x0001FFFF500000FFULL},
+        {p440_f2l, p440_f2h},
+        {p440_f3l, 0xFFFFFD84C000FE00ULL},
+        {0x11000000FULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+        {0ULL, 0x0000000104000000ULL}, {0x007E000000000000ULL, 0ULL},
+    });
+  }
+
+  if (include_bias) {
+    ps.emit({
+        {(static_cast<uint64_t>(n_mask) << 12) | 0x500ULL, 0x80030000ULL},
+        {0ULL, 0x0288000000000000ULL},
+        {0x0020000000000000ULL, 0x00000A0001800010ULL},
+        {0xFFE80001FFFF4000ULL, 0xA00007FFFD00003FULL},
+        {0x0000220C0000FFFFULL, 0ULL},
+        {0x9394000000000000ULL, 0xA802000000000000ULL | (static_cast<uint64_t>(k_passes) << 24) | 1ULL},
+        {0x0022000001FFFFFFULL, 0ULL},
+        {0ULL, 0ULL}, {0ULL, 0ULL},
+        {0x4240000000000000ULL, 0ULL},
+    });
+  }
+
+  CsrBank63 tgt{};
+  tgt[0x00] = ((k_passes - 1u) << 14) | 11u;
+  if (partial_k) {
+    tgt[0x04] = (k_rem12 - 1u) << 12;
+    tgt[0x05] = 2u;
+    tgt[0x13] = 0x1Cu;
+    tgt[0x14] = (2u * k_rem12 - 2u) << 8;
+    tgt[0x15] = ((64u / k_rem12) << 8) | 0x20u;
+    tgt[0x16] = 0xCC08u;
+    tgt[0x38] = ((k_rem12 - 1u) << 19) | 0x0Cu;
+    tgt[0x39] = ((16u / k_rem12) << 20) | 0x4000u;
+    tgt[0x43] = 0x1800000u;
+    tgt[0x44] = 0x400u | ((k_rem12 == 8u) ? 1u : 0u);
+  } else {
+    tgt[0x13] = 0x0Cu;
+    tgt[0x16] = 0xCC08u;
+    tgt[0x38] = 0x0Cu;
+  }
+  if (K <= 128u) {
+    tgt[0x05] |= 0x1000u;
+  }
+  CsrBank tmp_bank{};
+  santafe_pack_mac_loops(tmp_bank, k_unit, k_passes, partial_k, 0u, sw_unit);
+  for (uint32_t r = 0x06u; r <= 0x36u; ++r) {
+    if ((r >= 0x06u && r <= 0x12u) || (r >= 0x17u && r <= 0x24u) || (r >= 0x2Au && r <= 0x36u)) {
+      tgt[r] = tmp_bank[r];
+    }
+  }
+  tgt[0x27] = 0x1000000u;
+  tgt[0x28] = 0xF8000Fu;
+  tgt[0x37] = 0x101000u;
+  tgt[0x3B] = 11u << 12;
+  tgt[0x3C] = (k_passes - 1u) << 12;
+  tgt[0x45] = 0xE00063u;
+  tgt[0x46] = ((k_tiles + 1u) << 4) | 0x2u;
+  tgt[0x47] = 0x10u;
+  tgt[0x48] = include_bias ? 0x2AC10u : 0x10u;
+  if (include_bias) {
+    tgt[0x49] = 0x20000u;
+    tgt[0x4A] = 0x20000u;
+  }
+  tgt[0x55] = 0x160000u;
+  tgt[0x56] = 0x1u;
+  tgt[0x57] = h3_csrs[0x57] | 0x8u;
+  tgt[0x58] = 0x800000u;
+  tgt[0x59] = 0x3FF03u;
+  tgt[0x5A] = h3_csrs[0x5A];
+  const uint32_t u_rm = fp32_bits_f(desc.s_in * desc.s_w / desc.s_out);
+  const uint32_t u_fmax = fp32_bits_f(static_cast<float>(127 - desc.zp_out));
+  const uint32_t u_fmin_bf16 = fp32_bits_f(static_cast<float>(-128 - desc.zp_out)) >> 16;
+  std::array<uint8_t, 32> csr_tail{};
+  set_bits_le(csr_tail.data(), csr_tail.size(), 21u, 32u, u_rm);
+  set_bits_le(csr_tail.data(), csr_tail.size(), 54u, 32u, u_fmax);
+  set_bits_le(csr_tail.data(), csr_tail.size(), 107u, 16u, u_fmin_bf16);
+  set_bits_le(csr_tail.data(), csr_tail.size(), 148u, 8u, static_cast<uint32_t>(desc.zp_out) & 0xFFu);
+  for (uint32_t idx = 0u; idx < 8u; ++idx) {
+    tgt[0x5B + idx] = get_bits_le(csr_tail.data(), csr_tail.size(), 25u * idx, 25u);
+  }
+  tgt[0x61] |= 0x20000u;
+  if (include_bias) {
+    tgt[0x62] |= 2u;
+  }
+  std::vector<std::pair<uint32_t, uint32_t>> diff0;
+  for (uint32_t r = 0u; r < 0x63u; ++r) {
+    if (tgt[r] != h3_csrs[r]) diff0.push_back({r, tgt[r]});
+  }
+  ps.emit(pack_csr_packet(0x040u, n_mask, diff0, false));
+  out->chunks[3] = flits_to_bytes(ps.flits);
+
+  const uint32_t c4_pid = 10u + ps.n_pkts;
+  out->chunks[4] = santafe_a40_chunk(c4_pid, ext2_bytes, 2u);
+
+  PacketStream ps5(c4_pid + 1u);
+  santafe_emit_c5_dma(&ps5, ext2_bytes, n_groups, false);
+  ps5.emit(pkt_680_3f9_sf());
+  ps5.emit(build_op5c0_sf_i8(K >= 512u));
+  ps5.emit(build_op4c0_sf_i8(K >= 512u));
+  ps5.emit(pkt_680(0xFFFFu, 0x0FC0008000003F20ULL, 0ULL, 7ULL));
+  ps5.emit(build_op640_sf_i8(N, desc.s_out, false, include_bias));
+  ps5.emit(build_hdr_sf_i8(n_mask, sw_unit, desc.s_out,
+                           127.0f * desc.s_out, -128.0f * desc.s_out));
+  ps5.emit(pkt_680_3f9_sf());
+  ps5.emit(pkt_680_3c0_sf(0x01000000ULL));
+  ps5.emit(pkt_900_bar_all_sf(0x000EC000ULL));
+  out->chunks[5] = flits_to_bytes(ps5.flits);
+
+  out->chunks[6] = santafe_build_c6(
+      c4_pid + 1u + ps5.n_pkts, N, n_groups, k_tiles, 0x3EULL, sram_base);
+  out->ext0_dive = build_dive_ext0_clean(out->chunks, 1u, K, N);
+  out->exec_field_14 = (K == 64u) ? 5376u : ((K == 128u) ? 6400u : 9024u);
+  out->dive_scratch_size = 192512u;
+  return FREETPU_OK;
+}
+
+freetpu_status_t synthesize_santafe_w8a16_pt_1x_parts(uint32_t K, uint32_t N, float pt_scale,
+                                                      GemmSynthResult* out) {
+  const uint32_t k_iters = K / 512u;
+  const uint32_t n_iters = N / 512u;
+  const uint32_t k_per_core = 32u * k_iters;
+  const uint32_t n_per_core = 32u * n_iters;
+  const uint32_t sw_unit = (2u * K) / 128u;
+  const uint32_t sram_base = sw_unit * 128u;
+  const uint32_t ext2_bytes = K * N;
+
+  out->chunks[0] = santafe_chunk0();
+  out->chunks[1] = santafe_chunk1(4u * K);
+  out->chunks[2] = santafe_a40_chunk(9u, 4u * K, 1u);
+
+  PacketStream ps(10u);
+  const uint64_t sc = static_cast<uint64_t>(K / 64u - 1u);
+  const Pkt p240 = {
+      {0x000000000FFFF240ULL, sc << 13},
+      {0ULL, (sc << 55) | 0x0000004000000000ULL},
+      {(mask_s(-static_cast<int64_t>(sc), 8u) << 56) | 0x8000ULL,
+       (mask_s(-2LL * static_cast<int64_t>(sc), 18u) << 32) | 0x1FFULL},
+      {(mask_s(-8LL * static_cast<int64_t>(sc), 16u) << 48) |
+           (mask_s(-static_cast<int64_t>(sc), 17u) << 10) | 0x400ULL,
+       (mask_s(-static_cast<int64_t>(sc), 17u) << 28) | 0xFULL},
+      {(static_cast<uint64_t>(k_iters) << 60) | 0x08080C0000000000ULL |
+           (mask_s(-2LL * static_cast<int64_t>(sc), 18u) << 4),
+       0xE020000000000000ULL},
+      {(sc << 46) | 0x1000001FULL | (static_cast<uint64_t>(k_iters) << 15),
+       (mask_s(-static_cast<int64_t>(sc), 18u) << 46) |
+           (mask_s(-2LL * static_cast<int64_t>(sc), 19u) << 4)},
+      {mask_s(-static_cast<int64_t>(sc), 18u) << 23,
+       (mask_s(-2LL * static_cast<int64_t>(sc), 19u) << 40) |
+           mask_s(-static_cast<int64_t>(sc), 18u)},
+      {(mask_s(-static_cast<int64_t>(sc), 5u) << 59) |
+           (mask_s(-static_cast<int64_t>(sc), 18u) << 18),
+       0x0000000200001FFFULL},
+      {0x0070100000000000ULL, 0x0000000000000700ULL},
+      {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+      {sc << 28, 0ULL},
+      {0ULL, 0x0000001000000000ULL},
+      {0x000000938A000000ULL, 0x0000000002000001ULL},
+      {0ULL, 0ULL}, {0ULL, 0ULL},
+      {0xB008500000000000ULL, 1ULL},
+      {0x18C0ULL, 0xE0000007F0000010ULL},
+      {0x000007FC0000001FULL, 0x8000ULL},
+  };
+  ps.emit(p240);
+  const CsrBank h3_csrs = unpack_hdr_csrs(p240);
+
+  const uint64_t b_enc_in = static_cast<uint64_t>(4u * k_per_core - 1u) * 2ULL;
+  const uint64_t ym1_k = static_cast<uint64_t>(k_iters - 1u);
+  const uint64_t f1h_980 = ((0x1FULL - ym1_k) << 31) | 0x02007040ULL | (ym1_k << 15);
+  for (uint32_t grp = 0u; grp < 4u; ++grp) {
+    for (uint32_t j = 0u; j < 4u; ++j) {
+      const uint32_t core_idx = grp * 4u + j;
+      const uint64_t f7h = ((static_cast<uint64_t>(j) * k_iters * 0x10000ULL) << 32) |
+                           0x0000002000000000ULL | (0x08000000ULL << grp);
+      const uint64_t f8l = 0x0002000000000000ULL |
+                           (static_cast<uint64_t>(3u - j) * k_iters * 0x100000000ULL);
+      ps.emit({
+          {(static_cast<uint64_t>(1u << core_idx) << 12) | 0x440ULL, static_cast<uint64_t>(k_iters) << 40},
+          {0ULL, 0ULL},
+          {(static_cast<uint64_t>(4u * k_iters + 2u) << 16) | 0x0220ULL, 0ULL},
+          {((b_enc_in << 4) | 2ULL) << 48, 0xFFFFFDD4C0000000ULL | (b_enc_in << 8)},
+          {0x11000000FULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+          {0ULL, f7h}, {f8l, 0ULL},
+      });
+    }
+    ps.emit({
+        {0x000000000000F900ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+        {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0x4000ULL},
+    });
+    ps.emit({
+        {(0xE000ULL << 48) | ((0x8001ULL + static_cast<uint64_t>(grp) * (K / 16u)) << 32) | 0x0980ULL,
+         0x0007E02000FC041FULL},
+        {0x084001F808003F01ULL, f1h_980},
+        {0x10FFF18000000000ULL, 0x0400000200000100ULL + 4ULL * static_cast<uint64_t>(grp) * K},
+        {0x0040000000000000ULL, (0xFULL << (21u + 4u * grp)) | (1ULL << (16u + grp))},
+    });
+  }
+
+  ps.emit(pkt_680_3f9_sf());
+  ps.emit(pkt_680(0xFFFFu, 0x0FFFFF8000003F00ULL, 0x01000000ULL, 0ULL));
+  ps.emit(pkt_900_bar_all_sf(0x000EC000ULL));
+
+  uint64_t f0h_bc = 0ULL, f1l_bc = 0ULL, f1h_bc = 0ULL, f2l_bc = 0ULL;
+  uint64_t f3l_bc = 0ULL, f3h_bc = 0ULL;
+  if (k_iters == 1u) {
+    f0h_bc = 0x03C0008000000000ULL;
+    f1l_bc = 0xE20000007FF10000ULL;
+    f1h_bc = 0x0001FFC4000000FFULL;
+    f2l_bc = 0x20ULL;
+    f3l_bc = 0x07E0000000000000ULL;
+    f3h_bc = 0x0000000040007E00ULL;
+  } else {
+    f0h_bc = (static_cast<uint64_t>(k_iters - 1u) << 54) | 0x0000008000000000ULL;
+    f1l_bc = (mask_s(-0x2000LL * static_cast<int64_t>(k_iters) + 0x200LL, 16u) << 48) |
+             0x0000000780010000ULL;
+    f1h_bc = (static_cast<uint64_t>(0x20000u - 0x40u * k_iters + 4u) << 32) | 0xFFULL;
+    f2l_bc = 0x60ULL;
+    f3l_bc = 0x07E2000000000000ULL;
+    f3h_bc = 0x00000000C0007E00ULL;
+  }
+  ps.emit({
+      {0xFFFF440ULL, f0h_bc}, {f1l_bc, f1h_bc}, {f2l_bc, 0ULL}, {f3l_bc, f3h_bc},
+      {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+      {0ULL, 0x80000000ULL}, {0x0002000000000000ULL, 0ULL},
+  });
+
+  const uint64_t b_enc_bc = static_cast<uint64_t>(2u * k_per_core - 1u) * 2ULL;
+  for (uint32_t g = 0u; g < 16u; ++g) {
+    const uint64_t ch_hi = ((4ULL * g + 1ULL) << 12) | 0x44CULL;
+    ps.emit({
+        {(static_cast<uint64_t>(1u << g) << 12) | 0x400ULL,
+         0x0000000200000000ULL | (static_cast<uint64_t>(sram_base) << 13)},
+        {0ULL, 0ULL}, {0ULL, 0ULL},
+        {b_enc_bc << 52, (ch_hi << 32) | (b_enc_bc << 8)},
+        {0x0000000100000800ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+        {0ULL, 0x000FFFF800000000ULL},
+    });
+  }
+  ps.emit(pkt_680_3c0_sf(0ULL));
+
+  const uint32_t k_unit = K / 2u;
+  const uint32_t k_passes = (k_unit + 11u) / 12u;
+  const uint32_t k_rem12 = k_unit % 12u;
+  const bool partial_k = (k_rem12 != 0u);
+  const uint64_t f1l_p = 0xFFA800007FFFD400ULL + (static_cast<uint64_t>(k_passes - 1u) << 31);
+  const uint64_t f1h_p = 0x0001FFFF500000FFULL | (static_cast<uint64_t>(n_iters - 1u) << 8);
+  const uint64_t p440_f2l = partial_k
+      ? ((static_cast<uint64_t>((12u - k_rem12) * 0x40u + 0x10u) << 48) |
+         (static_cast<uint64_t>(k_rem12 - 1u) << 32) | 0x6220ULL)
+      : 0x6220ULL;
+  for (uint32_t g = 0u; g < 16u; ++g) {
+    ps.emit({
+        {(static_cast<uint64_t>(1u << g) << 12) | 0x440ULL, 0x02C0000200000000ULL},
+        {f1l_p, f1h_p},
+        {p440_f2l, 0ULL},
+        {0x0FE2000000000000ULL, 0xFFFFFD84C000FE00ULL},
+        {0x11000000FULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+        {0ULL, 0x0000000104000000ULL}, {0x007E000000000000ULL, 0ULL},
+    });
+  }
+
+  const uint32_t r = n_iters - 1u;
+  CsrBank tgt{};
+  tgt[0x00] = ((k_passes - 1u) << 14) | 11u;
+  tgt[0x01] = r << 3;
+  if (partial_k) {
+    tgt[0x04] = (k_rem12 - 1u) << 12;
+    tgt[0x05] = 2u;
+    tgt[0x13] = 0x1Cu;
+    tgt[0x14] = (2u * k_rem12 - 2u) << 8;
+    tgt[0x15] = ((64u / k_rem12) << 8) | 0x20u;
+    tgt[0x16] = 0xCC08u;
+    tgt[0x38] = ((k_rem12 - 1u) << 19) | 0x0Cu;
+    tgt[0x39] = ((16u / k_rem12) << 20) | 0x4000u;
+    tgt[0x43] = 0x1800000u | ((r > 0u) ? 0x1100u : 0u);
+    tgt[0x44] = 0x400u | ((k_rem12 == 8u) ? 1u : 0u);
+  } else {
+    tgt[0x13] = 0x0Cu;
+    tgt[0x16] = 0xCC08u;
+    tgt[0x38] = 0x0Cu;
+    tgt[0x43] = (r > 0u) ? 0x1100u : 0u;
+  }
+  santafe_pack_mac_loops(tgt, k_unit, k_passes, partial_k, r, sw_unit);
+  tgt[0x27] = 0x1000000u;
+  tgt[0x28] = (63u << 19) | 63u;
+  tgt[0x29] = 1u;
+  tgt[0x37] = 0x101000u;
+  tgt[0x3A] = 0x60000u;
+  tgt[0x3B] = 11u << 12;
+  tgt[0x3C] = (k_passes - 1u) << 12;
+  tgt[0x3D] = r << 12;
+  tgt[0x45] = (r == 0u) ? 0xE00063u : 0xE00061u;
+  tgt[0x46] = 0x112u;
+  tgt[0x47] = 0x10u;
+  tgt[0x48] = 0x10u;
+  tgt[0x55] = 0x060000u;
+  tgt[0x56] = 0x2601u;
+  tgt[0x57] = h3_csrs[0x57];
+  tgt[0x58] = 0x800000u;
+  tgt[0x59] = 0x3FF03u;
+  tgt[0x5A] = h3_csrs[0x5A];
+  const uint32_t u_sc = fp32_bits_f(pt_scale);
+  tgt[0x5B] = 0x140000u | ((u_sc & 0xFu) << 21);
+  tgt[0x5C] = (u_sc >> 4) & 0x1FFFFFFu;
+  tgt[0x5D] = (h3_csrs[0x5D] & ~0x7u) | ((u_sc >> 29) & 0x7u);
+  for (uint32_t reg = 0x5Eu; reg < 0x62u; ++reg) {
+    tgt[reg] = h3_csrs[reg];
+  }
+  std::vector<std::pair<uint32_t, uint32_t>> diff0;
+  for (uint32_t reg = 0u; reg < 0x62u; ++reg) {
+    if (tgt[reg] != h3_csrs[reg]) diff0.push_back({reg, tgt[reg]});
+  }
+  ps.emit(pack_csr_packet(0x040u, 0xFFFFu, diff0, false));
+  out->chunks[3] = flits_to_bytes(ps.flits);
+
+  const uint32_t c4_pid = 10u + ps.n_pkts;
+  out->chunks[4] = santafe_a40_chunk(c4_pid, ext2_bytes, 2u);
+
+  PacketStream ps5(c4_pid + 1u);
+  santafe_emit_c5_dma(&ps5, ext2_bytes, 16u, true);
+  ps5.emit(pkt_680_3c0_sf(0x01000000ULL));
+  ps5.emit(pkt_900_bar_all_sf(0x000EC000ULL));
+  out->chunks[5] = flits_to_bytes(ps5.flits);
+
+  const uint64_t b_enc_out = static_cast<uint64_t>(4u * n_per_core - 1u) * 2ULL;
+  out->chunks[6] = santafe_build_c6(
+      c4_pid + 1u + ps5.n_pkts, 4u * N, 16u, 16u, b_enc_out, sram_base);
+  out->ext0_dive = build_dive_ext0_clean(out->chunks, 1u, K, N, 7u);
+  out->exec_field_14 = 320u + 32u * K + 4u * N;
+  out->dive_scratch_size = 192512u + static_cast<uint32_t>(align_up_u64(4ULL * (K + N), 4096ULL));
+  return FREETPU_OK;
+}
+
 bool validate_gemm_shape(const freetpu_gemm_desc_t& d, std::string* err) {
   if (d.m_dim == 0u || d.k_dim == 0u || d.n_dim == 0u) {
     if (err) *err = "GEMM dimensions must be non-zero";
@@ -4849,8 +5769,32 @@ freetpu_status_t simulate_c5_mode_a_fused(const std::vector<uint8_t>& chunk5,
 
 freetpu_status_t synthesize_gemm_parts(const freetpu_gemm_desc_t& desc,
                                   GemmSynthResult* out,
-                                  std::string* err) {
+                                  std::string* err,
+                                  freetpu_target_t target) {
   if (!out) return FREETPU_ERR_INVALID_ARG;
+  if (target == FREETPU_TARGET_MALIBU) {
+    if (!validate_santafe_gemm_desc(desc, err)) return FREETPU_ERR_UNSUPPORTED;
+    const uint32_t K = desc.k_dim;
+    const uint32_t N = desc.n_dim;
+    bool include_bias = false;
+    if (desc.bias_n != nullptr) {
+      for (uint32_t i = 0u; i < N; ++i) {
+        if (desc.bias_n[i] != 0) {
+          include_bias = true;
+          break;
+        }
+      }
+    }
+    if (desc.weights_nk != nullptr) {
+      out->ext2_params = pack_ext2(N, K, desc.weights_nk, desc.bias_n, include_bias);
+    } else if (desc.packed_params != nullptr && desc.packed_params_bytes > 0u) {
+      out->ext2_params.assign(desc.packed_params, desc.packed_params + desc.packed_params_bytes);
+      include_bias = (desc.packed_params_bytes > static_cast<size_t>(K) * N);
+    } else {
+      out->ext2_params = pack_ext2(N, K, nullptr, desc.bias_n, include_bias);
+    }
+    return synthesize_santafe_i8_parts(desc, include_bias, out);
+  }
   if (!validate_gemm_shape(desc, err)) return FREETPU_ERR_UNSUPPORTED;
 
   const uint32_t M = desc.m_dim;
@@ -4954,7 +5898,8 @@ freetpu_status_t build_dgc0_from_parts(const freetpu_gemm_desc_t& desc,
                                   const uint8_t* dive_interp,
                                   size_t dive_interp_size,
                                   std::vector<uint8_t>* out_dgc0,
-                                  std::string* err) {
+                                  std::string* err,
+                                  freetpu_target_t target) {
   if (!dive_interp || dive_interp_size == 0u || !out_dgc0) {
     if (err) *err = "Missing external RV64 DIVE interpreter image (ext[1])";
     return FREETPU_ERR_INVALID_ARG;
@@ -4999,7 +5944,10 @@ freetpu_status_t build_dgc0_from_parts(const freetpu_gemm_desc_t& desc,
       parts.dive_scratch_size,
       parts.exec_field_14,
       exec_hash,
-      token_str);
+      token_str,
+      1u,
+      1u,
+      target == FREETPU_TARGET_MALIBU);
 
   // Build DGC0 FlatBuffer header (DGD0 4096B aligned, DWS0 64B aligned)
   FbBuilder fb;
@@ -5137,7 +6085,12 @@ freetpu_status_t build_dgc0_dyn_weights(const freetpu_gemm_desc_t& desc,
                                    size_t dive_interp_size,
                                    std::vector<uint8_t>* out_dgc0,
                                    uint32_t* out_ext2_bytes,
-                                   std::string* err) {
+                                   std::string* err,
+                                   freetpu_target_t target) {
+  if (target == FREETPU_TARGET_MALIBU) {
+    if (err) *err = "Dynamic-weight INT8 DGC0 synthesis is not yet enabled on malibu target";
+    return FREETPU_ERR_UNSUPPORTED;
+  }
   if (!dive_interp || dive_interp_size == 0u || !out_dgc0) {
     if (err) *err = "Missing external RV64 DIVE interpreter image (ext[1])";
     return FREETPU_ERR_INVALID_ARG;
@@ -5590,7 +6543,7 @@ freetpu_status_t builtin_gemm_emitter_cb(const freetpu_gemm_desc_t* desc,
   std::vector<uint8_t> dgc0;
   std::string err;
 
-  if (ctx->freetile_enabled) {
+  if (ctx->freetile_enabled && ctx->detected_target != FREETPU_TARGET_MALIBU) {
     std::string ft_err;
     freetpu_status_t ft_st = freetile_try_emit_w8a8_dgc0(
         *desc,
@@ -5613,7 +6566,7 @@ freetpu_status_t builtin_gemm_emitter_cb(const freetpu_gemm_desc_t* desc,
   }
 
   GemmSynthResult parts{};
-  freetpu_status_t st = synthesize_gemm_parts(*desc, &parts, &err);
+  freetpu_status_t st = synthesize_gemm_parts(*desc, &parts, &err, ctx->detected_target);
   if (st != FREETPU_OK) {
     if (!err.empty()) set_last_error(ctx, err);
     return st;
@@ -5622,7 +6575,7 @@ freetpu_status_t builtin_gemm_emitter_cb(const freetpu_gemm_desc_t* desc,
   st = build_dgc0_from_parts(*desc, parts,
                              ctx->builtin_dive_interp.data(),
                              ctx->builtin_dive_interp.size(),
-                             &dgc0, &err);
+                             &dgc0, &err, ctx->detected_target);
   if (st != FREETPU_OK) {
     if (!err.empty()) set_last_error(ctx, err);
     return st;
@@ -7685,8 +8638,11 @@ void build_swiglu_silu_lut(float s_gate, int8_t out_lut[256]) {
 //     u8->FP16 (zp=128) weight dequant, Probe-A dynamic override_params.
 // ---------------------------------------------------------------------------
 
-bool is_w8a16_pt_1x_shape(uint32_t M, uint32_t K, uint32_t N) {
-  auto valid_dim = [](uint32_t d) {
+bool is_w8a16_pt_1x_shape(uint32_t M, uint32_t K, uint32_t N, freetpu_target_t target) {
+  auto valid_dim = [target](uint32_t d) {
+    if (target == FREETPU_TARGET_MALIBU) {
+      return is_santafe_w8a16_dim(d);
+    }
     return d == 512u || d == 1024u || d == 1536u || d == 2048u;
   };
   return M == 1u && valid_dim(K) && valid_dim(N);
@@ -7824,10 +8780,15 @@ Pkt build_w8a16_240_pkt(uint32_t K) {
 
 freetpu_status_t synthesize_w8a16_pt_1x_parts(uint32_t K, uint32_t N, float pt_scale,
                                          const int8_t* weights_nk,
-                                         GemmSynthResult* out, std::string* err) {
-  if (!out || !is_w8a16_pt_1x_shape(1u, K, N) || pt_scale <= 0.0f) {
+                                         GemmSynthResult* out, std::string* err,
+                                         freetpu_target_t target) {
+  if (!out || !is_w8a16_pt_1x_shape(1u, K, N, target) || pt_scale <= 0.0f) {
     if (err) *err = "Unsupported W8A16 PT 1x shape or non-positive scale";
     return FREETPU_ERR_UNSUPPORTED;
+  }
+  if (target == FREETPU_TARGET_MALIBU) {
+    out->ext2_params = pack_w8a16_ext2(N, K, weights_nk);
+    return synthesize_santafe_w8a16_pt_1x_parts(K, N, pt_scale, out);
   }
 
   const uint32_t k_iters = K / 512u;
@@ -8173,13 +9134,15 @@ freetpu_status_t build_dgc0_w8a16_pt_1x(uint32_t K, uint32_t N, float pt_scale,
                                    const uint8_t* dive_interp,
                                    size_t dive_interp_size,
                                    std::vector<uint8_t>* out_dgc0,
-                                   std::string* err) {
+                                   std::string* err,
+                                   freetpu_target_t target) {
   if (!dive_interp || dive_interp_size == 0u || !out_dgc0) {
     if (err) *err = "Missing external RV64 DIVE interpreter image (ext[1])";
     return FREETPU_ERR_INVALID_ARG;
   }
   GemmSynthResult parts{};
-  freetpu_status_t st = synthesize_w8a16_pt_1x_parts(K, N, pt_scale, weights_nk, &parts, err);
+  freetpu_status_t st = synthesize_w8a16_pt_1x_parts(
+      K, N, pt_scale, weights_nk, &parts, err, target);
   if (st != FREETPU_OK) return st;
 
   std::vector<uint8_t> hash_in;
@@ -8215,7 +9178,8 @@ freetpu_status_t build_dgc0_w8a16_pt_1x(uint32_t K, uint32_t N, float pt_scale,
       exec_hash,
       token_str,
       7u,
-      4u);
+      4u,
+      target == FREETPU_TARGET_MALIBU);
 
   FbBuilder fb;
   uint32_t dws_vec = fb.create_vector_bytes(dws0.data(), dws0.size(), 64u);

@@ -541,8 +541,7 @@ void device_sync_fw_wakelock(freetpu_context* ctx) {
     {
       std::lock_guard<std::mutex> vlk(ctx->vii_mu);
       want_wl = ctx->fw_wakelock_enabled && (ctx->cfg.perf_mode >= 1u);
-      const uint8_t cl =
-          (ctx->cfg.cluster_id != 0u) ? ctx->cfg.cluster_id : LITEBUF_DEFAULT_CLUSTER_ID;
+      const uint8_t cl = resolve_cluster_id(ctx, nullptr);
       bitset = static_cast<uint8_t>(1u << (cl & 7u));
       core_ps = ctx->cfg.core_power_state;
       mem_ps = ctx->cfg.mem_power_state;
@@ -880,7 +879,7 @@ freetpu_status_t device_submit_execute_async(freetpu_context* ctx,
   freetpu_status_t wst = freetpu_buffer_write(slot->exec_cmd_buf, inner_exec, inner_exec_len, 0u);
   if (wst != FREETPU_OK) return wst;
 
-  uint8_t cluster = (ctx->cfg.cluster_id != 0u) ? ctx->cfg.cluster_id : entry->parsed.cluster_id;
+  uint8_t cluster = resolve_cluster_id(ctx, &entry->parsed);
   uint8_t outer_exec[128]{};
   // Positional wire bytes +0x1c..+0x1f (per docs/baremetal-vii/dvfs_power_states.md):
   //   +0x1c = fw_priority, +0x1d = tpu_core_power_state,
@@ -1430,6 +1429,7 @@ freetpu_status_t freetpu_context_create(const freetpu_config_t* config, freetpu_
   if (!out_ctx) return FREETPU_ERR_INVALID_ARG;
   *out_ctx = nullptr;
 
+  bool cluster_overridden = false;
   const freetpu_config_t def = freetpu_config_default();
   freetpu_config_t eff = def;
   uint8_t fw_prio = kObPowerProfiles[5].fw_priority;
@@ -1457,6 +1457,9 @@ freetpu_status_t freetpu_context_create(const freetpu_config_t* config, freetpu_
       eff.qos_class = config->qos_class;
     }
     eff.cluster_id = config->cluster_id;
+    if (config->cluster_id != 0u) {
+      cluster_overridden = true;
+    }
     eff.priority = config->priority;
   }
   // Environment overrides take precedence over struct defaults for A/B benchmarking
@@ -1468,7 +1471,9 @@ freetpu_status_t freetpu_context_create(const freetpu_config_t* config, freetpu_
   read_env_u8("FREETPU_CORE_POWER_STATE", &eff.core_power_state);
   read_env_u8("FREETPU_MEM_POWER_STATE", &eff.mem_power_state);
   read_env_u8("FREETPU_QOS_CLASS", &eff.qos_class);
-  read_env_u8("FREETPU_CLUSTER_ID", &eff.cluster_id);
+  if (read_env_u8("FREETPU_CLUSTER_ID", &eff.cluster_id)) {
+    cluster_overridden = true;
+  }
   read_env_u8("FREETPU_PRIORITY", &eff.priority);
 
   bool wl_enabled = true;
@@ -1481,6 +1486,7 @@ freetpu_status_t freetpu_context_create(const freetpu_config_t* config, freetpu_
   if (!ctx) return FREETPU_ERR_NO_MEMORY;
 
   ctx->cfg = eff;
+  ctx->cluster_id_overridden = cluster_overridden;
   ctx->fw_priority = fw_prio;
   ctx->fw_wakelock_enabled = wl_enabled;
   ctx->profile_enabled = read_env_flag("FREETPU_PROFILE", false);

@@ -35,7 +35,10 @@ Observed on `kodiak` (`Android 17`, Linux `6.12.81-android16-6-gda51e9e59a3c-ab1
 | `/dev/dma_heap/system` | `0444` (`system:system`) | `u:object_r:dmabuf_system_heap_device:s0` | `open(O_RDONLY)` succeeds | System DMA-BUF allocator (`248:7`) |
 
 - **Phase 1 (unrooted):** `libfreetpu` automatically detects `FREETPU_TARGET_MALIBU` via `/sys/class/edgetpu/` (`36558000.santafe`), probes `/dev/iif` and `/dev/dma_heap/system`, computes `host_perf_cpu_mask = 0x7C` from `cpuinfo_max_freq`, and detects `FREETPU_CAP_CPU_SME2` from `/proc/cpuinfo`.
-- **Phase 2 (gated on root / SELinux / kernel):** Direct ioctl bring-up of `/dev/edgetpu-soc`, `/dev/gxp`, and `.dgc0` execution on `malibu` requires either privileged root/vendor-domain SELinux access or an unlocked kernel/udev profile after taking a verified backup of the active stock slot partitions.
+- **Phase 2 (privileged root/kernel bring-up, validated on `CP4A.261205.008.B2`):**
+  - `/dev/edgetpu-soc` (`iface=1.6`, build `g578042b74fa8`, `fw=1.1`, `credits=16`, `vii=3`, `kci=3`, `fatal=0x0`) executes live INT8 (`M=1`, `64x64`, `128x128`, `512x512`, `max_abs_err=0`) and PT `W8A16` (`M=1`, `{512..2048}x{512..2048}`, `relL2 <= 2.264e-4`, peak `29.54 GB/s` at `1x2048x2048`) via clean-room `santafe_a0` VLIW emission (`FREETPU_STAT_FLAG_CPU_FALLBACK == 0`, zero IOMMU faults).
+  - `santafe_a0` VII firmware registration requires `cluster_id = 0` (`FREETPU_CLUSTER_ID` override preserved) and `exec_field_31 = 3` (`tile_group` mask `3`, resolved automatically by `resolve_cluster_id()` / `resolve_tile_group_mask()`).
+  - `/dev/gxp` (`iface=1.34`, build `g920d2c6e75f1`, `cores=2`, `max_vd_alloc=15`, `total_iova_size=3072`) supports VD allocation, wake lock acquire/release, monotonic global counter reads (`ctr_delta=2586` under wake lock), DMA-BUF map/unmap (`iova=0xc1ffe000`), and `/dev/iif` fence creation, while non-destructively rejecting legacy direct mailbox commands (`errno=95 EOPNOTSUPP`) in MCU mode.
 
 ---
 
