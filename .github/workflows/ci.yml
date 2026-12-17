@@ -63,6 +63,7 @@ jobs:
               python3 "$f" --help >/dev/null
             fi
           done
+          python3 -m unittest discover -s tools/tests -p 'test_*.py' -v
           python3 tools/emit_custom_gemm.py --self-test
           python3 tools/dgc0_builder.py --self-test
           python3 tools/spline_0x640.py --self-test --no-emit

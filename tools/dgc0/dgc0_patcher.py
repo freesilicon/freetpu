@@ -37,13 +37,15 @@ import dgc0_dump  # noqa: E402
 def _align_up(val: int, align: int) -> int:
     if align <= 1:
         return val
+    if (align & (align - 1)) != 0:
+        raise ValueError(f"Alignment {align} must be a power of two")
     return (val + align - 1) & ~(align - 1)
 
 
 def pack_buenos_fc_params(weights_nk: Sequence[Sequence[int]], bias_n: Sequence[int]) -> bytes:
     """Pack FC biases (int32[N]) + weights (int8[N][K]) into buenos ExternalBuffer format.
 
-    Verified bit-for-bit (320/320 B) against live rango silicon `fc.dgc0`:
+    Verified bit-for-bit (320/320 B) against live silicon `fc.dgc0`:
       - Bytes [0 : 4*N]:       little-endian int32 bias[0..N-1]
       - Bytes [4*N : 4*N+N*K]: weights tiled as [K//4, N, 4] with +128 (^ 0x80) offset.
     """
@@ -51,13 +53,20 @@ def pack_buenos_fc_params(weights_nk: Sequence[Sequence[int]], bias_n: Sequence[
     if N == 0:
         raise ValueError("Empty weights matrix")
     K = len(weights_nk[0])
+    if K == 0:
+        raise ValueError("Empty weight rows (K=0)")
     if len(bias_n) != N:
         raise ValueError(f"bias length {len(bias_n)} != N={N}")
     if K % 4 != 0:
         raise ValueError(f"K={K} must be a multiple of 4 for [K//4, N, 4] buenos packing")
 
+    biases = [int(b) for b in bias_n]
+    for i, b in enumerate(biases):
+        if not (-2147483648 <= b <= 2147483647):
+            raise ValueError(f"Bias[{i}]={b} out of int32 range [-2147483648, 2147483647]")
+
     out = bytearray()
-    out.extend(struct.pack(f"<{N}i", *[int(b) for b in bias_n]))
+    out.extend(struct.pack(f"<{N}i", *biases))
     for kb in range(K // 4):
         for o in range(N):
             row = weights_nk[o]
@@ -73,6 +82,10 @@ def pack_buenos_fc_params(weights_nk: Sequence[Sequence[int]], bias_n: Sequence[
 
 def unpack_buenos_fc_params(blob: bytes, N: int, K: int) -> Tuple[List[List[int]], List[int]]:
     """Inverse of pack_buenos_fc_params for verification/inspection."""
+    if N <= 0 or K <= 0:
+        raise ValueError(f"Dimensions N={N}, K={K} must be positive")
+    if K % 4 != 0:
+        raise ValueError(f"K={K} must be a multiple of 4 for [K//4, N, 4] buenos unpacking")
     expected = 4 * N + N * K
     if len(blob) != expected:
         raise ValueError(f"Expected {expected} bytes for ({N}x{K}), got {len(blob)}")
@@ -109,6 +122,8 @@ class Dgc0Image:
         self.alignment = r.u32(r.field_pos(self.root, 6)) if r.field_pos(self.root, 6) is not None else 64
         if self.alignment == 0:
             self.alignment = 64
+        if (self.alignment & (self.alignment - 1)) != 0:
+            raise ValueError(f"DGC0 alignment {self.alignment} is not a power of two")
 
         # Verify DGD0 (4096 B) and DWS0 (64 B) alignments
         f0 = r.field_pos(self.root, 0)
@@ -131,6 +146,7 @@ class Dgc0Image:
             raise ValueError("DGC0 external_buffers vector is empty")
 
         self.ext_slots: List[ExtBufSlot] = []
+        prev_end = 0
         for idx, ep in enumerate(eps):
             off_fp = r.field_pos(ep, 0)
             sz_fp = r.field_pos(ep, 1)
@@ -138,6 +154,15 @@ class Dgc0Image:
                 raise ValueError(f"ExternalBuffer[{idx}] missing offset or size slot")
             eo = r.u64(off_fp)
             es = r.u64(sz_fp)
+            if eo + es > len(raw):
+                raise ValueError(
+                    f"ExternalBuffer[{idx}] out of bounds: offset=0x{eo:x}, size={es}, file_size={len(raw)}"
+                )
+            if idx > 0 and eo < prev_end:
+                raise ValueError(
+                    f"ExternalBuffer[{idx}] offset 0x{eo:x} overlaps or precedes previous buffer end 0x{prev_end:x}"
+                )
+            prev_end = eo + es
             self.ext_slots.append(
                 ExtBufSlot(
                     index=idx,
@@ -151,6 +176,10 @@ class Dgc0Image:
 
         # Header slab covers [0 .. first_ext_offset) preserving all FlatBuffer vtables & offsets
         self.header_end = self.ext_slots[0].orig_offset
+        if self.header_end < max(self.dws_off + self.dws_len, self.dgd_off + self.dgd_len):
+            raise ValueError(
+                f"First ExternalBuffer offset 0x{self.header_end:x} overlaps DWS0/DGD0 header tables"
+            )
         if self.header_end % self.alignment != 0:
             raise ValueError(f"First ExternalBuffer offset 0x{self.header_end:x} not aligned to {self.alignment}")
         self.header = bytearray(raw[: self.header_end])
@@ -198,7 +227,10 @@ class Dgc0Image:
                     dt_f = r.field_pos(op, 0)
                     if dt_f is None or r.u8(dt_f) != 2:
                         continue
-                    det = r.uoffset(r.field_pos(op, 1))
+                    det_f = r.field_pos(op, 1)
+                    if det_f is None:
+                        continue
+                    det = r.uoffset(det_f)
                     mef = r.field_pos(det, 0)
                     if mef is None:
                         continue
