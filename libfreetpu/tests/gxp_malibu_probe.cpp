@@ -113,6 +113,8 @@ struct GxpProbeReport {
   uint8_t max_vd_alloc = 0;
   uint8_t max_vd_act = 0;
   uint16_t total_iova_size = 0;
+  int ctr_rc = -1;
+  int ctr_errno = 0;
   uint64_t ctr0 = 0;
   uint64_t ctr1 = 0;
   int vd1_rc = -1;
@@ -131,6 +133,7 @@ struct GxpProbeReport {
   int dmabuf_map_errno = 0;
   uint64_t dmabuf_iova = 0;
   int dmabuf_sync_rc = -1;
+  int dmabuf_sync_errno = 0;
   int dmabuf_unmap_rc = -1;
   int iif_fence_rc = -1;
   int iif_fence_errno = 0;
@@ -188,23 +191,6 @@ bool run_live_gxp_probe(const char* dev_gxp,
     rep->max_vd_act = specs.max_vd_activation;
     rep->total_iova_size = specs.total_iova_size;
 
-    uint64_t ctr0 = 0, ctr1 = 0;
-    if (::ioctl(gxp.fd, GXP_READ_GLOBAL_COUNTER, &ctr0) != 0) {
-      std::fprintf(stderr, "gxp_probe: GXP_READ_GLOBAL_COUNTER(0) failed errno=%d (%s)\n",
-                   errno, std::strerror(errno));
-      return false;
-    }
-    volatile uint32_t spin = 0u;
-    for (uint32_t i = 0; i < 10000u; ++i) spin += i;
-    (void)spin;
-    if (::ioctl(gxp.fd, GXP_READ_GLOBAL_COUNTER, &ctr1) != 0) {
-      std::fprintf(stderr, "gxp_probe: GXP_READ_GLOBAL_COUNTER(1) failed errno=%d (%s)\n",
-                   errno, std::strerror(errno));
-      return false;
-    }
-    rep->ctr0 = ctr0;
-    rep->ctr1 = ctr1;
-
     // Verify MCU-mode rejection of legacy direct mailbox command (must fail non-destructively)
     struct gxp_mailbox_command_ioctl direct_cmd {};
     direct_cmd.num_cores = 1;
@@ -212,7 +198,7 @@ bool run_live_gxp_probe(const char* dev_gxp,
     rep->direct_cmd_rc = ::ioctl(gxp.fd, GXP_MAILBOX_COMMAND, &direct_cmd);
     rep->direct_cmd_errno = (rep->direct_cmd_rc == 0) ? 0 : errno;
 
-    // Allocate 1-core VD on primary fd and exercise wake lock + DMA-BUF map/sync/unmap + IIF fence
+    // Allocate 1-core VD on primary fd and exercise wake lock + global counter + DMA-BUF + IIF fence
     struct gxp_virtual_device_ioctl vd1 {};
     vd1.core_count = 1;
     vd1.flags = 0;
@@ -227,6 +213,22 @@ bool run_live_gxp_probe(const char* dev_gxp,
       wl.memory_power_state = MEMORY_POWER_STATE_MIN;
       rep->wakelock_acq_rc = ::ioctl(gxp.fd, GXP_ACQUIRE_WAKE_LOCK, &wl);
       rep->wakelock_acq_errno = (rep->wakelock_acq_rc == 0) ? 0 : errno;
+
+      if (rep->wakelock_acq_rc == 0) {
+        uint64_t ctr0 = 0, ctr1 = 0;
+        rep->ctr_rc = ::ioctl(gxp.fd, GXP_READ_GLOBAL_COUNTER, &ctr0);
+        if (rep->ctr_rc == 0) {
+          volatile uint32_t spin = 0u;
+          for (uint32_t i = 0; i < 10000u; ++i) spin += i;
+          (void)spin;
+          rep->ctr_rc = ::ioctl(gxp.fd, GXP_READ_GLOBAL_COUNTER, &ctr1);
+          if (rep->ctr_rc != 0) rep->ctr_errno = errno;
+        } else {
+          rep->ctr_errno = errno;
+        }
+        rep->ctr0 = ctr0;
+        rep->ctr1 = ctr1;
+      }
 
       ScopedFd heap(::open(dma_heap_path, O_RDONLY | O_CLOEXEC));
       if (heap.fd >= 0) {
@@ -249,6 +251,7 @@ bool run_live_gxp_probe(const char* dev_gxp,
             sync_req.offset = 0u;
             sync_req.flags = GXP_SYNC_FOR_DEVICE;
             rep->dmabuf_sync_rc = ::ioctl(gxp.fd, GXP_SYNC_BUFFER, &sync_req);
+            rep->dmabuf_sync_errno = (rep->dmabuf_sync_rc == 0) ? 0 : errno;
             rep->dmabuf_unmap_rc = ::ioctl(gxp.fd, GXP_UNMAP_DMABUF, &map_req);
           }
         }
@@ -266,7 +269,7 @@ bool run_live_gxp_probe(const char* dev_gxp,
 
       if (rep->wakelock_acq_rc == 0) {
         __u32 rel_flags = WAKELOCK_BLOCK | WAKELOCK_VIRTUAL_DEVICE;
-        rep->wakelock_rel_rc = ::ioctl(gxp.fd, GXP_RELEASE_WAKE_LOCK, rel_flags);
+        rep->wakelock_rel_rc = ::ioctl(gxp.fd, GXP_RELEASE_WAKE_LOCK, &rel_flags);
         rep->wakelock_rel_errno = (rep->wakelock_rel_rc == 0) ? 0 : errno;
       }
     }
@@ -405,10 +408,10 @@ int main(int argc, char** argv) {
   std::printf(
       "gxp_probe: opened=%d errno=%d iface=%u.%u build=\"%s\" cores=%u feat=0x%x "
       "tel=%u sec_tel=%u max_vd_alloc=%u max_vd_act=%u iova_sz=%u "
-      "ctr0=%llu ctr1=%llu direct_rc=%d(errno=%d) "
+      "ctr_rc=%d(errno=%d) ctr0=%llu ctr1=%llu direct_rc=%d(errno=%d) "
       "vd1_rc=%d(errno=%d,id=%u) vd2_rc=%d(errno=%d,id=%u) vd3_rc=%d(errno=%d) "
       "wl_acq_rc=%d(errno=%d) wl_rel_rc=%d(errno=%d) "
-      "map_rc=%d(errno=%d,iova=0x%llx) sync_rc=%d unmap_rc=%d "
+      "map_rc=%d(errno=%d,iova=0x%llx) sync_rc=%d(errno=%d) unmap_rc=%d "
       "iif_rc=%d(errno=%d) maps_vendor=%d\n",
       rep.opened ? 1 : 0, rep.open_errno,
       static_cast<unsigned>(rep.iface_major),
@@ -421,6 +424,7 @@ int main(int argc, char** argv) {
       static_cast<unsigned>(rep.max_vd_alloc),
       static_cast<unsigned>(rep.max_vd_act),
       static_cast<unsigned>(rep.total_iova_size),
+      rep.ctr_rc, rep.ctr_errno,
       static_cast<unsigned long long>(rep.ctr0),
       static_cast<unsigned long long>(rep.ctr1),
       rep.direct_cmd_rc, rep.direct_cmd_errno,
@@ -431,7 +435,7 @@ int main(int argc, char** argv) {
       rep.wakelock_rel_rc, rep.wakelock_rel_errno,
       rep.dmabuf_map_rc, rep.dmabuf_map_errno,
       static_cast<unsigned long long>(rep.dmabuf_iova),
-      rep.dmabuf_sync_rc, rep.dmabuf_unmap_rc,
+      rep.dmabuf_sync_rc, rep.dmabuf_sync_errno, rep.dmabuf_unmap_rc,
       rep.iif_fence_rc, rep.iif_fence_errno,
       rep.vendor_map_hits);
 
@@ -441,10 +445,10 @@ int main(int argc, char** argv) {
         "\"caps\":\"0x%x\",\"perf_mask\":\"0x%x\",\"sme2\":%d,"
         "\"gxp_opened\":%s,\"open_errno\":%d,\"gxp_iface\":\"%u.%u\",\"gxp_build\":\"%s\","
         "\"core_count\":%u,\"features\":%u,\"max_vd_alloc\":%u,\"max_vd_act\":%u,"
-        "\"total_iova_size\":%u,\"ctr_delta\":%llu,"
+        "\"total_iova_size\":%u,\"ctr_rc\":%d,\"ctr_errno\":%d,\"ctr_delta\":%llu,"
         "\"direct_cmd_errno\":%d,\"vd1_rc\":%d,\"vd1_errno\":%d,\"vd2_rc\":%d,\"vd2_errno\":%d,"
         "\"vd3_rc\":%d,\"vd3_errno\":%d,\"wakelock_acq_rc\":%d,\"wakelock_acq_errno\":%d,"
-        "\"wakelock_rel_rc\":%d,\"dmabuf_map_rc\":%d,\"dmabuf_map_errno\":%d,"
+        "\"wakelock_rel_rc\":%d,\"wakelock_rel_errno\":%d,\"dmabuf_map_rc\":%d,\"dmabuf_map_errno\":%d,"
         "\"dmabuf_iova\":\"0x%llx\",\"iif_fence_rc\":%d,\"iif_fence_errno\":%d,"
         "\"maps_vendor\":%d}\n",
         freetpu_status_string(ist),
@@ -461,13 +465,14 @@ int main(int argc, char** argv) {
         static_cast<unsigned>(rep.max_vd_alloc),
         static_cast<unsigned>(rep.max_vd_act),
         static_cast<unsigned>(rep.total_iova_size),
+        rep.ctr_rc, rep.ctr_errno,
         static_cast<unsigned long long>(rep.ctr1 >= rep.ctr0 ? (rep.ctr1 - rep.ctr0) : 0ULL),
         rep.direct_cmd_errno,
         rep.vd1_rc, rep.vd1_errno,
         rep.vd2_rc, rep.vd2_errno,
         rep.vd3_rc, rep.vd3_errno,
         rep.wakelock_acq_rc, rep.wakelock_acq_errno,
-        rep.wakelock_rel_rc,
+        rep.wakelock_rel_rc, rep.wakelock_rel_errno,
         rep.dmabuf_map_rc, rep.dmabuf_map_errno,
         static_cast<unsigned long long>(rep.dmabuf_iova),
         rep.iif_fence_rc, rep.iif_fence_errno,

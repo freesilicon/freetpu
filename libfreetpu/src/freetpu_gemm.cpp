@@ -1115,8 +1115,15 @@ freetpu_status_t acquire_swiglu_entry(freetpu_context* ctx,
     *out_cache_hit = true;
     return FREETPU_OK;
   }
+  if (ctx->detected_target == FREETPU_TARGET_MALIBU) {
+    set_last_error(ctx, "SwiGLU DGC0 synthesis is not yet enabled on malibu target");
+    return FREETPU_ERR_UNSUPPORTED;
+  }
   if (ctx->builtin_dive_interp.empty()) {
     set_last_error(ctx, "Builtin emitter has no loaded RV64 DIVE interpreter for SwiGLU");
+    return FREETPU_ERR_UNSUPPORTED;
+  }
+  if (!ctx->builtin_emitter_active) {
     return FREETPU_ERR_UNSUPPORTED;
   }
   std::vector<uint8_t> dgc0;
@@ -1185,7 +1192,7 @@ freetpu_status_t acquire_w8a16_pt_1x_entry(freetpu_context* ctx,
   std::string err;
   bool emitted_by_freetile = false;
   freetpu_status_t st = FREETPU_ERR_UNSUPPORTED;
-  if (ctx->freetile_enabled) {
+  if (ctx->freetile_enabled && ctx->detected_target != FREETPU_TARGET_MALIBU) {
     std::string ft_err;
     st = freetile_try_emit_w8a16_dgc0(
         hw_k, hw_n, pt_scale, nullptr,
@@ -1203,7 +1210,7 @@ freetpu_status_t acquire_w8a16_pt_1x_entry(freetpu_context* ctx,
     st = build_dgc0_w8a16_pt_1x(
         hw_k, hw_n, pt_scale, nullptr,
         ctx->builtin_dive_interp.data(), ctx->builtin_dive_interp.size(),
-        &dgc0, &err);
+        &dgc0, &err, ctx->detected_target);
   }
   if (st != FREETPU_OK) {
     if (!err.empty()) set_last_error(ctx, err);
@@ -1484,7 +1491,8 @@ void append_small_tile_rects(uint32_t hw_m,
                              uint32_t max_k, uint32_t max_n,
                              uint32_t k_align,
                              bool builtin_active,
-                             std::vector<TileRect>* out) {
+                             std::vector<TileRect>* out,
+                             bool malibu_i8 = false) {
   const uint32_t k_cap = (hw_m == 1u) ? 512u : ((hw_m >= 8u) ? 64u : 32u);
   uint32_t eff_max_k = builtin_active ? std::min<uint32_t>(max_k, k_cap) : max_k;
   if (k_align > 1u) {
@@ -1493,7 +1501,7 @@ void append_small_tile_rects(uint32_t hw_m,
   for (uint32_t dk = 0u; dk < k_len; dk += eff_max_k) {
     const uint32_t k0 = k_start + dk;
     const uint32_t tk = std::min<uint32_t>(eff_max_k, k_len - dk);
-    const uint32_t n_cap = (hw_m == 1u && tk == 512u) ? 128u : 64u;
+    const uint32_t n_cap = (hw_m == 1u && (tk == 512u || (malibu_i8 && tk == 128u))) ? 128u : 64u;
     const uint32_t eff_max_n = builtin_active ? std::min<uint32_t>(max_n, n_cap) : max_n;
     for (uint32_t dn = 0u; dn < n_len; dn += eff_max_n) {
       const uint32_t n0 = n_start + dn;
@@ -1552,7 +1560,8 @@ std::vector<TileRect> build_tile_rects(uint32_t hw_m,
                                        bool builtin_active,
                                        bool allow_lt,
                                        bool lt_enabled,
-                                       bool blt_enabled) {
+                                       bool blt_enabled,
+                                       bool malibu_i8 = false) {
   std::vector<TileRect> out;
   if (builtin_active && allow_lt && blt_enabled &&
       hw_m == 64u && max_k >= 512u && max_n >= 128u &&
@@ -1585,14 +1594,14 @@ std::vector<TileRect> build_tile_rects(uint32_t hw_m,
           out.push_back({ks_i.off, ks_i.len, ns_j.off, ns_j.len, hk, hn});
         } else {
           append_small_tile_rects(hw_m, ks_i.off, ks_i.len, ns_j.off, ns_j.len,
-                                  max_k, max_n, k_align, builtin_active, &out);
+                                  max_k, max_n, k_align, builtin_active, &out, malibu_i8);
         }
       }
     }
     return out;
   }
   append_small_tile_rects(hw_m, 0u, k_dim, 0u, n_dim, max_k, max_n,
-                          k_align, builtin_active, &out);
+                          k_align, builtin_active, &out, malibu_i8);
   return out;
 }
 
@@ -1615,14 +1624,15 @@ void build_scheduled_groups(uint32_t hw_m,
                             bool lt_enabled,
                             bool blt_enabled,
                             bool horiz_fusion,
-                            std::vector<ScheduledGroup>* out) {
+                            std::vector<ScheduledGroup>* out,
+                            bool malibu_i8 = false) {
   out->clear();
 
   auto append_unfused_range = [&](uint32_t job_idx, uint32_t k0, uint32_t tk,
                                   uint32_t n0, uint32_t tn) {
     std::vector<TileRect> rects;
     append_small_tile_rects(hw_m, k0, tk, n0, tn, max_k, max_n, FREETPU_QK8_0,
-                            builtin_active, &rects);
+                            builtin_active, &rects, malibu_i8);
     for (const TileRect& r : rects) {
       ScheduledGroup g {};
       g.k0 = r.k0;
@@ -1762,7 +1772,7 @@ void build_scheduled_groups(uint32_t hw_m,
   for (uint32_t j = 0u; j < num_jobs; ++j) {
     std::vector<TileRect> jtiles = build_tile_rects(
         hw_m, k_dim, jobs[j].n_dim, max_k, max_n, FREETPU_QK8_0,
-        builtin_active, true, lt_enabled, blt_enabled);
+        builtin_active, true, lt_enabled, blt_enabled, malibu_i8);
     for (const TileRect& tr : jtiles) {
       ScheduledGroup g {};
       g.k0 = tr.k0;
@@ -3354,7 +3364,7 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
     const uint32_t hw_m = ms.hw_m;
     std::vector<ob::TileRect> tiles = ob::build_tile_rects(
         hw_m, k_dim, n_dim, max_k, max_n, 1u, builtin_active, allow_m_pad,
-        lt_enabled, blt_enabled);
+        lt_enabled, blt_enabled, ctx->detected_target == FREETPU_TARGET_MALIBU);
 
     uint32_t cached_k0 = 0xFFFFFFFFu;
     uint32_t cached_tk = 0u;
@@ -4377,7 +4387,8 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
 
     ob::build_scheduled_groups(hw_m, k_dim, jobs, num_jobs, max_k, max_n,
                                builtin_active, lt_enabled, blt_enabled,
-                               horiz_fusion, &groups);
+                               horiz_fusion, &groups,
+                               ctx->detected_target == FREETPU_TARGET_MALIBU);
 
     row_s_a.resize(tm);
     uint32_t cached_a_k0 = 0xFFFFFFFFu;
@@ -4417,7 +4428,7 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
         // (full FP32 accumulator, zero activation quantization).
         const bool tile_use_w8a16 =
             builtin_active && !ctx->mock_mode && w8a16_mode == 1u &&
-            hw_m == 1u && ob::is_w8a16_pt_1x_shape(1u, hw_k, hw_n);
+            hw_m == 1u && ob::is_w8a16_pt_1x_shape(1u, hw_k, hw_n, ctx->detected_target);
 
         // 1. Quantize/prepare shared A ONCE per (k0, tk, hw_k, tile_use_w8a16) across sibling tiles
         if (cached_a_k0 != k0 || cached_a_tk != tk || cached_aq_hw_k != hw_k ||
@@ -4983,7 +4994,8 @@ freetpu_status_t freetpu_gemm_prepack_quant_batch(freetpu_context_t*            
 
     ob::build_scheduled_groups(hw_m, k_dim, jobs, num_jobs, max_k, max_n,
                                builtin_active, lt_enabled, blt_enabled,
-                               horiz_fusion, &groups);
+                               horiz_fusion, &groups,
+                               ctx->detected_target == FREETPU_TARGET_MALIBU);
 
     auto prepack_group = [&](const ob::ScheduledGroup& grp, auto& self_ref) -> freetpu_status_t {
       const uint32_t hw_k = grp.hw_k;
@@ -4991,7 +5003,7 @@ freetpu_status_t freetpu_gemm_prepack_quant_batch(freetpu_context_t*            
       const uint32_t num_subs = grp.num_subs;
       const bool tile_use_w8a16 =
           !ctx->mock_mode && w8a16_mode == 1u &&
-          hw_m == 1u && ob::is_w8a16_pt_1x_shape(1u, hw_k, hw_n);
+          hw_m == 1u && ob::is_w8a16_pt_1x_shape(1u, hw_k, hw_n, ctx->detected_target);
       const bool is_lt64_tile = (!tile_use_w8a16) && ob::is_lt_64x_shape(hw_m, hw_k, hw_n);
       const uint32_t pack_fmt = tile_use_w8a16 ? 2u : (is_lt64_tile ? 1u : 0u);
 
@@ -6577,7 +6589,7 @@ freetpu_status_t freetpu_gemm_matmul_f32_w8a16_tile(freetpu_context_t* ctx,
   if (!ctx || !a_k || !w_nk || !sb_n || !c_n) {
     return FREETPU_ERR_INVALID_ARG;
   }
-  if (!ob::is_w8a16_pt_1x_shape(1u, k_dim, n_dim)) {
+  if (!ob::is_w8a16_pt_1x_shape(1u, k_dim, n_dim, ctx->detected_target)) {
     return FREETPU_ERR_UNSUPPORTED;
   }
 
@@ -6696,7 +6708,7 @@ freetpu_status_t freetpu_gemm_matmul_f32_w8a16_dmabuf(freetpu_context_t* ctx,
   if (!ctx || !w_nk || in_iova == 0u || out_iova == 0u || in_iova == out_iova) {
     return FREETPU_ERR_INVALID_ARG;
   }
-  if (!ob::is_w8a16_pt_1x_shape(1u, k_dim, n_dim)) {
+  if (!ob::is_w8a16_pt_1x_shape(1u, k_dim, n_dim, ctx->detected_target)) {
     return FREETPU_ERR_UNSUPPORTED;
   }
   const size_t min_in_bytes = static_cast<size_t>(k_dim) * sizeof(float);

@@ -106,6 +106,13 @@ struct FbView {
     return true;
   }
 
+  bool string_field(size_t tbl, uint16_t slot, std::string* out) const {
+    FbView sub{};
+    if (!byte_vector_field(tbl, slot, &sub)) return false;
+    out->assign(reinterpret_cast<const char*>(sub.data), sub.size);
+    return true;
+  }
+
   bool uoffset_vector_field(size_t tbl, uint16_t slot, std::vector<size_t>* elems) const {
     elems->clear();
     size_t fp = 0, vp = 0;
@@ -351,8 +358,13 @@ freetpu_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
   out->exec_field_31 = mexec.field_u8(ex, 31, 0);
   out->exec_field_34 = mexec.field_u8(ex, 34, 0);
 
-  uint32_t hw_cluster = mexec.field_u32(ex, 8, LITEBUF_DEFAULT_CLUSTER_ID);
-  out->cluster_id = static_cast<uint8_t>(hw_cluster & 0xffu);
+  std::string exec_arch;
+  if (mexec.string_field(ex, 1, &exec_arch) && exec_arch.rfind("santafe", 0) == 0) {
+    out->cluster_id = 0u;
+  } else {
+    uint32_t hw_cluster = mexec.field_u32(ex, 8, LITEBUF_DEFAULT_CLUSTER_ID);
+    out->cluster_id = static_cast<uint8_t>(hw_cluster & 0xffu);
+  }
   return FREETPU_OK;
 }
 

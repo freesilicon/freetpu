@@ -137,6 +137,179 @@ void test_query_device_info_and_mock_gemm() {
   std::printf("[PASS] test_query_device_info_and_mock_gemm\n");
 }
 
+void test_santafe_dgc0_synthesis() {
+  ::setenv("FREETPU_TARGET", "malibu", 1);
+  freetpu_config_t cfg = freetpu_config_default();
+  cfg.mock_mode = 1;
+  freetpu_context_t* ctx = nullptr;
+  CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK && ctx != nullptr);
+
+  ob::ParsedDgc0 empty_parsed{};
+  empty_parsed.cluster_id = LITEBUF_DEFAULT_CLUSTER_ID;
+  empty_parsed.exec_field_31 = 0u;
+  CHECK(ob::resolve_cluster_id(ctx, &empty_parsed) == 0u);
+  CHECK(ob::resolve_tile_group_mask(ctx, &empty_parsed) == 3u);
+
+  ob::ParsedDgc0 with_mask{};
+  with_mask.exec_field_31 = 3u;
+  CHECK(ob::resolve_tile_group_mask(ctx, &with_mask) == 3u);
+
+  freetpu_config_t ov_cfg = freetpu_config_default();
+  ov_cfg.mock_mode = 1;
+  ov_cfg.cluster_id = 5u;
+  freetpu_context_t* ov_ctx = nullptr;
+  CHECK(freetpu_context_create(&ov_cfg, &ov_ctx) == FREETPU_OK && ov_ctx != nullptr);
+  CHECK(ob::resolve_cluster_id(ov_ctx, &empty_parsed) == 5u);
+  freetpu_context_destroy(ov_ctx);
+
+  const std::vector<uint8_t> synth_interp(4096u, 0x13u);
+  std::string err;
+
+  struct I8Case {
+    uint32_t k;
+    uint32_t n;
+    bool bias;
+    float s_in;
+    float s_w;
+    float s_out;
+    uint32_t c3_bytes;
+    uint32_t c5_bytes;
+    uint32_t c6_bytes;
+    uint32_t f14;
+  };
+  const I8Case i8_cases[] = {
+      {64u, 64u, false, 0.02f, 0.01f, 0.05f, 3568u, 1824u, 1184u, 5376u},
+      {64u, 64u, true, 0.50f, 0.25f, 1.00f, 3728u, 1824u, 1184u, 5376u},
+      {128u, 128u, false, 0.02f, 0.01f, 0.05f, 4288u, 2144u, 1632u, 6400u},
+      {512u, 512u, false, 0.02f, 0.01f, 0.05f, 9408u, 4064u, 4320u, 9024u},
+  };
+  for (const I8Case& tc : i8_cases) {
+    std::vector<int8_t> w(static_cast<size_t>(tc.n) * tc.k, 3);
+    std::vector<int32_t> bias(tc.n, tc.bias ? 7 : 0);
+    freetpu_gemm_desc_t desc{};
+    desc.m_dim = 1u;
+    desc.k_dim = tc.k;
+    desc.n_dim = tc.n;
+    desc.s_in = tc.s_in;
+    desc.s_w = tc.s_w;
+    desc.s_out = tc.s_out;
+    desc.weights_nk = w.data();
+    desc.bias_n = tc.bias ? bias.data() : nullptr;
+
+    ob::GemmSynthResult parts{};
+    CHECK(ob::synthesize_gemm_parts(desc, &parts, &err, FREETPU_TARGET_MALIBU) == FREETPU_OK);
+    CHECK(parts.chunks[0].size() == 352u);
+    CHECK(parts.chunks[1].size() == 80u);
+    CHECK(parts.chunks[2].size() == 96u);
+    CHECK(parts.chunks[3].size() == tc.c3_bytes);
+    CHECK(parts.chunks[4].size() == 96u);
+    CHECK(parts.chunks[5].size() == tc.c5_bytes);
+    CHECK(parts.chunks[6].size() == tc.c6_bytes);
+    CHECK(parts.exec_field_14 == tc.f14);
+    CHECK(parts.dive_scratch_size == 192512u);
+
+    std::vector<uint8_t> dgc0;
+    CHECK(ob::build_dgc0_from_parts(desc, parts, synth_interp.data(), synth_interp.size(),
+                                    &dgc0, &err, FREETPU_TARGET_MALIBU) == FREETPU_OK);
+    CHECK((dgc0.size() % 64u) == 0u);
+    ob::ParsedDgc0 parsed{};
+    CHECK(ob::parse_dgc0_buffer(dgc0.data(), dgc0.size(), &parsed, &err) == FREETPU_OK);
+    CHECK(parsed.exec_field_14 == tc.f14);
+    CHECK(parsed.exec_field_31 == 3u);
+    CHECK(parsed.dive_scratch_size == 192512u);
+    CHECK(ob::resolve_cluster_id(ctx, &parsed) == 0u);
+    CHECK(!parsed.input_sizes.empty() && parsed.input_sizes[0] == tc.k);
+    CHECK(!parsed.output_sizes.empty() && parsed.output_sizes[0] == tc.n);
+  }
+
+  // Negative INT8 guards on malibu
+  {
+    freetpu_gemm_desc_t bad{};
+    bad.m_dim = 64u;
+    bad.k_dim = 64u;
+    bad.n_dim = 64u;
+    bad.s_in = 0.02f;
+    bad.s_w = 0.01f;
+    bad.s_out = 0.05f;
+    ob::GemmSynthResult parts{};
+    CHECK(ob::synthesize_gemm_parts(bad, &parts, &err, FREETPU_TARGET_MALIBU) ==
+          FREETPU_ERR_UNSUPPORTED);
+    bad.m_dim = 1u;
+    bad.k_dim = 128u;
+    bad.n_dim = 64u;
+    CHECK(ob::synthesize_gemm_parts(bad, &parts, &err, FREETPU_TARGET_MALIBU) ==
+          FREETPU_ERR_UNSUPPORTED);
+    bad.k_dim = 64u;
+    bad.zp_in = -128;
+    CHECK(ob::synthesize_gemm_parts(bad, &parts, &err, FREETPU_TARGET_MALIBU) ==
+          FREETPU_ERR_UNSUPPORTED);
+    bad.zp_in = 0;
+    bad.activation = 1u;
+    CHECK(ob::synthesize_gemm_parts(bad, &parts, &err, FREETPU_TARGET_MALIBU) ==
+          FREETPU_ERR_UNSUPPORTED);
+    bad.activation = 0u;
+    std::vector<uint8_t> dyn_dgc0;
+    CHECK(ob::build_dgc0_dyn_weights(bad, synth_interp.data(), synth_interp.size(),
+                                     &dyn_dgc0, nullptr, &err, FREETPU_TARGET_MALIBU) ==
+          FREETPU_ERR_UNSUPPORTED);
+  }
+
+  // W8A16 PT 1x shapes on malibu
+  struct W8Case {
+    uint32_t k;
+    uint32_t n;
+    uint32_t c3_bytes;
+    uint32_t scratch;
+  };
+  const W8Case w8_cases[] = {
+      {512u, 512u, 8224u, 196608u},
+      {1024u, 1024u, 8208u, 200704u},
+      {1536u, 2048u, 8192u, 208896u},
+      {2048u, 2048u, 8224u, 208896u},
+  };
+  CHECK(ob::is_w8a16_pt_1x_shape(1u, 576u, 512u, FREETPU_TARGET_MALIBU) == false);
+  CHECK(ob::is_w8a16_pt_1x_shape(1u, 512u, 512u, FREETPU_TARGET_MALIBU) == true);
+  for (const W8Case& wc : w8_cases) {
+    ob::GemmSynthResult wparts{};
+    CHECK(ob::synthesize_w8a16_pt_1x_parts(wc.k, wc.n, 0.01f, nullptr, &wparts, &err,
+                                           FREETPU_TARGET_MALIBU) == FREETPU_OK);
+    CHECK(wparts.chunks[0].size() == 352u);
+    CHECK(wparts.chunks[1].size() == 80u);
+    CHECK(wparts.chunks[2].size() == 96u);
+    CHECK(wparts.chunks[3].size() == wc.c3_bytes);
+    CHECK(wparts.chunks[4].size() == 96u);
+    CHECK(wparts.chunks[5].size() == 2992u);
+    CHECK(wparts.chunks[6].size() == 4320u);
+    CHECK(wparts.dive_scratch_size == wc.scratch);
+    const uint32_t exp_f14 = 320u + 32u * wc.k + 4u * wc.n;
+    CHECK(wparts.exec_field_14 == exp_f14);
+
+    std::vector<uint8_t> wdgc0;
+    CHECK(ob::build_dgc0_w8a16_pt_1x(wc.k, wc.n, 0.01f, nullptr,
+                                     synth_interp.data(), synth_interp.size(),
+                                     &wdgc0, &err, FREETPU_TARGET_MALIBU) == FREETPU_OK);
+    ob::ParsedDgc0 parsed{};
+    CHECK(ob::parse_dgc0_buffer(wdgc0.data(), wdgc0.size(), &parsed, &err) == FREETPU_OK);
+    CHECK(parsed.exec_field_14 == exp_f14);
+    CHECK(parsed.exec_field_31 == 3u);
+    CHECK(parsed.dive_scratch_size == wc.scratch);
+    CHECK(ob::resolve_cluster_id(ctx, &parsed) == 0u);
+    CHECK(!parsed.input_sizes.empty() && parsed.input_sizes[0] == 4u * wc.k);
+    CHECK(!parsed.output_sizes.empty() && parsed.output_sizes[0] == 4u * wc.n);
+  }
+  {
+    std::vector<uint8_t> bad_w;
+    CHECK(ob::build_dgc0_w8a16_pt_1x(576u, 512u, 0.01f, nullptr,
+                                     synth_interp.data(), synth_interp.size(),
+                                     &bad_w, &err, FREETPU_TARGET_MALIBU) ==
+          FREETPU_ERR_UNSUPPORTED);
+  }
+
+  freetpu_context_destroy(ctx);
+  ::unsetenv("FREETPU_TARGET");
+  std::printf("[PASS] test_santafe_dgc0_synthesis\n");
+}
+
 }  // namespace
 
 int main() {
@@ -144,10 +317,11 @@ int main() {
   test_target_string_detection();
   test_perf_cpu_mask_g5_and_g6();
   test_query_device_info_and_mock_gemm();
+  test_santafe_dgc0_synthesis();
   if (g_failures != 0) {
     std::fprintf(stderr, "FREETPU MALIBU TESTS FAILED (%d failures)\n", g_failures);
     return 1;
   }
-  std::printf("ALL FREETPU MALIBU TESTS PASSED (3/3 suites)\n");
+  std::printf("ALL FREETPU MALIBU TESTS PASSED (4/4 suites)\n");
   return 0;
 }
