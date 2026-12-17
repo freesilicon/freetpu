@@ -73,8 +73,7 @@ const MalibuHardwareProfile& malibu_hardware_profile() {
 
 TargetProfile malibu_a0_target_profile() {
     TargetProfile p;
-    // Retain ChipTarget::BUENOS_A0 enum slot until ChipTarget::MALIBU_A0 is merged into tile_ir.hpp.
-    p.target = ChipTarget::BUENOS_A0;
+    p.target = ChipTarget::MALIBU_A0;
     p.name = kMalibuProfile.target_name;
     p.mxu_m = 64;
     p.mxu_n = 64;

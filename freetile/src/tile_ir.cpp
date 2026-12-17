@@ -136,6 +136,19 @@ TargetProfile target_profile(ChipTarget target) {
             p.supports_bf16 = true;
             p.mosaic_version = 0;
             break;
+        case ChipTarget::MALIBU_A0:
+            p.name = "malibu_a0";
+            p.mxu_m = 64;
+            p.mxu_n = 64;
+            p.sublane_align = 8;
+            p.lane_align = 64;
+            p.vmem_bytes = 4ULL * 1024ULL * 1024ULL;  // 4 MiB shared SRAM residency cliff
+            p.smem_bytes = 64ULL * 1024ULL;
+            p.supports_mosaic = false;
+            p.supports_s4_native = false;
+            p.supports_bf16 = true;
+            p.mosaic_version = 0;
+            break;
     }
     return p;
 }
@@ -147,6 +160,11 @@ ChipTarget detect_chip_target(const std::string& device_kind) {
     }
     if (lower.find("v6") != std::string::npos || lower.find("trillium") != std::string::npos) {
         return ChipTarget::V6E;
+    }
+    if (lower.find("malibu") != std::string::npos || lower.find("santafe") != std::string::npos ||
+        lower.find("tensor g6") != std::string::npos || lower.find("tensor-g6") != std::string::npos ||
+        lower.find("tensor_g6") != std::string::npos) {
+        return ChipTarget::MALIBU_A0;
     }
     if (lower.find("buenos") != std::string::npos || lower.find("tensor g5") != std::string::npos) {
         return ChipTarget::BUENOS_A0;
@@ -312,7 +330,7 @@ bool TileKernel::validate(std::string* err) const {
         return fail(err, "TileKernel name must be a valid bare MLIR symbol ([A-Za-z_][A-Za-z0-9_$.-]*)");
     }
     const TargetProfile prof = target_profile(target);
-    const bool is_buenos = (target == ChipTarget::BUENOS_A0);
+    const bool is_buenos = (target == ChipTarget::BUENOS_A0 || target == ChipTarget::MALIBU_A0);
     if (matmul.m <= 0 || matmul.m_padded <= 0 || matmul.n <= 0 || matmul.k <= 0) {
         return fail(err, "TileMatmul dimensions must be positive");
     }
@@ -642,7 +660,9 @@ bool plan_quant_matmul_kernel(ChipTarget target,
                   << "_bk" << bk << "_bn" << bn;
             cand.name = kname.str();
             cand.target = target;
-            cand.preferred_lowering = (target == ChipTarget::BUENOS_A0)
+            const bool is_edge_tpu =
+                (target == ChipTarget::BUENOS_A0 || target == ChipTarget::MALIBU_A0);
+            cand.preferred_lowering = is_edge_tpu
                                           ? LoweringTarget::FREETPU_DGC0_HOOK
                                           : (quant_is_codebook(fmt)
                                                  ? LoweringTarget::STABLEHLO_SELECT_TREE
@@ -680,7 +700,7 @@ bool plan_quant_matmul_kernel(ChipTarget target,
             cand.matmul.post_dot_scale = (fmt != QuantFormat::NONE);
 
             const MemorySpace sram_space =
-                (target == ChipTarget::BUENOS_A0) ? MemorySpace::SRAM : MemorySpace::VMEM;
+                is_edge_tpu ? MemorySpace::SRAM : MemorySpace::VMEM;
 
             cand.operands.push_back({"x", sram_space, DType::BF16, {override_bm, k}, {override_bm, bk}, false, false});
             cand.operands.push_back({"w", sram_space, w_dt, {k, n}, {bk, bn}, false, false});

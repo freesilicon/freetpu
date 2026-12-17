@@ -12,24 +12,35 @@
 
 namespace ob {
 
-void pin_thread_to_perf_cores() {
-#if defined(__linux__)
-  // Dynamically identify non-LITTLE cores via sysfs cpufreq max frequency.
-  // On Tensor G5 (rango): cpu0..1=2.246GHz (LITTLE), cpu2..6=3.052GHz (MID), cpu7=3.782GHz (BIG).
-  // Excluding min_freq cores keeps helper threads strictly on MID/BIG cores (cpu2..7),
-  // while preserving any caller-imposed CPU affinity mask (e.g., taskset).
-  cpu_set_t inherited;
-  CPU_ZERO(&inherited);
-  if (sched_getaffinity(0, sizeof(inherited), &inherited) != 0) {
-    return;
-  }
-
-  const uint32_t max_cpus = std::min<uint32_t>(32u, static_cast<uint32_t>(CPU_SETSIZE));
-  uint64_t freqs[32]{};
-  bool valid[32]{};
+uint32_t compute_perf_cpu_mask(const uint64_t* max_freqs_khz,
+                               uint32_t cpu_count,
+                               uint32_t inherited_mask) {
+  if (!max_freqs_khz || cpu_count == 0u) return 0u;
+  const uint32_t n = std::min<uint32_t>(cpu_count, 32u);
   uint64_t min_freq = UINT64_MAX;
   uint64_t max_freq = 0ULL;
   uint32_t valid_cnt = 0u;
+  for (uint32_t cpu = 0u; cpu < n; ++cpu) {
+    if (max_freqs_khz[cpu] == 0ULL) continue;
+    ++valid_cnt;
+    if (max_freqs_khz[cpu] < min_freq) min_freq = max_freqs_khz[cpu];
+    if (max_freqs_khz[cpu] > max_freq) max_freq = max_freqs_khz[cpu];
+  }
+  if (valid_cnt < 2u || max_freq <= min_freq) return 0u;
+
+  uint32_t mask = 0u;
+  for (uint32_t cpu = 0u; cpu < n; ++cpu) {
+    if (max_freqs_khz[cpu] > min_freq && ((inherited_mask & (1u << cpu)) != 0u)) {
+      mask |= (1u << cpu);
+    }
+  }
+  return mask;
+}
+
+uint32_t probe_host_perf_cpu_mask(uint32_t inherited_mask) {
+#if defined(__linux__)
+  const uint32_t max_cpus = std::min<uint32_t>(32u, static_cast<uint32_t>(CPU_SETSIZE));
+  uint64_t freqs[32]{};
   for (uint32_t cpu = 0u; cpu < max_cpus; ++cpu) {
     char path[96]{};
     std::snprintf(path, sizeof(path),
@@ -39,28 +50,47 @@ void pin_thread_to_perf_cores() {
     unsigned long khz = 0ul;
     if (std::fscanf(f, "%lu", &khz) == 1 && khz > 0ul) {
       freqs[cpu] = static_cast<uint64_t>(khz);
-      valid[cpu] = true;
-      ++valid_cnt;
-      if (freqs[cpu] < min_freq) min_freq = freqs[cpu];
-      if (freqs[cpu] > max_freq) max_freq = freqs[cpu];
     }
     std::fclose(f);
   }
-  if (valid_cnt < 2u || max_freq <= min_freq) return;
+  return compute_perf_cpu_mask(freqs, max_cpus, inherited_mask);
+#else
+  (void)inherited_mask;
+  return 0u;
+#endif
+}
+
+void pin_thread_to_perf_cores() {
+#if defined(__linux__)
+  // Dynamically identify non-LITTLE cores via sysfs cpufreq max frequency.
+  // On Tensor G5: cpu0..1 (LITTLE), cpu2..6 (MID), cpu7 (BIG) -> 0xFC.
+  // On Tensor G6 (malibu): cpu0..1 (EFF), cpu2..5 (MID), cpu6 (PRIME) -> 0x7C.
+  // Excluding min_freq cores keeps helper threads strictly on MID/BIG/PRIME cores,
+  // while preserving any caller-imposed CPU affinity mask (e.g., taskset).
+  cpu_set_t inherited;
+  CPU_ZERO(&inherited);
+  if (sched_getaffinity(0, sizeof(inherited), &inherited) != 0) {
+    return;
+  }
+
+  const uint32_t max_cpus = std::min<uint32_t>(32u, static_cast<uint32_t>(CPU_SETSIZE));
+  uint32_t inherited_mask = 0u;
+  for (uint32_t cpu = 0u; cpu < max_cpus; ++cpu) {
+    if (CPU_ISSET(static_cast<int>(cpu), &inherited)) {
+      inherited_mask |= (1u << cpu);
+    }
+  }
+  const uint32_t perf_mask = probe_host_perf_cpu_mask(inherited_mask);
+  if (perf_mask == 0u) return;
 
   cpu_set_t cpuset;
   CPU_ZERO(&cpuset);
-  uint32_t pinned_cnt = 0u;
   for (uint32_t cpu = 0u; cpu < max_cpus; ++cpu) {
-    if (valid[cpu] && freqs[cpu] > min_freq &&
-        CPU_ISSET(static_cast<int>(cpu), &inherited)) {
+    if ((perf_mask & (1u << cpu)) != 0u) {
       CPU_SET(static_cast<int>(cpu), &cpuset);
-      ++pinned_cnt;
     }
   }
-  if (pinned_cnt > 0u) {
-    (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
-  }
+  (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
 #endif
 }
 

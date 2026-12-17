@@ -41,6 +41,7 @@ set(FREETPU_SOURCES
   src/freetpu_dgc0.cpp
   src/freetpu_buffer_pool.cpp
   src/freetpu_worker_pool.cpp
+  src/freetpu_target.cpp
   src/freetpu_device.cpp
   src/freetpu_graph.cpp
   src/freetpu_freetile_bridge.cpp
@@ -143,6 +144,18 @@ if (FREETPU_BUILD_TESTS)
     install(TARGETS tpu_soc_probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   endif()
 
+  add_executable(gxp_malibu_probe tests/gxp_malibu_probe.cpp)
+  target_link_libraries(gxp_malibu_probe PRIVATE freetpu)
+  target_include_directories(gxp_malibu_probe PRIVATE ${_freetpu_test_includes})
+  target_compile_features(gxp_malibu_probe PRIVATE cxx_std_17)
+  target_compile_options(gxp_malibu_probe PRIVATE ${FREETPU_COMPILE_FLAGS})
+  if (ANDROID)
+    target_compile_options(gxp_malibu_probe PRIVATE -fPIE)
+    target_link_options(gxp_malibu_probe PRIVATE -pie -static-libstdc++ -Wl,--as-needed)
+  elseif (UNIX AND NOT APPLE AND FREETPU_INSTALL_SELFTEST)
+    install(TARGETS gxp_malibu_probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  endif()
+
   if (NOT ANDROID)
     enable_testing()
 
@@ -153,6 +166,14 @@ if (FREETPU_BUILD_TESTS)
     target_compile_options(freetpu_host_test PRIVATE ${FREETPU_COMPILE_FLAGS})
     add_test(NAME freetpu_host_test COMMAND freetpu_host_test)
     add_test(NAME tpu_soc_probe_mock COMMAND tpu_soc_probe --mock)
+    add_test(NAME gxp_malibu_probe_mock COMMAND gxp_malibu_probe --mock --json)
+
+    add_executable(freetpu_malibu_test tests/freetpu_malibu_test.cpp)
+    target_link_libraries(freetpu_malibu_test PRIVATE freetpu)
+    target_include_directories(freetpu_malibu_test PRIVATE ${_freetpu_test_includes})
+    target_compile_features(freetpu_malibu_test PRIVATE cxx_std_17)
+    target_compile_options(freetpu_malibu_test PRIVATE ${FREETPU_COMPILE_FLAGS})
+    add_test(NAME freetpu_malibu_test COMMAND freetpu_malibu_test)
 
     add_executable(freetpu_adversarial_test tests/freetpu_adversarial_test.cpp)
     target_link_libraries(freetpu_adversarial_test PRIVATE freetpu)

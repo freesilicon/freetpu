@@ -33,8 +33,21 @@ constexpr uint32_t kDefaultWorkerThreads          = 1u;
 constexpr uint32_t kDefaultMaxCachedOutlierCols   = 160u;
 
 uint64_t monotonic_now_ns();
+// Compute non-LITTLE performance CPU bitmask from per-CPU max kHz (0 = invalid/absent).
+uint32_t compute_perf_cpu_mask(const uint64_t* max_freqs_khz,
+                               uint32_t cpu_count,
+                               uint32_t inherited_mask);
+// Probe non-LITTLE performance CPU bitmask via Linux cpufreq sysfs (0 outside Linux/sysfs).
+uint32_t probe_host_perf_cpu_mask(uint32_t inherited_mask);
 // Pin calling thread to non-LITTLE performance cores (Linux/Android cpufreq sysfs; no-op elsewhere).
 void pin_thread_to_perf_cores();
+
+// Target detection & topology helpers (implemented in freetpu_target.cpp).
+freetpu_target_t detect_target_from_strings(const char* env_override,
+                                            const char* dt_compat,
+                                            const char* dev_hint,
+                                            const char* cmdline);
+void populate_target_topology(freetpu_target_t target, freetpu_device_info_t* out);
 
 // Lock-free 1-helper SPSC async dequant worker (zero locks/futexes during active pp512,
 // bounded ~1.5 ms idle spin -> 0% CPU during tg64/idle, pinned to non-LITTLE perf cores).
@@ -787,6 +800,10 @@ struct freetpu_context {
   uint32_t max_cached_outlier_cols = ob::kDefaultMaxCachedOutlierCols; // FREETPU_MAX_OUTLIER_COLS (default 160)
   uint64_t ema_hw_us = 0u; // Exponential moving average of firmware hw_execution_us
   uint32_t credit_size = FREETPU_MAX_CREDITS;
+  freetpu_target_t detected_target = FREETPU_TARGET_UNKNOWN;
+  uint32_t iface_major = 0;
+  uint32_t iface_minor = 0;
+  char iface_build[64]{};
   uint32_t fw_major = 0;
   uint32_t fw_minor = 0;
   uint32_t fw_vii = 0;

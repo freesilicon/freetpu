@@ -1,0 +1,46 @@
+# Pixel Tensor G6 (`malibu` / `santafe`) Hardware & Runtime Specifications
+
+Clean-room hardware topology, kernel device-node contract, and runtime enablement parameters for Google Pixel 11 Pro XL (`kodiak`, Tensor G6 `malibu` / `santafe` EdgeTPU + `google,gxp-mbu` Aurora DSP).
+
+---
+
+## 1. SoC Compute & Memory Topology
+
+| Subsystem | Verified Specification | Source / Header |
+| --- | --- | --- |
+| **SoC / EdgeTPU Target** | `malibu` (`santafe`, `google,edgetpu-malibu`) | [`malibu_hw_defs.h`](../libfreetpu/src/abi/malibu_hw_defs.h) |
+| **CPU Cluster (7 cores)** | `2x` `0xd8b` @ `2.649 GHz` (`cpu0..1`), `4x` `0xd8b` @ `3.379 GHz` (`cpu2..5`), `1x` `0xd8c` @ `4.109 GHz` (`cpu6`) | Live `cpuinfo_max_freq` + `/proc/cpuinfo` (`CP4A.261205.008.B2`) |
+| **Non-LITTLE Perf Mask** | `0x7C` (CPUs `2..6`), SME2 thread cap `5` | `compute_perf_cpu_mask()` |
+| **CPU Vector / Matrix ISA** | `ARMv9` `SVE2` + `SME` + `SME2` (`smei8i32`, `smef16f32`, `smeb16f32`, `smef32f32`, `smei16i32`, `smebi32i32`, `i8mm`, `bf16`) | Live `/proc/cpuinfo` `Features` |
+| **EdgeTPU Platform Node** | `/sys/devices/platform/sswrp_tpu@36000000/36558000.santafe` | Live `/sys/class/edgetpu/` symlinks |
+| **EdgeTPU MMIO Regions** | `top` `0x36558000+0x3e9000`, `lpcm` `0x36009000+0xd034`, split `kci` (`0x3650c000`), `vii` (`0x3650e000`), `iif` (`0x36510000`) (`0x2000` each) | [`malibu_hw_defs.h`](../libfreetpu/src/abi/malibu_hw_defs.h) |
+| **EdgeTPU IOMMU & VFIO** | `5` host SIDs (`0x00..0x90` subset) + `3` VFIO guest mailboxes; `36-bit` DMA aperture `0x84000000 + 0xf7bf00000` | [`malibu_hw_defs.h`](../libfreetpu/src/abi/malibu_hw_defs.h) |
+| **EdgeTPU SRAM & OPPs** | `4 MiB` shared SRAM residency knee (`768 KiB` conservative narrow floor), `16` OPPs up to `1286.4 MHz` (`1113.6 MHz` sustained sweet spot), `16` VII credits | [`malibu_profile.hpp`](../freetile/include/freetile/malibu_profile.hpp) |
+| **Aurora GXP DSP (`google,gxp-mbu`)** | `2` DSP cores (`0x388a0000+0x240000`, `lpm` `0x38000000+0x40000`), peak `1190.4 MHz`, `3.0 GiB` DMA window (`0x02000000+0xc0000000`) | [`gxp_malibu_uapi.h`](../libfreetpu/src/abi/gxp_malibu_uapi.h) |
+| **HW-IIF Inter-IP Tables** | `iif_wait_table` `0xa1360000+0x20000`, `iif_signal_table` `0xa1380000+0x20000`, `gxp-tpu-mbx-offset` `0x5c000` | [`malibu_hw_defs.h`](../libfreetpu/src/abi/malibu_hw_defs.h) |
+
+---
+
+## 2. Live Kernel Device Nodes & Access Boundary (`CP4A.261205.008.B2`)
+
+Observed on `kodiak` (`Android 17`, Linux `6.12.81-android16-6-gda51e9e59a3c-ab16583845-4k`, `slot=_b`, `ro.boot.flash.locked=0`) from unprivileged `u:r:shell:s0`:
+
+| Node | Mode & Ownership | SELinux Context | Shell Access (`uid=2000`) | Notes |
+| --- | --- | --- | --- | --- |
+| `/dev/gxp` | `0666` (`system:camera`) | `u:object_r:gxp_device:s0` | `open(O_RDWR)` -> `EACCES` (`errno=13`) | Unix `0666` gated by enforcing SELinux `gxp_device` policy |
+| `/dev/edgetpu-soc` | `0660` (`system:system`) | `u:object_r:edgetpu_device:s0` | `open(O_RDWR)` -> `EACCES` (`errno=13`) | Symlinked from `/dev/edgetpu` (`487:1`) |
+| `/dev/edgetpu-limited` | `0660` (`system:system`) | `u:object_r:edgetpu_device:s0` | Not directly openable | Limited interface (`487:2`) |
+| `/dev/santafe` | `0600` (`root:root`) | `u:object_r:device:s0` | `EACCES` (`errno=13`) | Root-only device node (`487:0`) |
+| `/dev/iif` | `0666` (`system:system`) | `u:object_r:iif_device:s0` | `F_OK` (`stat`/`access`) succeeds | Inter-IP fence character device (`488:0`) |
+| `/dev/dma_heap/system` | `0444` (`system:system`) | `u:object_r:dmabuf_system_heap_device:s0` | `open(O_RDONLY)` succeeds | System DMA-BUF allocator (`248:7`) |
+
+- **Phase 1 (unrooted):** `libfreetpu` automatically detects `FREETPU_TARGET_MALIBU` via `/sys/class/edgetpu/` (`36558000.santafe`), probes `/dev/iif` and `/dev/dma_heap/system`, computes `host_perf_cpu_mask = 0x7C` from `cpuinfo_max_freq`, and detects `FREETPU_CAP_CPU_SME2` from `/proc/cpuinfo`.
+- **Phase 2 (gated on root / SELinux / kernel):** Direct ioctl bring-up of `/dev/edgetpu-soc`, `/dev/gxp`, and `.dgc0` execution on `malibu` requires either privileged root/vendor-domain SELinux access or an unlocked kernel/udev profile after taking a verified backup of the active stock slot partitions.
+
+---
+
+## 3. Target Discovery & FreeTile Integration
+
+- **C API:** `freetpu_detect_target()`, `freetpu_target_name()`, and `freetpu_query_device_info(ctx, &info)` in [`libfreetpu/include/freetpu.h`](../libfreetpu/include/freetpu.h) (`FREETPU_HAS_TARGET_INFO=1`).
+- **Environment override:** `FREETPU_TARGET=malibu|buenos_a0` overrides runtime target classification for host testing and A/B validation.
+- **FreeTile IR:** `ChipTarget::MALIBU_A0` in [`tile_ir.hpp`](../freetile/include/freetile/tile_ir.hpp) routes through `LoweringTarget::FREETPU_DGC0_HOOK` and `MemorySpace::SRAM` while preserving Day-1 safe `supports_s4_native=false` and `supports_mosaic=false`.

@@ -40,6 +40,13 @@ target_link_libraries(test_select_tree_lut PRIVATE freetile)
 target_compile_options(test_select_tree_lut PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME freetile_select_tree_lut_tests COMMAND test_select_tree_lut)
 
+add_executable(test_malibu_target
+    tests/test_malibu_target.cpp
+)
+target_link_libraries(test_malibu_target PRIVATE freetile)
+target_compile_options(test_malibu_target PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME freetile_malibu_target_tests COMMAND test_malibu_target)
+
 option(FREETILE_BUILD_BUENOS_PARITY_TEST "Build bit-exact parity test against sibling libfreetpu" ON)
 option(FREETILE_BUILD_DIGITAL_TWIN "Build freetile-twin digital twin library, CLI, and tests" ON)
 

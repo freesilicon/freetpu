@@ -24,6 +24,7 @@ SRCS := \
 	$(THIS_DIR)/src/freetpu_dgc0.cpp \
 	$(THIS_DIR)/src/freetpu_buffer_pool.cpp \
 	$(THIS_DIR)/src/freetpu_worker_pool.cpp \
+	$(THIS_DIR)/src/freetpu_target.cpp \
 	$(THIS_DIR)/src/freetpu_device.cpp \
 	$(THIS_DIR)/src/freetpu_graph.cpp \
 	$(THIS_DIR)/src/freetpu_freetile_bridge.cpp \
@@ -42,6 +43,9 @@ HDRS := \
 	$(ROOT)/freetile/include/freetile/tile_ir.hpp \
 	$(ROOT)/freetile/include/freetile/buenos_emitter.hpp \
 	$(THIS_DIR)/src/abi/litebuf_vii_wire.h \
+	$(THIS_DIR)/src/abi/malibu_hw_defs.h \
+	$(THIS_DIR)/src/abi/gxp_laguna_uapi.h \
+	$(THIS_DIR)/src/abi/gxp_malibu_uapi.h \
 	$(THIS_DIR)/include/freetpu/edgetpu_buenos_uapi.h
 
 HOST_DIR    := $(THIS_DIR)/build/host
@@ -52,20 +56,23 @@ HOST_OBJS    := $(patsubst $(THIS_DIR)/src/%.cpp,$(HOST_DIR)/obj/%.o,$(SRCS)) \
 ANDROID_OBJS := $(patsubst $(THIS_DIR)/src/%.cpp,$(ANDROID_DIR)/obj/%.o,$(SRCS)) \
                 $(patsubst $(ROOT)/freetile/src/%.cpp,$(ANDROID_DIR)/obj/freetile_%.o,$(FREETILE_SRCS))
 
-HOST_LIB         := $(HOST_DIR)/libfreetpu.a
-HOST_TEST        := $(HOST_DIR)/freetpu_host_test
-QUANT_TEST       := $(HOST_DIR)/freetpu_quant_unpack_test
-POOL_GUARDS_TEST := $(HOST_DIR)/freetpu_pool_guards_test
-ANDROID_LIB      := $(ANDROID_DIR)/libfreetpu.a
-ANDROID_TEST     := $(ANDROID_DIR)/freetpu_selftest
+HOST_LIB          := $(HOST_DIR)/libfreetpu.a
+HOST_TEST         := $(HOST_DIR)/freetpu_host_test
+QUANT_TEST        := $(HOST_DIR)/freetpu_quant_unpack_test
+POOL_GUARDS_TEST  := $(HOST_DIR)/freetpu_pool_guards_test
+MALIBU_TEST       := $(HOST_DIR)/freetpu_malibu_test
+ANDROID_LIB       := $(ANDROID_DIR)/libfreetpu.a
+ANDROID_TEST      := $(ANDROID_DIR)/freetpu_selftest
+ANDROID_TPU_PROBE := $(ANDROID_DIR)/tpu_soc_probe
+ANDROID_GXP_PROBE := $(ANDROID_DIR)/gxp_malibu_probe
 
 .PHONY: all host android test verify-header verify-header-host verify-android verify clean
 
 all: host android
 
-host: $(HOST_LIB) $(HOST_TEST) $(QUANT_TEST) $(POOL_GUARDS_TEST)
+host: $(HOST_LIB) $(HOST_TEST) $(QUANT_TEST) $(POOL_GUARDS_TEST) $(MALIBU_TEST)
 
-android: $(ANDROID_LIB) $(ANDROID_TEST)
+android: $(ANDROID_LIB) $(ANDROID_TEST) $(ANDROID_TPU_PROBE) $(ANDROID_GXP_PROBE)
 
 $(HOST_DIR)/obj/%.o: $(THIS_DIR)/src/%.cpp $(HDRS)
 	@mkdir -p $(dir $@)
@@ -91,6 +98,10 @@ $(POOL_GUARDS_TEST): $(THIS_DIR)/tests/freetpu_pool_guards_test.cpp $(HOST_LIB) 
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(HOST_CXXFLAGS) $< $(HOST_LIB) -o $@ $(HOST_LDFLAGS)
 
+$(MALIBU_TEST): $(THIS_DIR)/tests/freetpu_malibu_test.cpp $(HOST_LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $< $(HOST_LIB) -o $@ $(HOST_LDFLAGS)
+
 $(ANDROID_DIR)/obj/%.o: $(THIS_DIR)/src/%.cpp $(HDRS)
 	@mkdir -p $(dir $@)
 	$(ANDROID_CXX) $(ANDROID_CXXFLAGS) -c $< -o $@
@@ -107,10 +118,19 @@ $(ANDROID_TEST): $(THIS_DIR)/tests/freetpu_selftest.cpp $(ANDROID_LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(ANDROID_CXX) $(ANDROID_CXXFLAGS) $< $(ANDROID_LIB) -o $@ $(ANDROID_LDFLAGS)
 
-test: $(HOST_TEST) $(QUANT_TEST) $(POOL_GUARDS_TEST)
+$(ANDROID_TPU_PROBE): $(THIS_DIR)/tests/tpu_soc_probe.cpp $(ANDROID_LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(ANDROID_CXX) $(ANDROID_CXXFLAGS) $< $(ANDROID_LIB) -o $@ $(ANDROID_LDFLAGS)
+
+$(ANDROID_GXP_PROBE): $(THIS_DIR)/tests/gxp_malibu_probe.cpp $(ANDROID_LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(ANDROID_CXX) $(ANDROID_CXXFLAGS) $< $(ANDROID_LIB) -o $@ $(ANDROID_LDFLAGS)
+
+test: $(HOST_TEST) $(QUANT_TEST) $(POOL_GUARDS_TEST) $(MALIBU_TEST)
 	$(HOST_TEST)
 	$(QUANT_TEST)
 	$(POOL_GUARDS_TEST)
+	$(MALIBU_TEST)
 
 verify-header-host: $(THIS_DIR)/include/freetpu.h
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror $<
@@ -119,12 +139,16 @@ verify-header-host: $(THIS_DIR)/include/freetpu.h
 verify-header: $(THIS_DIR)/include/freetpu.h verify-header-host
 	$(ANDROID_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror $<
 	$(ANDROID_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror $<
+	$(ANDROID_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/src/abi $(THIS_DIR)/src/abi/gxp_malibu_uapi.h
+	$(ANDROID_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/src/abi $(THIS_DIR)/src/abi/gxp_malibu_uapi.h
 
-verify-android: $(ANDROID_TEST) $(ANDROID_LIB)
-	file $(ANDROID_TEST)
-	$(READELF) -d $(ANDROID_TEST)
-	! $(READELF) -d $(ANDROID_TEST) | grep -iE 'lib(log|tachyon|edgetpu|darwinn|gxp|tflite|tensorflow)|/vendor/'
-	! $(NM) -u $(ANDROID_TEST) | grep -E '\bdlopen\b|\bdlsym\b|\bdlclose\b|\bdlerror\b'
+verify-android: $(ANDROID_TEST) $(ANDROID_TPU_PROBE) $(ANDROID_GXP_PROBE) $(ANDROID_LIB)
+	for bin in $(ANDROID_TEST) $(ANDROID_TPU_PROBE) $(ANDROID_GXP_PROBE); do \
+		file "$$bin"; \
+		$(READELF) -d "$$bin"; \
+		! $(READELF) -d "$$bin" | grep -iE 'lib(log|tachyon|edgetpu|darwinn|gxp|tflite|tensorflow)|/vendor/'; \
+		! $(NM) -u "$$bin" | grep -E '\bdlopen\b|\bdlsym\b|\bdlclose\b|\bdlerror\b'; \
+	done
 
 verify: verify-header test verify-android
 

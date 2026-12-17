@@ -334,6 +334,23 @@ bool run_libfreetpu_gemm(const char* dev_path,
     return false;
   }
 
+  freetpu_device_info_t info {};
+  info.struct_size = sizeof(info);
+  if (freetpu_query_device_info(ctx, &info) == FREETPU_OK) {
+    std::printf("target_info: target=%s codename=%s caps=0x%x sram=%llu tpu_max=%uMHz "
+                "gxp_cores=%u gxp_iface=%u.%u perf_mask=0x%x sme_cap=%u\n",
+                info.target_name,
+                info.tpu_codename,
+                static_cast<unsigned>(info.caps_flags),
+                static_cast<unsigned long long>(info.sram_budget_bytes),
+                static_cast<unsigned>(info.tpu_max_freq_mhz),
+                static_cast<unsigned>(info.gxp_core_count),
+                static_cast<unsigned>(info.gxp_iface_major),
+                static_cast<unsigned>(info.gxp_iface_minor),
+                static_cast<unsigned>(info.host_perf_cpu_mask),
+                static_cast<unsigned>(info.host_sme_thread_cap));
+  }
+
   std::printf("gemm_probe: PASS shape=1x64x64 mock=%d credits=%u buf_iova=0x%llx "
               "emitter=%s freetile=%d flags=0x%x hw_us=%llu wall_us=%llu worst_err=%lld\n",
               freetpu_context_is_mock(ctx),
