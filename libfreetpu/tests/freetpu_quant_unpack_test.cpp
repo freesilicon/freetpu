@@ -1024,6 +1024,157 @@ void test_swiglu_modern_quants() {
   std::printf("[PASS] test_swiglu_modern_quants (7/7 cases < 1e-3 NMSE)\n");
 }
 
+void test_guard_and_edge_regressions() {
+  auto f32_bits = [](float x) -> uint32_t {
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &x, sizeof(bits));
+    return bits;
+  };
+  auto ref_f16_exact = [](uint16_t h) -> float {
+    const bool sign = (h & 0x8000u) != 0u;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    if (exp == 0u) {
+      if (mant == 0u) return sign ? -0.0f : 0.0f;
+      const float v = std::ldexp(static_cast<float>(mant), -24);
+      return sign ? -v : v;
+    }
+    const float v = std::ldexp(static_cast<float>(1024u + mant), static_cast<int>(exp) - 25);
+    return sign ? -v : v;
+  };
+
+  // 1. Packed weight byte-count overflow & pack_weights_int8 overflow guard.
+  CHECK(freetpu_gemm_packed_weight_bytes(0u, 8u) == 0u);
+  CHECK(freetpu_gemm_packed_weight_bytes(4u, 0u) == 0u);
+  CHECK(freetpu_gemm_packed_weight_bytes(0xFFFFFFFDu, 8u) == 0u);
+  CHECK(freetpu_gemm_packed_weight_bytes(8u, 0xFFFFFFF9u) == 0u);
+  CHECK(freetpu_gemm_packed_weight_bytes(0xFFFFFFFFu, 0xFFFFFFFFu) == 0u);
+
+  int8_t w_dummy[64]{};
+  uint8_t out_dummy[128]{};
+  const size_t need_4_8 = freetpu_gemm_packed_weight_bytes(4u, 8u);
+  CHECK(need_4_8 == 64u);
+  CHECK(freetpu_gemm_pack_weights_int8(w_dummy, nullptr, 4u, 8u, out_dummy, need_4_8 - 1u) == FREETPU_ERR_OVERFLOW);
+  CHECK(freetpu_gemm_pack_weights_int8(w_dummy, nullptr, 0xFFFFFFFDu, 8u, out_dummy, sizeof(out_dummy)) == FREETPU_ERR_OVERFLOW);
+  CHECK(freetpu_gemm_pack_weights_int8(w_dummy, nullptr, 8u, 0xFFFFFFF9u, out_dummy, sizeof(out_dummy)) == FREETPU_ERR_OVERFLOW);
+
+  // 2. Out-of-range slice bounds guards (k0 >= k_dim, tk > k_dim - k0, and wrap-around k0 + tk).
+  {
+    const auto q8_one = make_random_quant_matrix(FREETPU_QUANT_Q8_0, 1u, 32u, 6801u);
+    CHECK(ob::quant::row_max_abs_f32(FREETPU_QUANT_Q8_0, q8_one.data(), 32u, 0u, 0u, 32u) > 0.0f);
+    std::vector<float> sentinel(32u, 42.0f);
+    const uint32_t bad_slices[][2] = {{32u, 1u}, {64u, 1u}, {20u, 16u}, {16u, 0xFFFFFFF8u}};
+    for (const auto& bs : bad_slices) {
+      ob::quant::dequant_row_slice_f32(FREETPU_QUANT_Q8_0, q8_one.data(), 32u, 0u, bs[0], bs[1], sentinel.data());
+      for (float v : sentinel) CHECK(v == 42.0f);
+      CHECK(ob::quant::row_max_abs_f32(FREETPU_QUANT_Q8_0, q8_one.data(), 32u, 0u, bs[0], bs[1]) == 0.0f);
+    }
+  }
+
+  // 3. Invalid activation enum rejected fail-closed before touching job[0] outputs or cache.
+  freetpu_config_t cfg = freetpu_config_default();
+  cfg.mock_mode = 1;
+  freetpu_context_t* ctx = nullptr;
+  CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK);
+  {
+    const auto q8_ok = make_random_quant_matrix(FREETPU_QUANT_Q8_0, 8u, 64u, 6802u);
+    std::vector<float> a_ok(64u, 1.0f);
+    std::vector<float> c_sentinel(8u, 777.0f);
+    freetpu_gemm_f32_quant_job_t good_job{};
+    good_job.b_nk = q8_ok.data();
+    good_job.c_mn = c_sentinel.data();
+    good_job.n_dim = 8u;
+    good_job.activation = FREETPU_ACT_NONE;
+    freetpu_gemm_f32_quant_job_set_type(&good_job, FREETPU_QUANT_Q8_0);
+
+    for (uint32_t bad_act : {2u, 6u, 99u}) {
+      freetpu_gemm_f32_quant_job_t pair[2] = {good_job, good_job};
+      pair[1].activation = bad_act;
+      CHECK(freetpu_gemm_matmul_f32_quant_batch(ctx, a_ok.data(), 1u, 64u, pair, 2u, nullptr) == FREETPU_ERR_INVALID_ARG);
+      for (float v : c_sentinel) CHECK(v == 777.0f);
+      CHECK(freetpu_gemm_prepack_quant_batch(ctx, 1u, 64u, pair, 2u, nullptr) == FREETPU_ERR_INVALID_ARG);
+    }
+  }
+
+  // 4. Special FP16 scales (+0, -0, subnormals, min normal, -1, +1, max finite 65504.0) for Q8_0 / Q4_0.
+  const uint16_t special_scales[] = {
+      0x0000u, 0x8000u, 0x0001u, 0x03FFu, 0x0400u, 0xBC00u, 0x3C00u, 0x7BFFu
+  };
+  for (uint16_t dh : special_scales) {
+    const float d = ref_f16_exact(dh);
+    freetpu_block_q8_0_t q8{};
+    std::memcpy(&q8.d, &dh, 2u);
+    for (uint32_t j = 0u; j < 32u; ++j) {
+      q8.qs[j] = (j == 0u) ? static_cast<int8_t>(-128)
+                           : ((j == 31u) ? static_cast<int8_t>(127) : static_cast<int8_t>(static_cast<int>(j) - 16));
+    }
+    std::vector<float> f_fast(32u), f_scal(32u);
+    CHECK(freetpu_quant_dequantize_row_f32(FREETPU_QUANT_Q8_0, &q8, 32u, f_fast.data()) == FREETPU_OK);
+    ob::quant::dequant_row_scalar_f32(FREETPU_QUANT_Q8_0, &q8, 32u, f_scal.data());
+    for (uint32_t j = 0u; j < 32u; ++j) {
+      const float exp = d * static_cast<float>(q8.qs[j]);
+      CHECK(f32_bits(f_fast[j]) == f32_bits(exp));
+      CHECK(f32_bits(f_scal[j]) == f32_bits(exp));
+    }
+
+    freetpu_block_q4_0_t q4{};
+    std::memcpy(&q4.d, &dh, 2u);
+    for (uint32_t j = 0u; j < 16u; ++j) {
+      q4.qs[j] = static_cast<uint8_t>((j & 0x0Fu) | (((15u - j) & 0x0Fu) << 4));
+    }
+    CHECK(freetpu_quant_dequantize_row_f32(FREETPU_QUANT_Q4_0, &q4, 32u, f_fast.data()) == FREETPU_OK);
+    ob::quant::dequant_row_scalar_f32(FREETPU_QUANT_Q4_0, &q4, 32u, f_scal.data());
+    for (uint32_t j = 0u; j < 16u; ++j) {
+      const float exp_lo = d * static_cast<float>(static_cast<int>(q4.qs[j] & 0x0Fu) - 8);
+      const float exp_hi = d * static_cast<float>(static_cast<int>(q4.qs[j] >> 4) - 8);
+      CHECK(f32_bits(f_fast[j]) == f32_bits(exp_lo));
+      CHECK(f32_bits(f_scal[j]) == f32_bits(exp_lo));
+      CHECK(f32_bits(f_fast[j + 16u]) == f32_bits(exp_hi));
+      CHECK(f32_bits(f_scal[j + 16u]) == f32_bits(exp_hi));
+    }
+  }
+
+  // 5. Misaligned Q8_0 / Q4_0 buffer offsets (+1, +3, +5, +7) across unpack/slice/column/requant.
+  constexpr uint32_t kN = 7u, kK = 96u;
+  for (freetpu_quant_type_t qt : {FREETPU_QUANT_Q8_0, FREETPU_QUANT_Q4_0}) {
+    const auto src = make_random_quant_matrix(qt, kN, kK, qt == FREETPU_QUANT_Q8_0 ? 6803u : 6804u);
+    std::vector<float> ref_row(kK, 0.0f);
+    CHECK(freetpu_quant_dequantize_row_f32(qt, src.data(), kK, ref_row.data()) == FREETPU_OK);
+    std::vector<int8_t> bq_al(static_cast<size_t>(kN) * 64u, 0x7F);
+    std::vector<float> sb_al(kN, 0.0f);
+    ob::quant::requant_rows(qt, src.data(), kK, 0u, kN, 32u, 32u, 64u, bq_al.data(), sb_al.data(), nullptr, nullptr);
+
+    for (uint32_t off : {1u, 3u, 5u, 7u}) {
+      std::vector<uint8_t> backing(src.size() + 16u, 0xCCu);
+      uint8_t* ptr = backing.data() + off;
+      std::memcpy(ptr, src.data(), src.size());
+
+      std::vector<float> got_row(kK, 0.0f), got_slice(40u, 0.0f);
+      CHECK(freetpu_quant_dequantize_row_f32(qt, ptr, kK, got_row.data()) == FREETPU_OK);
+      for (uint32_t k = 0u; k < kK; ++k) CHECK(f32_bits(got_row[k]) == f32_bits(ref_row[k]));
+
+      ob::quant::dequant_row_slice_f32(qt, ptr, kK, 0u, 20u, 40u, got_slice.data());
+      for (uint32_t k = 0u; k < 40u; ++k) CHECK(f32_bits(got_slice[k]) == f32_bits(ref_row[20u + k]));
+
+      std::vector<float> col_al(kN, 0.0f), col_un(kN, 0.0f);
+      for (uint32_t col_k : {0u, 15u, 31u, 32u, 95u}) {
+        ob::quant::extract_column_f32(qt, src.data(), kK, 0u, kN, col_k, col_al.data());
+        ob::quant::extract_column_f32(qt, ptr, kK, 0u, kN, col_k, col_un.data());
+        for (uint32_t r = 0u; r < kN; ++r) CHECK(f32_bits(col_al[r]) == f32_bits(col_un[r]));
+      }
+
+      std::vector<int8_t> bq_un(static_cast<size_t>(kN) * 64u, 0x7F);
+      std::vector<float> sb_un(kN, 0.0f);
+      ob::quant::requant_rows(qt, ptr, kK, 0u, kN, 32u, 32u, 64u, bq_un.data(), sb_un.data(), nullptr, nullptr);
+      CHECK(bq_al == bq_un && sb_al == sb_un);
+      CHECK(backing[off - 1u] == 0xCCu && backing[off + src.size()] == 0xCCu);
+    }
+  }
+
+  freetpu_context_destroy(ctx);
+  std::printf("[PASS] test_guard_and_edge_regressions\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1032,6 +1183,7 @@ int main() {
   test_q4_k_algebraic_dmin_centering();
   test_gemm_cache_ext2_w8a8_and_w8a16_accuracy();
   test_swiglu_modern_quants();
+  test_guard_and_edge_regressions();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);
