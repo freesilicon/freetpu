@@ -854,6 +854,69 @@ bool test_small_dequantize_stays_delegated() {
     return true;
 }
 
+bool test_all_cpu_graph_post_cut_overflow_and_sha_guards() {
+    auto small_i8 = freetpu::TensorSpec::make({1U, 64U, 8U}, FTPU_DTYPE_INT8);
+    auto huge_fp32 = freetpu::TensorSpec::make({1U, 19206U, 90U}, FTPU_DTYPE_FP32);
+
+    // 1. All-CPU graph must report empty [0..0) EdgeTPU prefix and tail_start_op == 0.
+    std::vector<freetpu::OpSpec> all_cpu = {
+        freetpu::OpSpec{0U, FTPU_OP_QUANTIZE, false, {small_i8}, {small_i8}},
+        freetpu::OpSpec{1U, FTPU_OP_DETECTION_POSTPROCESS, false, {small_i8}, {small_i8}},
+    };
+    freetpu::SramPartitioner sme2_part(FTPU_DEFAULT_SRAM_BUDGET_BYTES, true);
+    auto cpu_res = sme2_part.partition(all_cpu);
+    CHECK(cpu_res.ok());
+    CHECK(cpu_res.plan.total_ops == 2U);
+    CHECK(cpu_res.plan.edgetpu_start_op == 0U);
+    CHECK(cpu_res.plan.edgetpu_end_op_exclusive == 0U);
+    CHECK(cpu_res.plan.delegated_op_count == 0U);
+    CHECK(cpu_res.plan.tail_start_op == 0U);
+    CHECK(cpu_res.plan.trigger_op_index == 0U);
+    CHECK(cpu_res.plan.trigger_op_bytes == 1024ULL);
+    CHECK(cpu_res.plan.peak_delegated_working_set_bytes == 0ULL);
+    CHECK(cpu_res.plan.reason == FTPU_CUT_UNSUPPORTED_OP);
+    CHECK(cpu_res.op_targets[0] == FTPU_TARGET_CPU_SME2);
+    CHECK(cpu_res.op_targets[1] == FTPU_TARGET_CPU_SME2);
+
+    // 2. Leading CPU op followed by oversize TPU op keeps tail_start_op == 1 and delegated == 0.
+    std::vector<freetpu::OpSpec> lead_cpu_then_big = {
+        freetpu::OpSpec{0U, FTPU_OP_QUANTIZE, false, {small_i8}, {small_i8}},
+        freetpu::OpSpec{1U, FTPU_OP_DEQUANTIZE, true, {small_i8}, {huge_fp32}},
+    };
+    auto big_res = sme2_part.partition(lead_cpu_then_big);
+    CHECK(big_res.ok());
+    CHECK(big_res.plan.delegated_op_count == 0U);
+    CHECK(big_res.plan.tail_start_op == 1U);
+    CHECK(big_res.plan.trigger_op_index == 1U);
+    CHECK(big_res.plan.reason == FTPU_CUT_SRAM_EXCEEDED);
+    CHECK(big_res.op_targets[0] == FTPU_TARGET_CPU_SME2);
+    CHECK(big_res.op_targets[1] == FTPU_TARGET_CPU_SME2);
+
+    // 3. Overflow after a cut point must still fail closed.
+    auto ov_tensor = freetpu::TensorSpec::make({UINT64_MAX / 2ULL + 1ULL, 2ULL}, FTPU_DTYPE_INT8);
+    std::vector<freetpu::OpSpec> post_cut_ov = {
+        freetpu::OpSpec{0U, FTPU_OP_GENERIC, true, {small_i8}, {huge_fp32}},
+        freetpu::OpSpec{1U, FTPU_OP_GENERIC, true, {ov_tensor}, {small_i8}},
+    };
+    CHECK(sme2_part.partition(post_cut_ov).status == FTPU_SRAM_ERR_OVERFLOW);
+
+    // 4. Empty graph returns clean zeroed plan.
+    auto empty_res = sme2_part.partition(std::vector<freetpu::OpSpec>{});
+    CHECK(empty_res.ok());
+    CHECK(empty_res.plan.total_ops == 0U);
+    CHECK(empty_res.plan.reason == FTPU_CUT_NONE);
+
+    // 5. Corrupted sha256 buf_len >= 64 must not write out of bounds.
+    ftpu_sha256_ctx_t bad_ctx{};
+    bad_ctx.buf_len = 64U;
+    uint8_t out_dig[FTPU_SHA256_DIGEST_SIZE]{};
+    const uint8_t msg[4] = {1U, 2U, 3U, 4U};
+    ftpu_sha256_update(&bad_ctx, msg, sizeof(msg));
+    ftpu_sha256_final(&bad_ctx, out_dig);
+    CHECK(bad_ctx.buf_len == 64U);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -865,6 +928,7 @@ int main() {
     RUN_TEST(test_sram_budget_boundaries);
     RUN_TEST(test_efficientdet_tail_cascade_cut_and_routing);
     RUN_TEST(test_small_dequantize_stays_delegated);
+    RUN_TEST(test_all_cpu_graph_post_cut_overflow_and_sha_guards);
 
     std::printf("Summary: %d/%d tests passed\n",
                 g_tests_run - g_tests_failed, g_tests_run);

@@ -419,7 +419,37 @@ void test_dgc0_wire_integrity() {
                    "deterministic bit-identical verdict metrics across runs");
     }
 
-    std::printf("[PASS] test_dgc0_wire_integrity (valid + SHA-256 + magic/trunc/root/SRAM faults + determinism)\n");
+    // 8. Invalid workload enum fails cleanly with valid bounded reward
+    {
+        ft_twin_request_t bad_req = ft_twin_request_default();
+        bad_req.workload = static_cast<ft_twin_workload_t>(99);
+        ft_twin_result_t res{};
+        CHECK_TRUE(ft_twin_eval(&bad_req, &res) == FT_TWIN_OK, "invalid workload eval returns OK status");
+        CHECK_TRUE(res.pass == 0 && res.has_fault &&
+                       std::strstr(res.fault_reason, "INVALID_WORKLOAD") != nullptr,
+                   "invalid workload sets INVALID_WORKLOAD fault");
+        check_common_schema_fields(res, serialize_json(res));
+    }
+
+    // 9. Explicit double_buffered=1 auto-tiling picks SRAM-feasible bn/bk
+    {
+        ft_twin_request_t db_req = ft_twin_request_default();
+        db_req.target = FT_TWIN_TARGET_MALIBU;
+        db_req.workload = FT_TWIN_WORKLOAD_GEMM;
+        db_req.m = 64u;
+        db_req.k = 512u;
+        db_req.n = 512u;
+        db_req.act_dtype = FT_TWIN_DTYPE_FP32;
+        db_req.out_dtype = FT_TWIN_DTYPE_FP32;
+        db_req.double_buffered = 1;
+        ft_twin_result_t res{};
+        CHECK_TRUE(ft_twin_eval(&db_req, &res) == FT_TWIN_OK, "double_buffered GEMM eval ok");
+        CHECK_TRUE(res.pass == 1 && res.sram_bytes <= res.sram_limit_bytes,
+                   "explicit double_buffered=1 auto-tiles within 768 KiB SRAM");
+        check_common_schema_fields(res, serialize_json(res));
+    }
+
+    std::printf("[PASS] test_dgc0_wire_integrity (valid + SHA-256 + magic/trunc/root/SRAM/enum faults + determinism)\n");
 }
 
 void test_throughput_over_1000_per_min(ft_twin_session_t* s) {
