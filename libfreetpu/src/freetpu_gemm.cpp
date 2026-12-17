@@ -6643,8 +6643,10 @@ freetpu_status_t freetpu_gemm_matmul_f32_w8a16_tile(freetpu_context_t* ctx,
       out_stats->tiles_dispatched = 0u;
       out_stats->cache_hits = 0u;
       out_stats->flags = static_cast<uint16_t>(
-          FREETPU_STAT_FLAG_CPU_FALLBACK |
-          ((!hw_transport && ctx->mock_mode) ? FREETPU_STAT_FLAG_MOCK : 0u));
+          static_cast<uint32_t>(FREETPU_STAT_FLAG_CPU_FALLBACK) |
+          ((!hw_transport && ctx->mock_mode)
+               ? static_cast<uint32_t>(FREETPU_STAT_FLAG_MOCK)
+               : 0u));
     }
     return FREETPU_OK;
   }
