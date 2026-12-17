@@ -929,7 +929,7 @@ freetpu_status_t device_submit_execute_async(freetpu_context* ctx,
   slot->graph_entry = entry;
   slot->submit_time_ns = now_ns;
   slot->complete_time_ns = 0;
-  slot->hw_execution_us = ctx->mock_mode ? 380u : 0u;
+  slot->hw_execution_us = use_transport ? 0u : 380u;
   slot->vii_resp_code = 0;
   slot->error_status = FREETPU_OK;
   slot->error_msg.clear();
@@ -945,6 +945,7 @@ freetpu_status_t device_wait_handle_until(freetpu_context* ctx,
                                      freetpu_exec_handle_t handle,
                                      uint64_t deadline_ns,
                                      freetpu_invoke_stats_t* out_stats) {
+  if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
   if (!ctx || handle == 0u) return FREETPU_ERR_INVALID_ARG;
 
   const bool use_transport = use_transport_path(ctx);
@@ -1051,8 +1052,10 @@ freetpu_status_t device_wait_handle_until(freetpu_context* ctx,
     }
 
     // Harvest slot & release credit
+    result = (slot->state == CreditSlot::COMPLETED) ? FREETPU_OK : slot->error_status;
+    const bool completed_ok = (result == FREETPU_OK);
     completed_entry = slot->graph_entry;
-    stats.hw_execution_us = slot->hw_execution_us;
+    stats.hw_execution_us = completed_ok ? slot->hw_execution_us : 0u;
     uint64_t dt_ns = (slot->complete_time_ns >= slot->submit_time_ns)
                          ? (slot->complete_time_ns - slot->submit_time_ns)
                          : 0u;
@@ -1060,10 +1063,11 @@ freetpu_status_t device_wait_handle_until(freetpu_context* ctx,
     stats.seq = slot->seq;
     stats.model_handle = completed_entry ? completed_entry->model_handle : 0u;
     stats.vii_resp_code = slot->vii_resp_code;
-    stats.flags = ctx->mock_mode ? static_cast<uint16_t>(FREETPU_STAT_FLAG_MOCK) : static_cast<uint16_t>(0u);
-    stats.tiles_dispatched = 1u;
+    stats.flags = (!use_transport && ctx->mock_mode)
+                      ? static_cast<uint16_t>(FREETPU_STAT_FLAG_MOCK)
+                      : static_cast<uint16_t>(0u);
+    stats.tiles_dispatched = completed_ok ? 1u : 0u;
 
-    result = (slot->state == CreditSlot::COMPLETED) ? FREETPU_OK : slot->error_status;
     if (result != FREETPU_OK && !slot->error_msg.empty()) {
       set_last_error(ctx, slot->error_msg);
     }
@@ -1103,6 +1107,7 @@ freetpu_status_t device_wait_handle(freetpu_context* ctx,
                                freetpu_exec_handle_t handle,
                                uint32_t timeout_ms,
                                freetpu_invoke_stats_t* out_stats) {
+  if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
   if (!ctx || handle == 0u) return FREETPU_ERR_INVALID_ARG;
   const uint32_t wait_ms = (timeout_ms > 0u) ? timeout_ms : ctx->cfg.timeout_ms;
   const uint64_t deadline_ns =
@@ -1115,6 +1120,7 @@ bool device_try_wait_handle(freetpu_context* ctx,
                             freetpu_status_t* out_status,
                             freetpu_invoke_stats_t* out_stats) {
   if (!ctx || handle == 0u) {
+    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
     if (out_status) *out_status = FREETPU_ERR_INVALID_ARG;
     return true;
   }
@@ -1138,6 +1144,7 @@ bool device_try_wait_handle(freetpu_context* ctx,
     }
     if (!slot) {
       set_last_error(ctx, "Unknown or already-completed freetpu_exec_handle_t");
+      if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
       if (out_status) *out_status = FREETPU_ERR_NOT_FOUND;
       return true;
     }
@@ -1177,8 +1184,10 @@ bool device_try_wait_handle(freetpu_context* ctx,
       }
     }
 
+    result = (slot->state == CreditSlot::COMPLETED) ? FREETPU_OK : slot->error_status;
+    const bool completed_ok = (result == FREETPU_OK);
     completed_entry = slot->graph_entry;
-    stats.hw_execution_us = slot->hw_execution_us;
+    stats.hw_execution_us = completed_ok ? slot->hw_execution_us : 0u;
     uint64_t dt_ns = (slot->complete_time_ns >= slot->submit_time_ns)
                          ? (slot->complete_time_ns - slot->submit_time_ns)
                          : 0u;
@@ -1186,10 +1195,11 @@ bool device_try_wait_handle(freetpu_context* ctx,
     stats.seq = slot->seq;
     stats.model_handle = completed_entry ? completed_entry->model_handle : 0u;
     stats.vii_resp_code = slot->vii_resp_code;
-    stats.flags = ctx->mock_mode ? static_cast<uint16_t>(FREETPU_STAT_FLAG_MOCK) : static_cast<uint16_t>(0u);
-    stats.tiles_dispatched = 1u;
+    stats.flags = (!use_transport && ctx->mock_mode)
+                      ? static_cast<uint16_t>(FREETPU_STAT_FLAG_MOCK)
+                      : static_cast<uint16_t>(0u);
+    stats.tiles_dispatched = completed_ok ? 1u : 0u;
 
-    result = (slot->state == CreditSlot::COMPLETED) ? FREETPU_OK : slot->error_status;
     if (result != FREETPU_OK && !slot->error_msg.empty()) {
       set_last_error(ctx, slot->error_msg);
     }
