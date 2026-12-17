@@ -11,6 +11,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <list>
+#include <map>
 #include <mutex>
 #include <pthread.h>
 #include <string>
@@ -207,6 +208,13 @@ struct PooledSlab {
   uint32_t map_flags = 0;
   uint32_t die_index = 0xffffffffu;
   bool iova_mapped = false;
+};
+
+struct PoolEntry {
+  PooledSlab slab{};
+  PoolEntry* prev = nullptr;
+  PoolEntry* next = nullptr;
+  std::multimap<size_t, PoolEntry*>::iterator bucket_it{};
 };
 
 struct ExternalDmabufMap {
@@ -823,9 +831,11 @@ struct freetpu_context {
   size_t pool_current_count = 0;
   uint64_t pool_hits = 0;
   uint64_t pool_misses = 0;
-  // Ordered LRU of free slabs + bucket index by alloc_size
-  std::list<ob::PooledSlab> pool_lru;
-  std::unordered_map<size_t, std::vector<std::list<ob::PooledSlab>::iterator>> pool_buckets;
+  // Intrusive LRU of free slabs + size-ordered index by alloc_size (O(1) evict, O(log N) best-fit)
+  ob::PoolEntry* pool_lru_head = nullptr;
+  ob::PoolEntry* pool_lru_tail = nullptr;
+  ob::PoolEntry* pool_free_entries = nullptr;
+  std::multimap<size_t, ob::PoolEntry*> pool_buckets;
   // External DMA-BUFs mapped into ctx->tpu_fd's grouped IOMMU domain via freetpu_dmabuf_map
   std::unordered_map<uint64_t, ob::ExternalDmabufMap> ext_dmabuf_maps;
 

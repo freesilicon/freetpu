@@ -379,8 +379,8 @@ bool graph_cache_lookup_u64(freetpu_context* ctx, uint64_t cache_key, freetpu_gr
   freetpu_graph* handle = new (std::nothrow) freetpu_graph();
   if (!handle) {
     std::lock_guard<std::mutex> lk(ctx->cache_mu);
-    entry->ref_count -= 1u;
     ctx->cache_hits -= 1u;
+    graph_entry_unref_locked(ctx, entry);
     return false;
   }
   handle->entry = entry;
@@ -433,6 +433,11 @@ freetpu_status_t graph_register_dgc0_internal(freetpu_context* ctx,
     key.u64_key = cache_key;
   } else {
     if (!dgc0_bytes || dgc0_size == 0u) return FREETPU_ERR_INVALID_ARG;
+    const uint8_t* hdr = static_cast<const uint8_t*>(dgc0_bytes);
+    if (dgc0_size < 16u || std::memcmp(hdr + 4, "DGC0", 4) != 0) {
+      set_last_error(ctx, "Buffer is not a valid DGC0 container");
+      return FREETPU_ERR_BAD_DGC0;
+    }
     key.is_u64 = false;
     sha256_compute(dgc0_bytes, dgc0_size, key.sha256.bytes.data());
   }
@@ -442,7 +447,9 @@ freetpu_status_t graph_register_dgc0_internal(freetpu_context* ctx,
     auto it = ctx->cache_map.find(key);
     if (it != ctx->cache_map.end()) {
       CachedGraph* entry = it->second;
-      ctx->cache_lru.splice(ctx->cache_lru.begin(), ctx->cache_lru, entry->lru_it);
+      if (entry->lru_it != ctx->cache_lru.begin()) {
+        ctx->cache_lru.splice(ctx->cache_lru.begin(), ctx->cache_lru, entry->lru_it);
+      }
       entry->ref_count += 1u;
       ctx->cache_hits += 1u;
       *out_entry = entry;
@@ -548,6 +555,12 @@ freetpu_status_t freetpu_graph_register_dgc0_file(freetpu_context_t* ctx,
   if (!ctx || !path || !path[0] || !out_graph) return FREETPU_ERR_INVALID_ARG;
   *out_graph = nullptr;
 
+  // Fast path: when caller supplies an explicit cache_key, satisfy warm hits
+  // directly from the in-memory LRU cache without touching the filesystem.
+  if (cache_key != 0u && ob::graph_cache_lookup_u64(ctx, cache_key, out_graph)) {
+    return FREETPU_OK;
+  }
+
   int fd = ::open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
     ob::set_last_error(ctx, std::string("open(") + path + ") failed errno=" +
@@ -555,13 +568,20 @@ freetpu_status_t freetpu_graph_register_dgc0_file(freetpu_context_t* ctx,
     return FREETPU_ERR_IO;
   }
   struct stat st {};
-  if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+  constexpr uint64_t kMaxDgc0FileBytes = 512ULL * 1024ULL * 1024ULL;
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
     ::close(fd);
-    ob::set_last_error(ctx, std::string("fstat(") + path + ") failed or empty file");
+    ob::set_last_error(ctx, std::string("fstat(") + path + ") failed, non-regular, or empty file");
     return FREETPU_ERR_IO;
   }
+  const uint64_t file_bytes = static_cast<uint64_t>(st.st_size);
+  if (file_bytes > kMaxDgc0FileBytes || file_bytes > static_cast<uint64_t>(SIZE_MAX)) {
+    ::close(fd);
+    ob::set_last_error(ctx, std::string("DGC0 file exceeds maximum size: ") + path);
+    return FREETPU_ERR_OVERFLOW;
+  }
 
-  std::vector<uint8_t> blob(static_cast<size_t>(st.st_size));
+  std::vector<uint8_t> blob(static_cast<size_t>(file_bytes));
   size_t got = 0;
   while (got < blob.size()) {
     ssize_t n = ::read(fd, blob.data() + got, blob.size() - got);
@@ -576,6 +596,10 @@ freetpu_status_t freetpu_graph_register_dgc0_file(freetpu_context_t* ctx,
     got += static_cast<size_t>(n);
   }
   ::close(fd);
+  if (got == 0u) {
+    ob::set_last_error(ctx, std::string("read(") + path + ") returned 0 bytes");
+    return FREETPU_ERR_IO;
+  }
   blob.resize(got);
 
   return freetpu_graph_register_dgc0(ctx, blob.data(), blob.size(), cache_key, out_graph);

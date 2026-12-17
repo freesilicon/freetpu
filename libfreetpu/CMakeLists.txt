@@ -196,6 +196,13 @@ if (FREETPU_BUILD_TESTS)
     target_compile_options(freetpu_pool_guards_test PRIVATE ${FREETPU_COMPILE_FLAGS})
     add_test(NAME freetpu_pool_guards_test COMMAND freetpu_pool_guards_test)
 
+    add_executable(freetpu_runtime_conformance_test tests/freetpu_runtime_conformance_test.cpp)
+    target_link_libraries(freetpu_runtime_conformance_test PRIVATE freetpu)
+    target_include_directories(freetpu_runtime_conformance_test PRIVATE ${_freetpu_test_includes})
+    target_compile_features(freetpu_runtime_conformance_test PRIVATE cxx_std_17)
+    target_compile_options(freetpu_runtime_conformance_test PRIVATE ${FREETPU_COMPILE_FLAGS})
+    add_test(NAME freetpu_runtime_conformance_test COMMAND freetpu_runtime_conformance_test)
+
     add_executable(freetpu_kv_breakeven tests/freetpu_kv_breakeven.cpp)
     target_link_libraries(freetpu_kv_breakeven PRIVATE freetpu)
     target_include_directories(freetpu_kv_breakeven PRIVATE ${_freetpu_test_includes})

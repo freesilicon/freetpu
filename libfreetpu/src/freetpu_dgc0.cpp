@@ -1,10 +1,23 @@
 #include "freetpu_internal.h"
 
+#include <climits>
 #include <cstring>
 
 namespace ob {
 
 namespace {
+
+struct FbTable {
+  size_t pos = 0;
+  size_t vtable = 0;
+  uint16_t vsz = 0;
+  uint16_t osz = 0;
+};
+
+struct FbVec {
+  size_t base = 0;
+  uint32_t len = 0;
+};
 
 struct FbView {
   const uint8_t* data = nullptr;
@@ -29,117 +42,106 @@ struct FbView {
     return *target <= size;
   }
 
+  bool read_table(size_t table_pos, FbTable* out) const {
+    int32_t vtoff_rel = 0;
+    if (!read(table_pos, &vtoff_rel)) return false;
+    size_t vtable = 0;
+    if (vtoff_rel >= 0) {
+      const size_t u = static_cast<size_t>(vtoff_rel);
+      if (u > table_pos) return false;
+      vtable = table_pos - u;
+    } else {
+      // Cast via int64_t so INT32_MIN negation never invokes signed overflow.
+      const size_t u = static_cast<size_t>(-static_cast<int64_t>(vtoff_rel));
+      if (u > size - table_pos) return false;
+      vtable = table_pos + u;
+    }
+    uint16_t vsz = 0, osz = 0;
+    if (!read(vtable, &vsz) || !read(vtable + 2u, &osz) ||
+        vsz < 4u || osz < 4u || (vsz & 1u) != 0u ||
+        !in_bounds(vtable, vsz) || !in_bounds(table_pos, osz)) {
+      return false;
+    }
+    out->pos = table_pos;
+    out->vtable = vtable;
+    out->vsz = vsz;
+    out->osz = osz;
+    return true;
+  }
+
   enum class FieldStatus { Absent, Present, Corrupt };
 
-  FieldStatus table_field_status(size_t table_pos,
-                                   uint16_t slot,
-                                   size_t* field_pos,
-                                   size_t field_bytes = 1u) const {
-    int32_t vtoff_rel = 0;
-    if (!read(table_pos, &vtoff_rel)) return FieldStatus::Corrupt;
-    int64_t vtable_s = static_cast<int64_t>(table_pos) - static_cast<int64_t>(vtoff_rel);
-    if (vtable_s < 0) return FieldStatus::Corrupt;
-    size_t vtable = static_cast<size_t>(vtable_s);
-    uint16_t vsz = 0, osz = 0;
-    if (!read(vtable, &vsz) || !read(vtable + 2, &osz) || vsz < 4u || osz < 4u ||
-        (vsz & 1u) != 0u || !in_bounds(vtable, vsz) || !in_bounds(table_pos, osz)) {
-      return FieldStatus::Corrupt;
-    }
-    size_t slot_off = 4u + static_cast<size_t>(slot) * 2u;
-    if (slot_off + 2u > vsz) return FieldStatus::Absent;
+  FieldStatus table_field_status(const FbTable& tbl,
+                                 uint16_t slot,
+                                 size_t* field_pos,
+                                 size_t field_bytes = 1u) const {
+    const size_t slot_off = 4u + static_cast<size_t>(slot) * 2u;
+    if (slot_off + 2u > tbl.vsz) return FieldStatus::Absent;
     uint16_t foff = 0;
-    if (!read(vtable + slot_off, &foff)) return FieldStatus::Corrupt;
-    if (foff == 0) return FieldStatus::Absent;
-    if (foff < 4u || field_bytes > osz || foff > osz - field_bytes) {
+    std::memcpy(&foff, data + tbl.vtable + slot_off, sizeof(foff));
+    if (foff == 0u) return FieldStatus::Absent;
+    if (foff < 4u || field_bytes > tbl.osz || foff > tbl.osz - field_bytes) {
       return FieldStatus::Corrupt;
     }
-    if (field_pos) *field_pos = table_pos + foff;
+    if (field_pos) *field_pos = tbl.pos + foff;
     return FieldStatus::Present;
   }
 
-  bool table_field(size_t table_pos,
-                   uint16_t slot,
-                   size_t* field_pos,
-                   size_t field_bytes = 4u) const {
-    return table_field_status(table_pos, slot, field_pos, field_bytes) == FieldStatus::Present;
-  }
-
   template <typename T>
-  bool read_field_checked(size_t tbl, uint16_t slot, T def, T* out) const {
+  bool read_field_checked(const FbTable& tbl, uint16_t slot, T def, T* out) const {
     size_t fp = 0;
     const FieldStatus st = table_field_status(tbl, slot, &fp, sizeof(T));
     if (st == FieldStatus::Corrupt) return false;
-    *out = def;
-    return st == FieldStatus::Absent || read(fp, out);
+    if (st == FieldStatus::Absent) {
+      *out = def;
+      return true;
+    }
+    std::memcpy(out, data + fp, sizeof(T));
+    return true;
   }
 
-  template <typename T>
-  T read_field(size_t tbl, uint16_t slot, T def) const {
-    T v = def;
-    read_field_checked(tbl, slot, def, &v);
-    return v;
-  }
-
-  uint64_t field_u64(size_t tbl, uint16_t slot, uint64_t def = 0) const {
-    return read_field(tbl, slot, def);
-  }
-
-  uint32_t field_u32(size_t tbl, uint16_t slot, uint32_t def = 0) const {
-    return read_field(tbl, slot, def);
-  }
-
-  int64_t field_i64(size_t tbl, uint16_t slot, int64_t def = 0) const {
-    return read_field(tbl, slot, def);
-  }
-
-  uint8_t field_u8(size_t tbl, uint16_t slot, uint8_t def = 0) const {
-    return read_field(tbl, slot, def);
-  }
-
-  bool byte_vector_field(size_t tbl, uint16_t slot, FbView* sub) const {
+  bool byte_vector_field(const FbTable& tbl, uint16_t slot, FbView* sub) const {
     size_t fp = 0, vp = 0;
-    if (!table_field(tbl, slot, &fp) || !follow_uoffset(fp, &vp)) return false;
+    if (table_field_status(tbl, slot, &fp, 4u) != FieldStatus::Present ||
+        !follow_uoffset(fp, &vp)) {
+      return false;
+    }
     uint32_t len = 0;
-    if (!read(vp, &len) || !in_bounds(vp + 4, len)) return false;
-    sub->data = data + vp + 4;
+    if (!read(vp, &len) || !in_bounds(vp + 4u, len)) return false;
+    sub->data = data + vp + 4u;
     sub->size = len;
     return true;
   }
 
-  bool uoffset_vector_field(size_t tbl, uint16_t slot, std::vector<size_t>* elems) const {
-    elems->clear();
-    size_t fp = 0, vp = 0;
-    if (!table_field(tbl, slot, &fp) || !follow_uoffset(fp, &vp)) return false;
+  FieldStatus uoffset_vector_status(const FbTable& tbl, uint16_t slot, FbVec* vec) const {
+    vec->base = 0;
+    vec->len = 0;
+    size_t fp = 0;
+    const FieldStatus st = table_field_status(tbl, slot, &fp, 4u);
+    if (st != FieldStatus::Present) return st;
+    size_t vp = 0;
     uint32_t len = 0;
-    if (!read(vp, &len) || len > 1000000u ||
-        !in_bounds(vp + 4, static_cast<size_t>(len) * 4u)) {
-      return false;
+    if (!follow_uoffset(fp, &vp) || !read(vp, &len) || len > 1000000u ||
+        !in_bounds(vp + 4u, static_cast<size_t>(len) * 4u)) {
+      return FieldStatus::Corrupt;
     }
-    elems->reserve(len);
-    for (uint32_t i = 0; i < len; ++i) {
-      size_t elem = 0;
-      if (!follow_uoffset(vp + 4u + static_cast<size_t>(i) * 4u, &elem)) return false;
-      elems->push_back(elem);
-    }
-    return true;
+    vec->base = vp + 4u;
+    vec->len = len;
+    return FieldStatus::Present;
   }
 
-  bool i32_vector_field(size_t tbl, uint16_t slot, std::vector<int32_t>* vals) const {
-    vals->clear();
-    size_t fp = 0, vp = 0;
-    if (!table_field(tbl, slot, &fp) || !follow_uoffset(fp, &vp)) return false;
-    uint32_t len = 0;
-    if (!read(vp, &len) || len > 1000000u ||
-        !in_bounds(vp + 4, static_cast<size_t>(len) * 4u)) {
-      return false;
-    }
-    vals->reserve(len);
-    for (uint32_t i = 0; i < len; ++i) {
-      int32_t v = 0;
-      read(vp + 4u + static_cast<size_t>(i) * 4u, &v);
-      vals->push_back(v);
-    }
-    return true;
+  bool uoffset_elem(const FbVec& vec, uint32_t idx, size_t* target) const {
+    return follow_uoffset(vec.base + static_cast<size_t>(idx) * 4u, target);
+  }
+
+  FieldStatus i32_vector_status(const FbTable& tbl, uint16_t slot, FbVec* vec) const {
+    return uoffset_vector_status(tbl, slot, vec);
+  }
+
+  int32_t i32_elem_unchecked(const FbVec& vec, uint32_t idx) const {
+    int32_t v = 0;
+    std::memcpy(&v, data + vec.base + static_cast<size_t>(idx) * 4u, sizeof(v));
+    return v;
   }
 };
 
@@ -162,6 +164,24 @@ size_t darwinn_dtype_bytes(uint8_t dtype) {
   }
 }
 
+void reset_parsed_dgc0(ParsedDgc0* out) {
+  out->input_sizes.clear();
+  out->output_sizes.clear();
+  out->dive_scratch_size = 0;
+  out->compiler_cl = 0;
+  out->dive_heap_size = 0;
+  out->exec_field_29 = 0;
+  out->exec_field_14 = 0;
+  out->cluster_id = LITEBUF_DEFAULT_CLUSTER_ID;
+  out->exec_field_31 = 0;
+  out->exec_field_34 = 0;
+  out->subgraph_flag_18 = 0;
+  out->ext_dive_vm_ir = Dgc0Slice{};
+  out->ext_dive_image = Dgc0Slice{};
+  out->has_params = false;
+  out->ext_params = Dgc0Slice{};
+}
+
 }  // namespace
 
 freetpu_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
@@ -171,187 +191,247 @@ freetpu_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
     return FREETPU_ERR_BAD_DGC0;
   }
 
-  *out = ParsedDgc0{};
+  reset_parsed_dgc0(out);
+  auto fail = [&](freetpu_status_t st, const char* msg) -> freetpu_status_t {
+    reset_parsed_dgc0(out);
+    if (err) *err = msg;
+    return st;
+  };
+
   FbView dgc{data, size};
-  uint32_t dgc_root = 0;
-  if (!dgc.read(0, &dgc_root) || dgc_root >= size) {
-    if (err) *err = "Invalid DGC0 root offset";
-    return FREETPU_ERR_BAD_DGC0;
+  uint32_t dgc_root_pos = 0;
+  FbTable dgc_root{};
+  if (!dgc.read(0, &dgc_root_pos) || !dgc.read_table(dgc_root_pos, &dgc_root)) {
+    return fail(FREETPU_ERR_BAD_DGC0, "Invalid DGC0 root table");
   }
 
-  std::vector<size_t> ext_tables;
-  if (!dgc.uoffset_vector_field(dgc_root, 7, &ext_tables) || ext_tables.size() < 2u) {
-    if (err) *err = "Missing DGC0 external_buffers (< 2 entries)";
-    return FREETPU_ERR_BAD_DGC0;
+  FbVec ext_vec{};
+  if (dgc.uoffset_vector_status(dgc_root, 7u, &ext_vec) != FbView::FieldStatus::Present ||
+      ext_vec.len < 2u) {
+    return fail(FREETPU_ERR_BAD_DGC0, "Missing DGC0 external_buffers (< 2 entries)");
   }
 
-  auto read_ext = [&](size_t idx, Dgc0Slice* s) -> bool {
-    if (!dgc.read_field_checked(ext_tables[idx], 0, uint64_t{0}, &s->offset) ||
-        !dgc.read_field_checked(ext_tables[idx], 1, uint64_t{0}, &s->size)) {
+  auto read_ext = [&](uint32_t idx, Dgc0Slice* s) -> bool {
+    size_t tp = 0;
+    FbTable ext_tbl{};
+    if (!dgc.uoffset_elem(ext_vec, idx, &tp) || !dgc.read_table(tp, &ext_tbl)) {
       return false;
     }
-    return s->size > 0 && s->offset <= size && s->size <= size - s->offset;
+    if (!dgc.read_field_checked(ext_tbl, 0u, uint64_t{0}, &s->offset) ||
+        !dgc.read_field_checked(ext_tbl, 1u, uint64_t{0}, &s->size)) {
+      return false;
+    }
+    return s->size > 0u && s->offset <= size && s->size <= size - s->offset;
   };
-  if (!read_ext(0, &out->ext_dive_vm_ir) || !read_ext(1, &out->ext_dive_image)) {
-    if (err) *err = "Out-of-bounds DGC0 external buffer ext[0]/ext[1]";
-    return FREETPU_ERR_BAD_DGC0;
+  if (!read_ext(0u, &out->ext_dive_vm_ir) || !read_ext(1u, &out->ext_dive_image)) {
+    return fail(FREETPU_ERR_BAD_DGC0, "Out-of-bounds DGC0 external buffer ext[0]/ext[1]");
   }
-  if (ext_tables.size() >= 3u) {
-    if (!read_ext(2, &out->ext_params)) {
-      if (err) *err = "Out-of-bounds DGC0 external buffer ext[2]";
-      return FREETPU_ERR_BAD_DGC0;
+  if (ext_vec.len >= 3u) {
+    if (!read_ext(2u, &out->ext_params)) {
+      return fail(FREETPU_ERR_BAD_DGC0, "Out-of-bounds DGC0 external buffer ext[2]");
     }
     out->has_params = true;
   }
 
   FbView dws{};
-  if (!dgc.byte_vector_field(dgc_root, 0, &dws) || dws.size < 16u ||
+  if (!dgc.byte_vector_field(dgc_root, 0u, &dws) || dws.size < 16u ||
       std::memcmp(dws.data + 4, "DWS0", 4) != 0) {
-    if (err) *err = "Missing or invalid nested Package DWS0 in DGC0 slot 0";
-    return FREETPU_ERR_BAD_DGC0;
+    return fail(FREETPU_ERR_BAD_DGC0, "Missing or invalid nested Package DWS0 in DGC0 slot 0");
   }
 
-  uint32_t pkg_root = 0;
-  if (!dws.read(0, &pkg_root) || pkg_root >= dws.size) {
-    if (err) *err = "Invalid DWS0 root offset";
-    return FREETPU_ERR_BAD_DGC0;
+  uint32_t pkg_root_pos = 0;
+  FbTable pkg_root{};
+  if (!dws.read(0, &pkg_root_pos) || !dws.read_table(pkg_root_pos, &pkg_root)) {
+    return fail(FREETPU_ERR_BAD_DGC0, "Invalid DWS0 root table");
   }
 
-  out->compiler_cl = dws.field_u32(pkg_root, 10, 0);
-  if (out->compiler_cl == 0) {
-    out->compiler_cl = dgc.field_u64(dgc_root, 5, 0);
+  uint32_t pkg_cl = 0u;
+  if (!dws.read_field_checked(pkg_root, 10u, uint32_t{0}, &pkg_cl)) {
+    return fail(FREETPU_ERR_BAD_DGC0, "Corrupt DWS0 compiler_cl field");
   }
-
-  std::vector<size_t> subgraphs;
-  if (!dws.uoffset_vector_field(pkg_root, 3, &subgraphs) || subgraphs.empty()) {
-    if (err) *err = "No SubGraphs in DWS0";
-    return FREETPU_ERR_BAD_DGC0;
-  }
-  size_t sg = subgraphs[0];
-  out->subgraph_flag_18 = dws.field_u8(sg, 18, 0);
-
-  std::vector<size_t> tensors;
-  const FbView::FieldStatus tensors_st = dws.table_field_status(sg, 0, nullptr, 4u);
-  if (tensors_st == FbView::FieldStatus::Corrupt ||
-      (tensors_st == FbView::FieldStatus::Present && !dws.uoffset_vector_field(sg, 0, &tensors))) {
-    out->dive_scratch_size = 0u;
-    if (err) *err = "Corrupt DGC0 SubGraph tensors vector";
-    return FREETPU_ERR_BAD_DGC0;
-  }
-  for (size_t tp : tensors) {
-    uint8_t storage = 0u;
-    if (!dws.read_field_checked(tp, 5, uint8_t{0}, &storage)) {
-      out->dive_scratch_size = 0u;
-      if (err) *err = "Corrupt DGC0 tensor storage field";
-      return FREETPU_ERR_BAD_DGC0;
+  out->compiler_cl = pkg_cl;
+  if (out->compiler_cl == 0u) {
+    uint64_t dgc_cl = 0u;
+    if (!dgc.read_field_checked(dgc_root, 5u, uint64_t{0}, &dgc_cl)) {
+      return fail(FREETPU_ERR_BAD_DGC0, "Corrupt DGC0 compiler_cl field");
     }
-    if (storage == 3u) {  // SCRATCHPAD
-      std::vector<int32_t> dims;
-      const FbView::FieldStatus dims_st = dws.table_field_status(tp, 0, nullptr, 4u);
-      if (dims_st == FbView::FieldStatus::Corrupt ||
-          (dims_st == FbView::FieldStatus::Present && !dws.i32_vector_field(tp, 0, &dims))) {
-        out->dive_scratch_size = 0u;
-        if (err) *err = "Corrupt or oversized DGC0 scratchpad dimensions";
-        return FREETPU_ERR_BAD_DGC0;
+    out->compiler_cl = dgc_cl;
+  }
+
+  FbVec subgraphs{};
+  size_t sg_pos = 0;
+  FbTable sg{};
+  if (dws.uoffset_vector_status(pkg_root, 3u, &subgraphs) != FbView::FieldStatus::Present ||
+      subgraphs.len == 0u || !dws.uoffset_elem(subgraphs, 0u, &sg_pos) ||
+      !dws.read_table(sg_pos, &sg)) {
+    return fail(FREETPU_ERR_BAD_DGC0, "No valid SubGraph[0] in DWS0");
+  }
+  if (!dws.read_field_checked(sg, 18u, uint8_t{0}, &out->subgraph_flag_18)) {
+    return fail(FREETPU_ERR_BAD_DGC0, "Corrupt DWS0 SubGraph flag_18 field");
+  }
+
+  FbVec tensors{};
+  const FbView::FieldStatus tensors_st = dws.uoffset_vector_status(sg, 0u, &tensors);
+  if (tensors_st == FbView::FieldStatus::Corrupt) {
+    return fail(FREETPU_ERR_BAD_DGC0, "Corrupt DGC0 SubGraph tensors vector");
+  }
+  if (tensors_st == FbView::FieldStatus::Present) {
+    for (uint32_t ti = 0u; ti < tensors.len; ++ti) {
+      size_t tp = 0;
+      FbTable tensor_tbl{};
+      if (!dws.uoffset_elem(tensors, ti, &tp) || !dws.read_table(tp, &tensor_tbl)) {
+        return fail(FREETPU_ERR_BAD_DGC0, "Corrupt DGC0 tensor table");
       }
-      uint8_t dt = 2u;
-      if (!dws.read_field_checked(tp, 1, uint8_t{2}, &dt)) {
-        out->dive_scratch_size = 0u;
-        if (err) *err = "Corrupt DGC0 scratchpad dtype field";
-        return FREETPU_ERR_BAD_DGC0;
+      uint8_t storage = 0u;
+      if (!dws.read_field_checked(tensor_tbl, 5u, uint8_t{0}, &storage)) {
+        return fail(FREETPU_ERR_BAD_DGC0, "Corrupt DGC0 tensor storage field");
       }
-      // litebuf_vii_register_model.dive_scratch_size_bytes is uint32_t; enforce
-      // strict < UINT32_MAX so registration never narrows or wraps.
-      constexpr uint64_t kMaxDiveScratchBytes = static_cast<uint64_t>(UINT32_MAX) - 1u;
-      uint64_t bytes = darwinn_dtype_bytes(dt);
-      bool scratch_overflow = (bytes > kMaxDiveScratchBytes);
-      for (int32_t d : dims) {
-        if (d <= 0) continue;
-        const uint64_t factor = static_cast<uint64_t>(d);
-        if (factor != 0u && bytes > (kMaxDiveScratchBytes / factor)) {
-          scratch_overflow = true;
-          break;
+      if (storage == 3u) {  // SCRATCHPAD
+        FbVec dims{};
+        const FbView::FieldStatus dims_st = dws.i32_vector_status(tensor_tbl, 0u, &dims);
+        if (dims_st == FbView::FieldStatus::Corrupt) {
+          return fail(FREETPU_ERR_BAD_DGC0, "Corrupt or oversized DGC0 scratchpad dimensions");
         }
-        bytes *= factor;
+        uint8_t dt = 2u;
+        if (!dws.read_field_checked(tensor_tbl, 1u, uint8_t{2}, &dt)) {
+          return fail(FREETPU_ERR_BAD_DGC0, "Corrupt DGC0 scratchpad dtype field");
+        }
+        // litebuf_vii_register_model.dive_scratch_size_bytes is uint32_t; enforce
+        // strict < UINT32_MAX so registration never narrows or wraps.
+        constexpr uint64_t kMaxDiveScratchBytes = static_cast<uint64_t>(UINT32_MAX) - 1u;
+        uint64_t bytes = darwinn_dtype_bytes(dt);
+        bool scratch_overflow = (bytes > kMaxDiveScratchBytes);
+        if (dims_st == FbView::FieldStatus::Present) {
+          for (uint32_t di = 0u; di < dims.len; ++di) {
+            const int32_t d = dws.i32_elem_unchecked(dims, di);
+            if (d < 0) {
+              return fail(FREETPU_ERR_BAD_DGC0, "Negative DGC0 scratchpad dimension");
+            }
+            if (d == 0) {
+              bytes = 0u;
+              continue;
+            }
+            const uint64_t factor = static_cast<uint64_t>(d);
+            if (bytes > (kMaxDiveScratchBytes / factor)) {
+              scratch_overflow = true;
+              break;
+            }
+            bytes *= factor;
+          }
+        }
+        if (scratch_overflow) {
+          return fail(FREETPU_ERR_OVERFLOW, "DGC0 scratchpad dimension product overflows");
+        }
+        if (bytes > out->dive_scratch_size) out->dive_scratch_size = bytes;
       }
-      if (scratch_overflow) {
-        out->dive_scratch_size = 0u;
-        if (err) *err = "DGC0 scratchpad dimension product overflows";
-        return FREETPU_ERR_OVERFLOW;
-      }
-      if (bytes > out->dive_scratch_size) out->dive_scratch_size = bytes;
     }
   }
 
-  std::vector<size_t> ops;
-  if (!dws.uoffset_vector_field(sg, 3, &ops) || ops.empty()) {
-    if (err) *err = "No operations in SubGraph[0]";
-    return FREETPU_ERR_BAD_DGC0;
+  FbVec ops{};
+  if (dws.uoffset_vector_status(sg, 3u, &ops) != FbView::FieldStatus::Present || ops.len == 0u) {
+    return fail(FREETPU_ERR_BAD_DGC0, "No operations in SubGraph[0]");
   }
 
-  size_t op_call = 0;
+  FbTable op_call{};
   bool found_call = false;
-  for (size_t op : ops) {
-    if (dws.field_u8(op, 0, 0) == 2u) {  // OpExecutableCall
-      size_t fp = 0;
-      if (dws.table_field(op, 1, &fp) && dws.follow_uoffset(fp, &op_call)) {
-        found_call = true;
-        break;
+  for (uint32_t oi = 0u; oi < ops.len; ++oi) {
+    size_t op_pos = 0;
+    FbTable op_tbl{};
+    if (!dws.uoffset_elem(ops, oi, &op_pos) || !dws.read_table(op_pos, &op_tbl)) {
+      return fail(FREETPU_ERR_BAD_DGC0, "Corrupt operation table in SubGraph[0]");
+    }
+    uint8_t detail_type = 0u;
+    if (!dws.read_field_checked(op_tbl, 0u, uint8_t{0}, &detail_type)) {
+      return fail(FREETPU_ERR_BAD_DGC0, "Corrupt operation detail_type in SubGraph[0]");
+    }
+    if (detail_type == 2u) {  // OpExecutableCall
+      size_t fp = 0, call_pos = 0;
+      if (dws.table_field_status(op_tbl, 1u, &fp, 4u) != FbView::FieldStatus::Present ||
+          !dws.follow_uoffset(fp, &call_pos) || !dws.read_table(call_pos, &op_call)) {
+        return fail(FREETPU_ERR_BAD_DGC0, "Corrupt OpExecutableCall detail table");
       }
+      found_call = true;
+      break;
     }
   }
   if (!found_call) {
-    if (err) *err = "No OpExecutableCall (detail_type=2) in SubGraph[0]";
-    return FREETPU_ERR_BAD_DGC0;
+    return fail(FREETPU_ERR_BAD_DGC0, "No OpExecutableCall (detail_type=2) in SubGraph[0]");
   }
 
   FbView mexec{};
-  if (!dws.byte_vector_field(op_call, 0, &mexec) || mexec.size < 8u) {
-    if (err) *err = "Missing nested MultiExecutable in OpExecutableCall";
-    return FREETPU_ERR_BAD_DGC0;
+  if (!dws.byte_vector_field(op_call, 0u, &mexec) || mexec.size < 8u) {
+    return fail(FREETPU_ERR_BAD_DGC0, "Missing nested MultiExecutable in OpExecutableCall");
   }
-  uint32_t me_root = 0;
-  if (!mexec.read(0, &me_root) || me_root >= mexec.size) {
-    if (err) *err = "Invalid MultiExecutable root offset";
-    return FREETPU_ERR_BAD_DGC0;
+  uint32_t me_root_pos = 0;
+  FbTable me_root{};
+  if (!mexec.read(0, &me_root_pos) || !mexec.read_table(me_root_pos, &me_root)) {
+    return fail(FREETPU_ERR_BAD_DGC0, "Invalid MultiExecutable root table");
   }
-  std::vector<size_t> execs;
-  if (!mexec.uoffset_vector_field(me_root, 1, &execs) || execs.empty()) {
-    if (err) *err = "No Executables in MultiExecutable";
-    return FREETPU_ERR_BAD_DGC0;
+  FbVec execs{};
+  size_t ex_pos = 0;
+  FbTable ex{};
+  if (mexec.uoffset_vector_status(me_root, 1u, &execs) != FbView::FieldStatus::Present ||
+      execs.len == 0u || !mexec.uoffset_elem(execs, 0u, &ex_pos) ||
+      !mexec.read_table(ex_pos, &ex)) {
+    return fail(FREETPU_ERR_BAD_DGC0, "No valid Executable[0] in MultiExecutable");
   }
-  size_t ex = execs[0];
 
-  auto read_io_sizes = [&](uint16_t slot, std::vector<uint64_t>* sizes) {
+  auto read_io_sizes = [&](uint16_t slot, std::vector<uint64_t>* sizes) -> freetpu_status_t {
     sizes->clear();
-    std::vector<size_t> vec;
-    if (!mexec.uoffset_vector_field(ex, slot, &vec)) return;
-    for (size_t tp : vec) {
-      uint64_t sz64 = mexec.field_u64(tp, 3, 0);
-      uint32_t sz32 = mexec.field_u32(tp, 1, 0);
-      sizes->push_back(sz64 != 0 ? sz64 : static_cast<uint64_t>(sz32));
+    FbVec vec{};
+    if (mexec.uoffset_vector_status(ex, slot, &vec) != FbView::FieldStatus::Present ||
+        vec.len == 0u) {
+      return FREETPU_ERR_BAD_DGC0;
     }
+    if (vec.len > FREETPU_MAX_GRAPH_IO) {
+      return FREETPU_ERR_BAD_DGC0;
+    }
+    sizes->reserve(vec.len);
+    for (uint32_t i = 0u; i < vec.len; ++i) {
+      size_t tp = 0;
+      FbTable io_tbl{};
+      if (!mexec.uoffset_elem(vec, i, &tp) || !mexec.read_table(tp, &io_tbl)) {
+        return FREETPU_ERR_BAD_DGC0;
+      }
+      uint64_t sz64 = 0u;
+      uint32_t sz32 = 0u;
+      if (!mexec.read_field_checked(io_tbl, 3u, uint64_t{0}, &sz64) ||
+          !mexec.read_field_checked(io_tbl, 1u, uint32_t{0}, &sz32)) {
+        return FREETPU_ERR_BAD_DGC0;
+      }
+      const uint64_t sz = (sz64 != 0u) ? sz64 : static_cast<uint64_t>(sz32);
+      if (sz == 0u) {
+        return FREETPU_ERR_BAD_DGC0;
+      }
+      sizes->push_back(sz);
+    }
+    return FREETPU_OK;
   };
-  read_io_sizes(3, &out->input_sizes);
-  read_io_sizes(4, &out->output_sizes);
-
-  if (out->input_sizes.empty() || out->output_sizes.empty()) {
-    if (err) *err = "Executable missing input or output descriptor";
-    return FREETPU_ERR_BAD_DGC0;
-  }
-  if (out->input_sizes.size() > FREETPU_MAX_GRAPH_IO ||
-      out->output_sizes.size() > FREETPU_MAX_GRAPH_IO) {
-    if (err) *err = "Executable exceeds FREETPU_MAX_GRAPH_IO";
-    return FREETPU_ERR_BAD_DGC0;
+  if (read_io_sizes(3u, &out->input_sizes) != FREETPU_OK ||
+      read_io_sizes(4u, &out->output_sizes) != FREETPU_OK) {
+    return fail(FREETPU_ERR_BAD_DGC0, "Executable missing or invalid input/output descriptor");
   }
 
-  out->exec_field_14 = mexec.field_u32(ex, 14, 0);
-  out->dive_heap_size = static_cast<int32_t>(mexec.field_i64(ex, 28, 0));
-  out->exec_field_29 = static_cast<int32_t>(mexec.field_i64(ex, 29, 0));
-  out->exec_field_31 = mexec.field_u8(ex, 31, 0);
-  out->exec_field_34 = mexec.field_u8(ex, 34, 0);
-
-  uint32_t hw_cluster = mexec.field_u32(ex, 8, LITEBUF_DEFAULT_CLUSTER_ID);
+  int64_t raw_heap_size = 0;
+  int64_t raw_field_29 = 0;
+  uint32_t hw_cluster = LITEBUF_DEFAULT_CLUSTER_ID;
+  if (!mexec.read_field_checked(ex, 14u, uint32_t{0}, &out->exec_field_14) ||
+      !mexec.read_field_checked(ex, 28u, int64_t{0}, &raw_heap_size) ||
+      !mexec.read_field_checked(ex, 29u, int64_t{0}, &raw_field_29) ||
+      !mexec.read_field_checked(ex, 31u, uint8_t{0}, &out->exec_field_31) ||
+      !mexec.read_field_checked(ex, 34u, uint8_t{0}, &out->exec_field_34) ||
+      !mexec.read_field_checked(ex, 8u, static_cast<uint32_t>(LITEBUF_DEFAULT_CLUSTER_ID),
+                                &hw_cluster)) {
+    return fail(FREETPU_ERR_BAD_DGC0, "Corrupt Executable metadata field");
+  }
+  if (raw_heap_size < static_cast<int64_t>(INT32_MIN) ||
+      raw_heap_size > static_cast<int64_t>(INT32_MAX) ||
+      raw_field_29 < static_cast<int64_t>(INT32_MIN) ||
+      raw_field_29 > static_cast<int64_t>(INT32_MAX)) {
+    return fail(FREETPU_ERR_OVERFLOW, "Executable heap/field_29 overflows int32_t");
+  }
+  out->dive_heap_size = static_cast<int32_t>(raw_heap_size);
+  out->exec_field_29 = static_cast<int32_t>(raw_field_29);
   out->cluster_id = static_cast<uint8_t>(hw_cluster & 0xffu);
   return FREETPU_OK;
 }
