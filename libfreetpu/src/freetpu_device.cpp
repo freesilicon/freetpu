@@ -541,8 +541,7 @@ void device_sync_fw_wakelock(freetpu_context* ctx) {
     {
       std::lock_guard<std::mutex> vlk(ctx->vii_mu);
       want_wl = ctx->fw_wakelock_enabled && (ctx->cfg.perf_mode >= 1u);
-      const uint8_t cl =
-          (ctx->cfg.cluster_id != 0u) ? ctx->cfg.cluster_id : LITEBUF_DEFAULT_CLUSTER_ID;
+      const uint8_t cl = resolve_cluster_id(ctx, nullptr);
       bitset = static_cast<uint8_t>(1u << (cl & 7u));
       core_ps = ctx->cfg.core_power_state;
       mem_ps = ctx->cfg.mem_power_state;
@@ -880,7 +879,7 @@ freetpu_status_t device_submit_execute_async(freetpu_context* ctx,
   freetpu_status_t wst = freetpu_buffer_write(slot->exec_cmd_buf, inner_exec, inner_exec_len, 0u);
   if (wst != FREETPU_OK) return wst;
 
-  uint8_t cluster = (ctx->cfg.cluster_id != 0u) ? ctx->cfg.cluster_id : entry->parsed.cluster_id;
+  uint8_t cluster = resolve_cluster_id(ctx, &entry->parsed);
   uint8_t outer_exec[128]{};
   // Positional wire bytes +0x1c..+0x1f (per docs/baremetal-vii/dvfs_power_states.md):
   //   +0x1c = fw_priority, +0x1d = tpu_core_power_state,
@@ -930,7 +929,7 @@ freetpu_status_t device_submit_execute_async(freetpu_context* ctx,
   slot->graph_entry = entry;
   slot->submit_time_ns = now_ns;
   slot->complete_time_ns = 0;
-  slot->hw_execution_us = ctx->mock_mode ? 380u : 0u;
+  slot->hw_execution_us = use_transport ? 0u : 380u;
   slot->vii_resp_code = 0;
   slot->error_status = FREETPU_OK;
   slot->error_msg.clear();
@@ -946,6 +945,7 @@ freetpu_status_t device_wait_handle_until(freetpu_context* ctx,
                                      freetpu_exec_handle_t handle,
                                      uint64_t deadline_ns,
                                      freetpu_invoke_stats_t* out_stats) {
+  if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
   if (!ctx || handle == 0u) return FREETPU_ERR_INVALID_ARG;
 
   const bool use_transport = use_transport_path(ctx);
@@ -1052,8 +1052,10 @@ freetpu_status_t device_wait_handle_until(freetpu_context* ctx,
     }
 
     // Harvest slot & release credit
+    result = (slot->state == CreditSlot::COMPLETED) ? FREETPU_OK : slot->error_status;
+    const bool completed_ok = (result == FREETPU_OK);
     completed_entry = slot->graph_entry;
-    stats.hw_execution_us = slot->hw_execution_us;
+    stats.hw_execution_us = completed_ok ? slot->hw_execution_us : 0u;
     uint64_t dt_ns = (slot->complete_time_ns >= slot->submit_time_ns)
                          ? (slot->complete_time_ns - slot->submit_time_ns)
                          : 0u;
@@ -1061,10 +1063,11 @@ freetpu_status_t device_wait_handle_until(freetpu_context* ctx,
     stats.seq = slot->seq;
     stats.model_handle = completed_entry ? completed_entry->model_handle : 0u;
     stats.vii_resp_code = slot->vii_resp_code;
-    stats.flags = ctx->mock_mode ? static_cast<uint16_t>(FREETPU_STAT_FLAG_MOCK) : static_cast<uint16_t>(0u);
-    stats.tiles_dispatched = 1u;
+    stats.flags = (!use_transport && ctx->mock_mode)
+                      ? static_cast<uint16_t>(FREETPU_STAT_FLAG_MOCK)
+                      : static_cast<uint16_t>(0u);
+    stats.tiles_dispatched = completed_ok ? 1u : 0u;
 
-    result = (slot->state == CreditSlot::COMPLETED) ? FREETPU_OK : slot->error_status;
     if (result != FREETPU_OK && !slot->error_msg.empty()) {
       set_last_error(ctx, slot->error_msg);
     }
@@ -1104,6 +1107,7 @@ freetpu_status_t device_wait_handle(freetpu_context* ctx,
                                freetpu_exec_handle_t handle,
                                uint32_t timeout_ms,
                                freetpu_invoke_stats_t* out_stats) {
+  if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
   if (!ctx || handle == 0u) return FREETPU_ERR_INVALID_ARG;
   const uint32_t wait_ms = (timeout_ms > 0u) ? timeout_ms : ctx->cfg.timeout_ms;
   const uint64_t deadline_ns =
@@ -1116,6 +1120,7 @@ bool device_try_wait_handle(freetpu_context* ctx,
                             freetpu_status_t* out_status,
                             freetpu_invoke_stats_t* out_stats) {
   if (!ctx || handle == 0u) {
+    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
     if (out_status) *out_status = FREETPU_ERR_INVALID_ARG;
     return true;
   }
@@ -1139,6 +1144,7 @@ bool device_try_wait_handle(freetpu_context* ctx,
     }
     if (!slot) {
       set_last_error(ctx, "Unknown or already-completed freetpu_exec_handle_t");
+      if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
       if (out_status) *out_status = FREETPU_ERR_NOT_FOUND;
       return true;
     }
@@ -1178,8 +1184,10 @@ bool device_try_wait_handle(freetpu_context* ctx,
       }
     }
 
+    result = (slot->state == CreditSlot::COMPLETED) ? FREETPU_OK : slot->error_status;
+    const bool completed_ok = (result == FREETPU_OK);
     completed_entry = slot->graph_entry;
-    stats.hw_execution_us = slot->hw_execution_us;
+    stats.hw_execution_us = completed_ok ? slot->hw_execution_us : 0u;
     uint64_t dt_ns = (slot->complete_time_ns >= slot->submit_time_ns)
                          ? (slot->complete_time_ns - slot->submit_time_ns)
                          : 0u;
@@ -1187,10 +1195,11 @@ bool device_try_wait_handle(freetpu_context* ctx,
     stats.seq = slot->seq;
     stats.model_handle = completed_entry ? completed_entry->model_handle : 0u;
     stats.vii_resp_code = slot->vii_resp_code;
-    stats.flags = ctx->mock_mode ? static_cast<uint16_t>(FREETPU_STAT_FLAG_MOCK) : static_cast<uint16_t>(0u);
-    stats.tiles_dispatched = 1u;
+    stats.flags = (!use_transport && ctx->mock_mode)
+                      ? static_cast<uint16_t>(FREETPU_STAT_FLAG_MOCK)
+                      : static_cast<uint16_t>(0u);
+    stats.tiles_dispatched = completed_ok ? 1u : 0u;
 
-    result = (slot->state == CreditSlot::COMPLETED) ? FREETPU_OK : slot->error_status;
     if (result != FREETPU_OK && !slot->error_msg.empty()) {
       set_last_error(ctx, slot->error_msg);
     }
@@ -1430,6 +1439,7 @@ freetpu_status_t freetpu_context_create(const freetpu_config_t* config, freetpu_
   if (!out_ctx) return FREETPU_ERR_INVALID_ARG;
   *out_ctx = nullptr;
 
+  bool cluster_overridden = false;
   const freetpu_config_t def = freetpu_config_default();
   freetpu_config_t eff = def;
   uint8_t fw_prio = kObPowerProfiles[5].fw_priority;
@@ -1457,6 +1467,9 @@ freetpu_status_t freetpu_context_create(const freetpu_config_t* config, freetpu_
       eff.qos_class = config->qos_class;
     }
     eff.cluster_id = config->cluster_id;
+    if (config->cluster_id != 0u) {
+      cluster_overridden = true;
+    }
     eff.priority = config->priority;
   }
   // Environment overrides take precedence over struct defaults for A/B benchmarking
@@ -1468,7 +1481,9 @@ freetpu_status_t freetpu_context_create(const freetpu_config_t* config, freetpu_
   read_env_u8("FREETPU_CORE_POWER_STATE", &eff.core_power_state);
   read_env_u8("FREETPU_MEM_POWER_STATE", &eff.mem_power_state);
   read_env_u8("FREETPU_QOS_CLASS", &eff.qos_class);
-  read_env_u8("FREETPU_CLUSTER_ID", &eff.cluster_id);
+  if (read_env_u8("FREETPU_CLUSTER_ID", &eff.cluster_id)) {
+    cluster_overridden = true;
+  }
   read_env_u8("FREETPU_PRIORITY", &eff.priority);
 
   bool wl_enabled = true;
@@ -1481,6 +1496,7 @@ freetpu_status_t freetpu_context_create(const freetpu_config_t* config, freetpu_
   if (!ctx) return FREETPU_ERR_NO_MEMORY;
 
   ctx->cfg = eff;
+  ctx->cluster_id_overridden = cluster_overridden;
   ctx->fw_priority = fw_prio;
   ctx->fw_wakelock_enabled = wl_enabled;
   ctx->profile_enabled = read_env_flag("FREETPU_PROFILE", false);

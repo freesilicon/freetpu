@@ -100,17 +100,32 @@ struct FbView {
     return true;
   }
 
-  bool byte_vector_field(const FbTable& tbl, uint16_t slot, FbView* sub) const {
-    size_t fp = 0, vp = 0;
-    if (table_field_status(tbl, slot, &fp, 4u) != FieldStatus::Present ||
-        !follow_uoffset(fp, &vp)) {
-      return false;
-    }
+  FieldStatus byte_vector_status(const FbTable& tbl, uint16_t slot, FbView* sub) const {
+    size_t fp = 0;
+    const FieldStatus st = table_field_status(tbl, slot, &fp, 4u);
+    if (st != FieldStatus::Present) return st;
+    size_t vp = 0;
     uint32_t len = 0;
-    if (!read(vp, &len) || !in_bounds(vp + 4u, len)) return false;
+    if (!follow_uoffset(fp, &vp) || !read(vp, &len) || !in_bounds(vp + 4u, len)) {
+      return FieldStatus::Corrupt;
+    }
     sub->data = data + vp + 4u;
     sub->size = len;
-    return true;
+    return FieldStatus::Present;
+  }
+
+  bool byte_vector_field(const FbTable& tbl, uint16_t slot, FbView* sub) const {
+    return byte_vector_status(tbl, slot, sub) == FieldStatus::Present;
+  }
+
+  FieldStatus string_field_status(const FbTable& tbl, uint16_t slot, std::string* out) const {
+    out->clear();
+    FbView sub{};
+    const FieldStatus st = byte_vector_status(tbl, slot, &sub);
+    if (st == FieldStatus::Present) {
+      out->assign(reinterpret_cast<const char*>(sub.data), sub.size);
+    }
+    return st;
   }
 
   FieldStatus uoffset_vector_status(const FbTable& tbl, uint16_t slot, FbVec* vec) const {
@@ -432,7 +447,16 @@ freetpu_status_t parse_dgc0_buffer(const uint8_t* data, size_t size,
   }
   out->dive_heap_size = static_cast<int32_t>(raw_heap_size);
   out->exec_field_29 = static_cast<int32_t>(raw_field_29);
-  out->cluster_id = static_cast<uint8_t>(hw_cluster & 0xffu);
+
+  std::string exec_arch;
+  if (mexec.string_field_status(ex, 1u, &exec_arch) == FbView::FieldStatus::Corrupt) {
+    return fail(FREETPU_ERR_BAD_DGC0, "Corrupt Executable arch field");
+  }
+  if (exec_arch.rfind("santafe", 0) == 0) {
+    out->cluster_id = 0u;
+  } else {
+    out->cluster_id = static_cast<uint8_t>(hw_cluster & 0xffu);
+  }
   return FREETPU_OK;
 }
 

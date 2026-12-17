@@ -24,8 +24,9 @@ void print_usage(const char* argv0) {
       "  %s --test-swiglu [--dive-interp <path>] [--iters <N>] [--perf-mode <0..5>] [--profile] [--mock]\n"
       "  %s --probe-dyn-weights [--dive-interp <path>] [--mock]\n"
       "  %s --test-fused-act [--dive-interp <path>] [--mock]\n"
-      "  %s --test-outlier-spike [--dive-interp <path>] [--mock]\n",
-      argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
+      "  %s --test-outlier-spike [--dive-interp <path>] [--mock]\n"
+      "  %s --test-w8a16 [--dive-interp <path>] [--iters <N>] [--perf-mode <0..5>] [--profile] [--mock]\n",
+      argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 void print_profile_line(const char* tag, const freetpu_context_t* ctx) {
@@ -1683,10 +1684,12 @@ int run_test_w8a16(int iters, int perf_mode, const char* dive_interp_path, bool 
   if (profile) freetpu_context_set_profile(ctx, 1);
   st = freetpu_gemm_register_builtin_emitter(ctx, dive_interp_path);
   if (st != FREETPU_OK) {
-    std::fprintf(stderr, "w8a16 register_builtin_emitter failed: %s (%s)\n",
-                 freetpu_status_string(st), freetpu_context_last_error(ctx));
-    freetpu_context_destroy(ctx);
-    return 1;
+    if (!mock || dive_interp_path != nullptr) {
+      std::fprintf(stderr, "w8a16 register_builtin_emitter failed: %s (%s)\n",
+                   freetpu_status_string(st), freetpu_context_last_error(ctx));
+      freetpu_context_destroy(ctx);
+      return 1;
+    }
   }
 
   struct W8A16Case {
@@ -1773,11 +1776,19 @@ int run_test_w8a16(int iters, int perf_mode, const char* dive_interp_path, bool 
         ? (static_cast<double>(static_cast<size_t>(tc.K) * tc.N) /
            (static_cast<double>(sw.hw_execution_us) * 1e3))
         : 0.0;
-    const bool ok = (st == FREETPU_OK) && finite_ok && (rel_l2 < 5e-4);
+    const bool hw_ok = mock ||
+        (((sc.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) == 0u) &&
+         ((sw.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) == 0u) &&
+         ((sc.flags & FREETPU_STAT_FLAG_MOCK) == 0u) &&
+         ((sw.flags & FREETPU_STAT_FLAG_MOCK) == 0u) &&
+         (sc.hw_execution_us > 0u) &&
+         (sw.hw_execution_us > 0u) &&
+         (sw.tiles_dispatched >= 1u));
+    const bool ok = (st == FREETPU_OK) && finite_ok && hw_ok && (rel_l2 < 5e-4);
     if (!ok) all_ok = false;
-    std::printf("w8a16[%s]: ok=%d pm=%u wl=%d hit=%u cold_us=%llu hw_us=%llu wall_us=%llu gbps=%.2f relL2=%.3e\n",
+    std::printf("w8a16[%s]: ok=%d pm=%u wl=%d flags=0x%x hit=%u cold_us=%llu hw_us=%llu wall_us=%llu gbps=%.2f relL2=%.3e\n",
                 tc.label, ok ? 1 : 0, ctx->cfg.perf_mode, ctx->fw_wakelock_held ? 1 : 0,
-                sw.cache_hits,
+                sw.flags, sw.cache_hits,
                 static_cast<unsigned long long>(sc.wall_time_us),
                 static_cast<unsigned long long>(sw.hw_execution_us),
                 static_cast<unsigned long long>(sw.wall_time_us),

@@ -857,6 +857,9 @@ freetpu_status_t freetpu_gemm_matmul_f32_w8a16_tile(freetpu_context_t*      ctx,
  * >= `out_bytes` (>= n_dim * 4). Caller manages cross-accelerator visibility
  * (Vulkan fence/barrier or DMA_BUF_IOCTL_SYNC) and IEEE FP16 input range
  * (|x| <= 65504.0f); per-channel scaling may be applied downstream on GPU/CPU.
+ * Requires live hardware execution with a registered builtin emitter + DIVE
+ * interpreter; fails closed with `FREETPU_ERR_UNSUPPORTED` (zero hardware credit)
+ * in mock mode or when the emitter is unavailable.
  */
 #define FREETPU_HAS_W8A16_DMABUF 1
 freetpu_status_t freetpu_gemm_matmul_f32_w8a16_dmabuf(freetpu_context_t*      ctx,

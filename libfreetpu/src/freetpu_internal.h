@@ -545,14 +545,16 @@ struct GemmSynthResult {
 
 freetpu_status_t synthesize_gemm_parts(const freetpu_gemm_desc_t& desc,
                                   GemmSynthResult* out,
-                                  std::string* err);
+                                  std::string* err,
+                                  freetpu_target_t target = FREETPU_TARGET_UNKNOWN);
 
 freetpu_status_t build_dgc0_from_parts(const freetpu_gemm_desc_t& desc,
                                   const GemmSynthResult& parts,
                                   const uint8_t* dive_interp,
                                   size_t dive_interp_size,
                                   std::vector<uint8_t>* out_dgc0,
-                                  std::string* err);
+                                  std::string* err,
+                                  freetpu_target_t target = FREETPU_TARGET_UNKNOWN);
 
 // Emit a weight-agnostic 2-input 0-param .dgc0 where packed ext[2] weights are
 // passed dynamically at Execute time via inputs[1] (zero RegisterModel per weight).
@@ -561,7 +563,8 @@ freetpu_status_t build_dgc0_dyn_weights(const freetpu_gemm_desc_t& desc,
                                    size_t dive_interp_size,
                                    std::vector<uint8_t>* out_dgc0,
                                    uint32_t* out_ext2_bytes,
-                                   std::string* err);
+                                   std::string* err,
+                                   freetpu_target_t target = FREETPU_TARGET_UNKNOWN);
 
 // Pack weights (+ optional bias) into exact buenos_a0 ext[2] layout.
 std::vector<uint8_t> pack_ext2_for_tile(uint32_t N, uint32_t K,
@@ -612,19 +615,22 @@ bool is_lt_64x_shape(uint32_t M, uint32_t K, uint32_t N);
 
 // Clean-room 7-chunk per-tensor W8A16(FP16) (full FP32 accumulator, scale=1.0 default)
 // weight packer + .dgc0 emitter (freetpu_gemm_emitter.cpp) & NEON scale epilogue (freetpu_gemm.cpp).
-bool is_w8a16_pt_1x_shape(uint32_t M, uint32_t K, uint32_t N);
+bool is_w8a16_pt_1x_shape(uint32_t M, uint32_t K, uint32_t N,
+                          freetpu_target_t target = FREETPU_TARGET_UNKNOWN);
 size_t pack_w8a16_ext2_size(uint32_t N, uint32_t K);
 void pack_w8a16_ext2_into(uint8_t* dst, uint32_t N, uint32_t K, const int8_t* weights_nk);
 std::vector<uint8_t> pack_w8a16_ext2(uint32_t N, uint32_t K, const int8_t* weights_nk);
 freetpu_status_t synthesize_w8a16_pt_1x_parts(uint32_t K, uint32_t N, float pt_scale,
                                          const int8_t* weights_nk,
-                                         GemmSynthResult* out, std::string* err);
+                                         GemmSynthResult* out, std::string* err,
+                                         freetpu_target_t target = FREETPU_TARGET_UNKNOWN);
 freetpu_status_t build_dgc0_w8a16_pt_1x(uint32_t K, uint32_t N, float pt_scale,
                                    const int8_t* weights_nk,
                                    const uint8_t* dive_interp,
                                    size_t dive_interp_size,
                                    std::vector<uint8_t>* out_dgc0,
-                                   std::string* err);
+                                   std::string* err,
+                                   freetpu_target_t target = FREETPU_TARGET_UNKNOWN);
 void w8a16_pt_epilogue_f32(float* c_row,
                            const float* y_raw,
                            const float* sb_ptr,
@@ -779,6 +785,7 @@ struct freetpu_context {
   // Lock order: wakelock_mu -> vii_mu -> err_mu (never acquire wakelock_mu under vii_mu).
   std::mutex wakelock_mu;
   uint8_t fw_priority = 0x01u;
+  bool cluster_id_overridden = false;
   bool fw_wakelock_enabled = true;
   bool fw_wakelock_held = false;
   uint8_t fw_wakelock_core = 0u;
@@ -924,5 +931,35 @@ struct freetpu_context {
   mutable std::mutex err_mu;
   std::string last_error;
 };
+
+namespace ob {
+
+inline uint8_t resolve_cluster_id(const freetpu_context* ctx,
+                                    const ParsedDgc0* parsed) {
+  if (ctx && ctx->cluster_id_overridden) {
+    return ctx->cfg.cluster_id;
+  }
+  if (ctx && ctx->detected_target == FREETPU_TARGET_MALIBU) {
+    return 0u;
+  }
+  if (parsed) {
+    return parsed->cluster_id;
+  }
+  return LITEBUF_DEFAULT_CLUSTER_ID;
+}
+
+/* Santafe (Malibu) firmware rejects tile_group == 0 during VII registration. */
+inline uint8_t resolve_tile_group_mask(const freetpu_context* ctx,
+                                       const ParsedDgc0* parsed) {
+  if (parsed && parsed->exec_field_31 != 0u) {
+    return parsed->exec_field_31;
+  }
+  if (ctx && ctx->detected_target == FREETPU_TARGET_MALIBU) {
+    return 3u;
+  }
+  return 0u;
+}
+
+}  // namespace ob
 
 #endif  // FREETPU_INTERNAL_H_
