@@ -164,6 +164,50 @@ freetpu_status_t alloc_raw_slab(freetpu_context* ctx, size_t slab_size, uint32_t
 #endif
 }
 
+PoolEntry* pool_alloc_entry_locked(freetpu_context* ctx) {
+  if (ctx->pool_free_entries) {
+    PoolEntry* e = ctx->pool_free_entries;
+    ctx->pool_free_entries = e->next;
+    e->prev = nullptr;
+    e->next = nullptr;
+    return e;
+  }
+  return new (std::nothrow) PoolEntry();
+}
+
+void pool_recycle_entry_locked(freetpu_context* ctx, PoolEntry* e) {
+  e->slab = PooledSlab{};
+  e->prev = nullptr;
+  e->next = ctx->pool_free_entries;
+  ctx->pool_free_entries = e;
+}
+
+void pool_lru_push_front_locked(freetpu_context* ctx, PoolEntry* e) {
+  e->prev = nullptr;
+  e->next = ctx->pool_lru_head;
+  if (ctx->pool_lru_head) {
+    ctx->pool_lru_head->prev = e;
+  } else {
+    ctx->pool_lru_tail = e;
+  }
+  ctx->pool_lru_head = e;
+}
+
+void pool_lru_unlink_locked(freetpu_context* ctx, PoolEntry* e) {
+  if (e->prev) {
+    e->prev->next = e->next;
+  } else {
+    ctx->pool_lru_head = e->next;
+  }
+  if (e->next) {
+    e->next->prev = e->prev;
+  } else {
+    ctx->pool_lru_tail = e->prev;
+  }
+  e->prev = nullptr;
+  e->next = nullptr;
+}
+
 }  // namespace
 
 void buffer_destroy_slab(freetpu_context* ctx, PooledSlab* slab) {
@@ -203,10 +247,22 @@ void buffer_destroy_slab(freetpu_context* ctx, PooledSlab* slab) {
 void buffer_pool_clear(freetpu_context* ctx) {
   if (!ctx) return;
   std::lock_guard<std::mutex> lk(ctx->pool_mu);
-  for (auto& slab : ctx->pool_lru) {
-    buffer_destroy_slab(ctx, &slab);
+  ob::PoolEntry* cur = ctx->pool_lru_head;
+  while (cur) {
+    ob::PoolEntry* next = cur->next;
+    buffer_destroy_slab(ctx, &cur->slab);
+    delete cur;
+    cur = next;
   }
-  ctx->pool_lru.clear();
+  ctx->pool_lru_head = nullptr;
+  ctx->pool_lru_tail = nullptr;
+  cur = ctx->pool_free_entries;
+  while (cur) {
+    ob::PoolEntry* next = cur->next;
+    delete cur;
+    cur = next;
+  }
+  ctx->pool_free_entries = nullptr;
   ctx->pool_buckets.clear();
   ctx->pool_current_bytes = 0;
   ctx->pool_current_count = 0;
@@ -324,27 +380,16 @@ freetpu_status_t freetpu_buffer_alloc(freetpu_context_t* ctx,
 
   if (!(flags & FREETPU_BUF_NO_POOL)) {
     std::lock_guard<std::mutex> lk(ctx->pool_mu);
-    auto it = ctx->pool_buckets.find(slab_size);
-    if (it == ctx->pool_buckets.end() || it->second.empty()) {
-      // Best-fit fallback: reuse a slightly larger pooled slab (<= 2x) to avoid DMA-BUF churn.
-      size_t best_sz = 0u;
-      auto best_it = ctx->pool_buckets.end();
-      const size_t max_reuse = slab_size * 2u;
-      for (auto bit = ctx->pool_buckets.begin(); bit != ctx->pool_buckets.end(); ++bit) {
-        if (!bit->second.empty() && bit->first >= slab_size && bit->first <= max_reuse) {
-          if (best_sz == 0u || bit->first < best_sz) {
-            best_sz = bit->first;
-            best_it = bit;
-          }
-        }
-      }
-      it = best_it;
-    }
-    if (it != ctx->pool_buckets.end() && !it->second.empty()) {
-      auto lru_it = it->second.back();
-      it->second.pop_back();
-      slab = *lru_it;
-      ctx->pool_lru.erase(lru_it);
+    // Exact match or best-fit fallback (<= 2x slab_size) via single O(log N) lower_bound.
+    const size_t max_reuse =
+        (slab_size <= (SIZE_MAX / 2u)) ? (slab_size * 2u) : SIZE_MAX;
+    auto it = ctx->pool_buckets.lower_bound(slab_size);
+    if (it != ctx->pool_buckets.end() && it->first <= max_reuse) {
+      ob::PoolEntry* entry = it->second;
+      ctx->pool_buckets.erase(it);
+      ob::pool_lru_unlink_locked(ctx, entry);
+      slab = entry->slab;
+      ob::pool_recycle_entry_locked(ctx, entry);
       ctx->pool_current_bytes -= slab.alloc_size;
       ctx->pool_current_count -= 1u;
       ctx->pool_hits += 1u;
@@ -357,11 +402,16 @@ freetpu_status_t freetpu_buffer_alloc(freetpu_context_t* ctx,
   if (!got_pooled) {
     std::lock_guard<std::mutex> lk(ctx->pool_mu);
     freetpu_status_t st = ob::alloc_raw_slab(ctx, slab_size, map_flags, &slab);
-    if (st != FREETPU_OK && !ctx->pool_lru.empty()) {
-      for (ob::PooledSlab& pooled : ctx->pool_lru) {
-        ob::buffer_destroy_slab(ctx, &pooled);
+    if (st != FREETPU_OK && ctx->pool_lru_head != nullptr) {
+      ob::PoolEntry* cur = ctx->pool_lru_head;
+      while (cur) {
+        ob::PoolEntry* next = cur->next;
+        ob::buffer_destroy_slab(ctx, &cur->slab);
+        ob::pool_recycle_entry_locked(ctx, cur);
+        cur = next;
       }
-      ctx->pool_lru.clear();
+      ctx->pool_lru_head = nullptr;
+      ctx->pool_lru_tail = nullptr;
       ctx->pool_buckets.clear();
       ctx->pool_current_bytes = 0;
       ctx->pool_current_count = 0;
@@ -380,7 +430,7 @@ freetpu_status_t freetpu_buffer_alloc(freetpu_context_t* ctx,
   buf->requested_size = size_bytes;
   buf->flags = flags;
 
-  if (flags & FREETPU_BUF_ZERO_INIT) {
+  if ((flags & FREETPU_BUF_ZERO_INIT) && (got_pooled || !ctx->mock_mode)) {
 #if defined(__linux__)
     if (!ctx->mock_mode) {
       ob::sync_dmabuf_fd(buf->slab.dmabuf_fd,
@@ -430,35 +480,48 @@ void freetpu_buffer_free(freetpu_buffer_t* buf) {
 #endif
     return;
   }
-  if ((flags & FREETPU_BUF_NO_POOL) || ctx->pool_max_bytes == 0 ||
-      slab.alloc_size > ctx->pool_max_bytes) {
+  if (flags & FREETPU_BUF_NO_POOL) {
     ob::buffer_destroy_slab(ctx, &slab);
     return;
   }
 
   std::lock_guard<std::mutex> lk(ctx->pool_mu);
-  // Evict oldest slabs until the returned slab fits within pool_max_bytes and FD-safe count cap
-  while (!ctx->pool_lru.empty() &&
-         (ctx->pool_current_bytes + slab.alloc_size > ctx->pool_max_bytes ||
+  if (ctx->pool_max_bytes == 0u || ctx->pool_max_count == 0u ||
+      slab.alloc_size > ctx->pool_max_bytes) {
+    ob::buffer_destroy_slab(ctx, &slab);
+    return;
+  }
+  // Evict oldest slabs until the returned slab fits within pool_max_bytes and FD-safe count cap.
+  // Intrusive LRU tail + stored multimap iterator gives O(1) eviction without scanning buckets,
+  // and C++17 node extraction reuses the evicted RB-tree node on re-insertion (0 allocs).
+  std::multimap<size_t, ob::PoolEntry*>::node_type recycled_node;
+  while (ctx->pool_lru_tail != nullptr &&
+         (slab.alloc_size > ctx->pool_max_bytes - ctx->pool_current_bytes ||
           ctx->pool_current_count >= ctx->pool_max_count)) {
-    auto victim_it = std::prev(ctx->pool_lru.end());
-    size_t vsz = victim_it->alloc_size;
-    auto& bucket = ctx->pool_buckets[vsz];
-    for (auto bit = bucket.begin(); bit != bucket.end(); ++bit) {
-      if (*bit == victim_it) {
-        bucket.erase(bit);
-        break;
-      }
-    }
-    ob::PooledSlab victim = *victim_it;
-    ctx->pool_lru.erase(victim_it);
+    ob::PoolEntry* victim_entry = ctx->pool_lru_tail;
+    recycled_node = ctx->pool_buckets.extract(victim_entry->bucket_it);
+    ob::pool_lru_unlink_locked(ctx, victim_entry);
+    ob::PooledSlab victim = victim_entry->slab;
+    ob::pool_recycle_entry_locked(ctx, victim_entry);
     ctx->pool_current_bytes -= victim.alloc_size;
     ctx->pool_current_count -= 1u;
     ob::buffer_destroy_slab(ctx, &victim);
   }
 
-  ctx->pool_lru.push_front(slab);
-  ctx->pool_buckets[slab.alloc_size].push_back(ctx->pool_lru.begin());
+  ob::PoolEntry* entry = ob::pool_alloc_entry_locked(ctx);
+  if (!entry) {
+    ob::buffer_destroy_slab(ctx, &slab);
+    return;
+  }
+  entry->slab = slab;
+  ob::pool_lru_push_front_locked(ctx, entry);
+  if (!recycled_node.empty()) {
+    recycled_node.key() = slab.alloc_size;
+    recycled_node.mapped() = entry;
+    entry->bucket_it = ctx->pool_buckets.insert(std::move(recycled_node));
+  } else {
+    entry->bucket_it = ctx->pool_buckets.emplace(slab.alloc_size, entry);
+  }
   ctx->pool_current_bytes += slab.alloc_size;
   ctx->pool_current_count += 1u;
 }
@@ -515,6 +578,7 @@ freetpu_status_t freetpu_buffer_write(freetpu_buffer_t* buf, const void* src, si
     return FREETPU_ERR_OVERFLOW;
   }
   if (bytes > 0 && !src) return FREETPU_ERR_INVALID_ARG;
+  if (bytes > 0 && !buf->slab.data) return FREETPU_ERR_UNSUPPORTED;
 
 #if defined(__linux__)
   if (!buf->ctx->mock_mode) {
@@ -546,6 +610,7 @@ freetpu_status_t freetpu_buffer_read(freetpu_buffer_t* buf, void* dst, size_t by
     return FREETPU_ERR_OVERFLOW;
   }
   if (bytes > 0 && !dst) return FREETPU_ERR_INVALID_ARG;
+  if (bytes > 0 && !buf->slab.data) return FREETPU_ERR_UNSUPPORTED;
 
 #if defined(__linux__)
   if (!buf->ctx->mock_mode) {
@@ -595,7 +660,8 @@ freetpu_status_t freetpu_dmabuf_map(freetpu_context_t* ctx,
   if (!ctx || dmabuf_fd < 0 || size == 0u || !out_iova) {
     return FREETPU_ERR_INVALID_ARG;
   }
-  if (offset > (UINT64_MAX - size) || size > (UINT64_MAX - 4095ULL)) {
+  if (offset > (UINT64_MAX - size) || size > (UINT64_MAX - 4095ULL) ||
+      size > static_cast<uint64_t>(SIZE_MAX)) {
     return FREETPU_ERR_INVALID_ARG;
   }
 
@@ -604,8 +670,12 @@ freetpu_status_t freetpu_dmabuf_map(freetpu_context_t* ctx,
 
   if (ctx->mock_mode) {
     const uint64_t aligned = (size + 4095ULL) & ~4095ULL;
+    const uint64_t step = (aligned > 0u) ? aligned : 4096ULL;
+    if (step > UINT64_MAX - ctx->next_mock_iova) {
+      return FREETPU_ERR_OVERFLOW;
+    }
     const uint64_t iova = ctx->next_mock_iova;
-    ctx->next_mock_iova += (aligned > 0u) ? aligned : 4096ULL;
+    ctx->next_mock_iova += step;
     freetpu_buffer* ext_buf = new (std::nothrow) freetpu_buffer();
     if (!ext_buf) {
       return FREETPU_ERR_NO_MEMORY;
