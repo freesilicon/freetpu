@@ -703,6 +703,8 @@ void compute_swiglu_stage_dividers(uint32_t m_dim,
                                    uint32_t* out_d_mul,
                                    uint32_t* out_d_down);
 
+bool known_incompatible_interpreter(freetpu_target_t target, const Sha256Digest& digest);
+
 freetpu_status_t builtin_gemm_emitter_cb(const freetpu_gemm_desc_t* desc,
                                     uint8_t* out_buf,
                                     size_t out_cap,

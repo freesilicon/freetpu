@@ -156,7 +156,12 @@ if (FREETPU_BUILD_TESTS)
     install(TARGETS gxp_malibu_probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   endif()
 
-  if (NOT ANDROID)
+  if (ANDROID)
+    add_executable(malibu_w8a16_oracle tests/malibu_w8a16_oracle.cpp)
+    target_link_libraries(malibu_w8a16_oracle PRIVATE freetpu)
+    target_compile_options(malibu_w8a16_oracle PRIVATE ${FREETPU_COMPILE_FLAGS} -fPIE)
+    target_link_options(malibu_w8a16_oracle PRIVATE -pie -static-libstdc++ -Wl,--as-needed)
+  else()
     enable_testing()
 
     add_executable(freetpu_host_test tests/freetpu_host_test.cpp)

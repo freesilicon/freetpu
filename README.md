@@ -42,7 +42,7 @@ Clean-room C11/C++17 userspace runtime library, FreeTile VLIW/DGC0 synthesizer, 
 Running synthesized microkernels on physical Tensor G5 hardware requires:
 
 1. Kernel device nodes: `/dev/edgetpu-soc` and `/dev/dma_heap/system` (see [`packaging/arch/99-edgetpu.rules`](packaging/arch/99-edgetpu.rules) for non-root udev access).
-2. The device owner's own RV64 DIVE interpreter image (`dive_interp_rv64.bin`, 638,977 bytes), supplied locally via `FREETPU_DIVE_INTERP_PATH` or placed in one of the standard search paths (`/usr/share/freetpu/dive_interp_rv64.bin`, `/usr/local/share/freetpu/dive_interp_rv64.bin`, `$XDG_DATA_HOME/freetpu/dive_interp_rv64.bin`, or `/usr/lib/firmware/google/dive_interp_rv64.bin`). See [`freetpu_gemm_extract_dive_interp_from_dgc0`](docs/api.md#firmware-and-interpreter-extraction).
+2. The device owner's **target-specific** RV64 DIVE interpreter image (`dive_interp_rv64.bin`; observed sizes: Buenos/G5 638,977 bytes, Santafe/G6 643,073 bytes; do not interchange), supplied locally via `FREETPU_DIVE_INTERP_PATH` or placed in one of the standard search paths (`/usr/share/freetpu/dive_interp_rv64.bin`, `/usr/local/share/freetpu/dive_interp_rv64.bin`, `$XDG_DATA_HOME/freetpu/dive_interp_rv64.bin`, or `/usr/lib/firmware/google/dive_interp_rv64.bin`). See [`freetpu_gemm_extract_dive_interp_from_dgc0`](docs/api.md#firmware-and-interpreter-extraction).
 
 If `/dev/edgetpu-soc` is unavailable, `freetpu_is_available()` returns `0` cleanly without error.
 

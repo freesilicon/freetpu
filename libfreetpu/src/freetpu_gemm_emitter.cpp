@@ -9237,6 +9237,15 @@ freetpu_status_t build_dgc0_w8a16_pt_1x(uint32_t K, uint32_t N, float pt_scale,
   return FREETPU_OK;
 }
 
+// A Buenos interpreter can register on Santafe but time out on first execution.
+// Match only the observed image, not a filename or an assumed firmware size.
+bool known_incompatible_interpreter(freetpu_target_t target, const Sha256Digest& digest) {
+  constexpr Sha256Digest buenos{{
+      0xc1, 0x25, 0xa6, 0xaa, 0x05, 0x27, 0x4d, 0x48, 0x04, 0x54, 0xee, 0x4a, 0x62, 0xbc, 0x9a, 0x91,
+      0xe0, 0xd4, 0x93, 0x54, 0xae, 0xec, 0x61, 0xa6, 0x30, 0xd3, 0x1c, 0x92, 0x04, 0x37, 0xe3, 0xea}};
+  return target == FREETPU_TARGET_MALIBU && digest == buenos;
+}
+
 }  // namespace ob
 
 extern "C" {
@@ -9298,6 +9307,15 @@ freetpu_status_t freetpu_gemm_register_builtin_emitter(freetpu_context_t* ctx,
     ob::set_last_error(ctx, "RV64 DIVE interpreter image too small (" +
                                 std::to_string(interp.size()) + " B)");
     return FREETPU_ERR_BAD_DGC0;
+  }
+
+  if (ctx->detected_target == FREETPU_TARGET_MALIBU) {
+    ob::Sha256Digest digest{};
+    ob::sha256_compute(interp.data(), interp.size(), digest.bytes.data());
+    if (ob::known_incompatible_interpreter(ctx->detected_target, digest)) {
+      ob::set_last_error(ctx, "Incompatible Buenos DIVE interpreter: Malibu requires a Santafe image");
+      return FREETPU_ERR_UNSUPPORTED;
+    }
   }
 
   std::lock_guard<std::mutex> lk(ctx->gemm_mu);
