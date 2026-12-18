@@ -137,6 +137,26 @@ void test_query_device_info_and_mock_gemm() {
   std::printf("[PASS] test_query_device_info_and_mock_gemm\n");
 }
 
+void test_interpreter_target_guard() {
+  // Public fingerprints only; no device images needed for this regression.
+  const auto digest = [](const char* hex) {
+    ob::Sha256Digest result{};
+    for (auto& byte : result.bytes) {
+      unsigned value = 0;
+      CHECK(std::sscanf(hex, "%2x", &value) == 1);
+      byte = static_cast<uint8_t>(value);
+      hex += 2;
+    }
+    return result;
+  };
+  const auto buenos = digest("c125a6aa05274d480454ee4a62bc9a91e0d49354aeec61a630d31c920437e3ea");
+  const auto santafe = digest("837ddab95a2a5e0ed37e63aefec5c2eac2b282f3005ac295641096f926136567");
+  CHECK(ob::known_incompatible_interpreter(FREETPU_TARGET_MALIBU, buenos));
+  CHECK(!ob::known_incompatible_interpreter(FREETPU_TARGET_BUENOS_A0, buenos));
+  CHECK(!ob::known_incompatible_interpreter(FREETPU_TARGET_MALIBU, santafe));
+  std::printf("[PASS] test_interpreter_target_guard\n");
+}
+
 void test_santafe_dgc0_synthesis() {
   ::setenv("FREETPU_TARGET", "malibu", 1);
   freetpu_config_t cfg = freetpu_config_default();
@@ -317,11 +337,12 @@ int main() {
   test_target_string_detection();
   test_perf_cpu_mask_g5_and_g6();
   test_query_device_info_and_mock_gemm();
+  test_interpreter_target_guard();
   test_santafe_dgc0_synthesis();
   if (g_failures != 0) {
     std::fprintf(stderr, "FREETPU MALIBU TESTS FAILED (%d failures)\n", g_failures);
     return 1;
   }
-  std::printf("ALL FREETPU MALIBU TESTS PASSED (4/4 suites)\n");
+  std::printf("ALL FREETPU MALIBU TESTS PASSED (5/5 suites)\n");
   return 0;
 }

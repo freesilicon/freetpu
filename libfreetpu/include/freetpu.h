@@ -556,11 +556,13 @@ freetpu_status_t freetpu_gemm_register_emitter(freetpu_context_t*      ctx,
                                      void*              user_data);
 
 /*
- * Attach the clean-room C++17 Tensor G5 multi-tile (M, K, N) .dgc0 emitter.
+ * Attach the clean-room C++17 Tensor G5/G6 .dgc0 emitter.
  *
- * `dive_interp_path` loads the external RV64 DIVE interpreter binary (ext[1],
- * 638,977 B raw image, or extracts ext[1] automatically if a .dgc0 file is
- * passed). If NULL or empty, checks `FREETPU_DIVE_INTERP_PATH` and then
+ * `dive_interp_path` loads a target-specific external RV64 DIVE interpreter
+ * (raw image or ext[1] of a .dgc0). Use Santafe on Malibu, not Buenos.
+ * A known incompatible Buenos image returns FREETPU_ERR_UNSUPPORTED on
+ * Malibu; other images are not certified by this check.
+ * If NULL or empty, checks `FREETPU_DIVE_INTERP_PATH` and then
  * probes XDG/FHS/Android locations (`$XDG_DATA_HOME/freetpu/dive_interp_rv64.bin`,
  * `$HOME/.local/share/freetpu/dive_interp_rv64.bin`,
  * `/usr/local/share/freetpu/dive_interp_rv64.bin`,
