@@ -15,7 +15,7 @@ Clean-room hardware topology, kernel device-node contract, and runtime enablemen
 | **EdgeTPU Platform Node** | `/sys/devices/platform/sswrp_tpu@36000000/36558000.santafe` | Live `/sys/class/edgetpu/` symlinks |
 | **EdgeTPU MMIO Regions** | `top` `0x36558000+0x3e9000`, `lpcm` `0x36009000+0xd034`, split `kci` (`0x3650c000`), `vii` (`0x3650e000`), `iif` (`0x36510000`) (`0x2000` each) | [`malibu_hw_defs.h`](../libfreetpu/src/abi/malibu_hw_defs.h) |
 | **EdgeTPU IOMMU & VFIO** | `5` host SIDs (`0x00..0x90` subset) + `3` VFIO guest mailboxes; `36-bit` DMA aperture `0x84000000 + 0xf7bf00000` | [`malibu_hw_defs.h`](../libfreetpu/src/abi/malibu_hw_defs.h) |
-| **EdgeTPU SRAM & OPPs** | `4 MiB` shared SRAM residency knee (`768 KiB` conservative narrow floor), `16` OPPs up to `1286.4 MHz` (`1113.6 MHz` sustained sweet spot), `16` VII credits | [`malibu_profile.hpp`](../freetile/include/freetile/malibu_profile.hpp) |
+| **EdgeTPU SRAM & OPPs** | `4 MiB` shared SRAM residency knee (`640 KiB` narrow SRAM per tile, `4x4` tiles, `10 MiB` total, per compiler target descriptor), `16` OPPs up to `1286.4 MHz` (`1113.6 MHz` sustained sweet spot), `16` VII credits | [`malibu_profile.hpp`](../freetile/include/freetile/malibu_profile.hpp) |
 | **Aurora GXP DSP (`google,gxp-mbu`)** | `2` DSP cores (`0x388a0000+0x240000`, `lpm` `0x38000000+0x40000`), peak `1190.4 MHz`, `3.0 GiB` DMA window (`0x02000000+0xc0000000`) | [`gxp_malibu_uapi.h`](../libfreetpu/src/abi/gxp_malibu_uapi.h) |
 | **HW-IIF Inter-IP Tables** | `iif_wait_table` `0xa1360000+0x20000`, `iif_signal_table` `0xa1380000+0x20000`, `gxp-tpu-mbx-offset` `0x5c000` | [`malibu_hw_defs.h`](../libfreetpu/src/abi/malibu_hw_defs.h) |
 
@@ -39,6 +39,7 @@ Observed on `kodiak` (`Android 17`, Linux `6.12.81-android16-6-gda51e9e59a3c-ab1
   - `/dev/edgetpu-soc` (`iface=1.6`, build `g578042b74fa8`, `fw=1.1`, `credits=16`, `vii=3`, `kci=3`, `fatal=0x0`) executes live INT8 (`M=1`, `64x64`, `128x128`, `512x512`, `max_abs_err=0`) and PT `W8A16` (`M=1`, `{512..2048}x{512..2048}`, `relL2 <= 2.264e-4`, peak `29.54 GB/s` at `1x2048x2048`) via clean-room `santafe_a0` VLIW emission (`FREETPU_STAT_FLAG_CPU_FALLBACK == 0`, zero IOMMU faults).
   - `santafe_a0` VII firmware registration requires `cluster_id = 0` (`FREETPU_CLUSTER_ID` override preserved) and `exec_field_31 = 3` (`tile_group` mask `3`, resolved automatically by `resolve_cluster_id()` / `resolve_tile_group_mask()`).
   - `/dev/gxp` (`iface=1.34`, build `g920d2c6e75f1`, `cores=2`, `max_vd_alloc=15`, `total_iova_size=3072`) supports VD allocation, wake lock acquire/release, monotonic global counter reads (`ctr_delta=2586` under wake lock), DMA-BUF map/unmap (`iova=0xc1ffe000`), and `/dev/iif` fence creation, while non-destructively rejecting legacy direct mailbox commands (`errno=95 EOPNOTSUPP`) in MCU mode.
+- **Telemetry `mmap` buffers:** on the single-cluster `santafe` driver only buffer indices `{0, 1, 8}` (log, trace, hwtrace) are valid; do not map the additional per-core log/trace indices `2..7` declared in the Buenos UAPI header.
 
 ---
 

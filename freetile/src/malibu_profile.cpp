@@ -147,11 +147,14 @@ bool route_malibu_workload(const MalibuRouteRequest& req,
         case MalibuWorkloadPhase::VISION_EMBEDDING: {
             d.engine = prof.tpu.has_nano_core ? MalibuComputeEngine::EDGETPU_NANO
                                               : MalibuComputeEngine::EDGETPU_HEAVY;
-            d.fallback_engine = MalibuComputeEngine::EDGETPU_HEAVY;
+            d.fallback_engine = prof.tpu.has_nano_core ? MalibuComputeEngine::EDGETPU_HEAVY
+                                                       : MalibuComputeEngine::CPU_SME2;
             d.recommended_threads = 1u;
             d.cpu_affinity_mask = 0x03u;  // efficiency cores CPUs 0..1 for lightweight host control
             d.requires_syscall_barrier = false;
-            d.reason = "Route vision embeddings to Darwinn Nano-TPU (~0.77 ms, host CPU/GPU idle)";
+            d.reason = prof.tpu.has_nano_core
+                           ? "Route vision embeddings to Darwinn Nano-TPU (~0.77 ms, host CPU/GPU idle)"
+                           : "Route vision embeddings to Darwinn Heavy EdgeTPU (no Nano core in profile)";
             break;
         }
 

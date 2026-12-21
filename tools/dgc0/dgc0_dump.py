@@ -50,40 +50,7 @@ DWS_STORAGE_TYPES: Dict[int, str] = {
     5: "EXTERNAL",
 }
 
-# Complete platforms::darwinn::dive::OperationInfo enum recovered verbatim
-# from ExternalBuffer[1] (fc_interpreter_buenos.bin @ 0x8dc1c..0x8df62).
-DIVE_OP_NAMES: List[str] = [
-    "NONE",                         # 0
-    "BlockEntrance",                # 1
-    "Branch",                       # 2
-    "Add",                          # 3
-    "ArithmeticLeftShift",          # 4
-    "ArithmeticRightShift",         # 5
-    "BitwiseAnd",                   # 6
-    "BitwiseOr",                    # 7
-    "BitwiseXor",                   # 8
-    "Cast",                         # 9
-    "Div",                          # 10
-    "Rem",                          # 11
-    "Pow",                          # 12
-    "Maximum",                      # 13
-    "Minimum",                      # 14
-    "Mul",                          # 15
-    "Sub",                          # 16
-    "Greater",                      # 17
-    "GreaterEqual",                 # 18
-    "Less",                         # 19
-    "LessEqual",                    # 20
-    "LogicalAnd",                   # 21
-    "LogicalRightShift",            # 22
-    "NotEqual",                     # 23
-    "Copy",                         # 24? (Wait: verify indexing against observed 25=Copy!)
-]
-
-# Exact verified mapping from fc.dgc0/add.dgc0/conv2d.dgc0 + interpreter_buenos.bin strings:
-# Note: in interpreter_buenos.bin, there is one entry ("Equal" or similar) between
-# Greater/NotEqual and Copy, placing Copy at 25, DispatchHardwareInstruction at 47,
-# PutBits at 50, WaitForFenceCompletion at 51, GetTensorAddress at 59, CacheCleanInvalidate at 61.
+# DIVE op type indices, identical on Tensor G5 and G6.
 DIVE_OP_TYPE_MAP: Dict[int, str] = {
     0: "NONE",
     1: "BlockEntrance",
@@ -162,6 +129,9 @@ DIVE_OP_TYPE_MAP: Dict[int, str] = {
     74: "IdpStop",
     75: "Fill",
 }
+
+# Dense index -> name view of DIVE_OP_TYPE_MAP.
+DIVE_OP_NAMES: List[str] = [DIVE_OP_TYPE_MAP[i] for i in range(len(DIVE_OP_TYPE_MAP))]
 
 
 # ---------------------------------------------------------------------------

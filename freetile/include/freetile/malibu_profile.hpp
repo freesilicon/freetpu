@@ -4,7 +4,7 @@
 //
 // Encodes empirical Tensor G6 constants (7-core ARMv9 SME/SME2 1x 0xd8c + 6x 0xd8b,
 // PowerVR CXTP-48-1536 MC1 wave128 + 128 MiB maxStorageBufferRange + BDA, Darwinn
-// gchips-mbu Heavy+Nano Dual-TPU, 68.2 GB/s unified LPDDR5X, Day-1 safe
+// gchips-mbu EdgeTPU (single 4x4 tile cluster), 68.2 GB/s unified LPDDR5X,
 // supports_s4_native = false, Linux 6.12+ PSTATE.SM syscall-boundary flag) and enforces
 // phase-aware routing with zero concurrent LPDDR5X bus saturation.
 //
@@ -111,16 +111,19 @@ struct MalibuGpuProfile {
     uint32_t serialize_workgroups_n_ctx_threshold = kMalibuGpuSerializeNCtxThreshold;
 };
 
+// The Tensor G6 compiler target descriptor specifies one 4x4 tile cluster (16 tiles):
+// 32 cells/tile, 6 compute threads, 8 spline segments, 640 KiB narrow memory per tile
+// (10 MiB total) and 8 KiB low-power wide memory per tile.
 struct MalibuTpuProfile {
     const char* codename = "santafe";
     const char* fw_family = "gchips-mbu";
-    bool dual_heavy_nano = true;
-    bool has_heavy_core = true;
-    bool has_nano_core = true;
-    size_t core_narrow_sram_bytes = 786432u;  // Day-1 conservative floor until unlocked G6 probe
+    bool dual_heavy_nano = false;  // No Heavy+Nano split in the G6 target descriptor
+    bool has_heavy_core = true;    // The single 4x4 cluster
+    bool has_nano_core = false;    // Opt-in only; set true to route vision to EDGETPU_NANO
+    size_t core_narrow_sram_bytes = 655360u;  // 640 KiB per tile (not the 10 MiB total)
     uint32_t async_queue_credits = 16u;
     float estimated_tops = 27.0f;
-    bool supports_s4_native = false;   // Day-1 safe assumption (load-time u8 unpack)
+    bool supports_s4_native = false;   // INT4 activations unsupported on conv ops (u8 unpack)
     bool supports_hw_huffman = false;  // Day-1 safe assumption until unlocked G6 probe
     bool supports_w8a8 = true;
     bool supports_w8a16 = true;
@@ -158,8 +161,8 @@ struct MalibuHardwareProfile {
 // Returns the clean-room empirical Pixel 11 (malibu / Tensor G6 santafe) hardware descriptor.
 const MalibuHardwareProfile& malibu_hardware_profile();
 
-// Returns a FreeTile TargetProfile for Malibu A0 (day-1 safe supports_s4_native=false,
-// supports_mosaic=false, 768 KiB conservative narrow SRAM floor).
+// Returns a FreeTile TargetProfile for Malibu A0 (supports_s4_native=false,
+// supports_mosaic=false, 640 KiB per-tile narrow SRAM ceiling).
 TargetProfile malibu_a0_target_profile();
 
 // Returns true if the given engine saturates the shared 68.2 GB/s LPDDR5X bus under LLM streams.
