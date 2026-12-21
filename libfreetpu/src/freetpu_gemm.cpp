@@ -1329,12 +1329,20 @@ struct MSlice {
 
 std::vector<MSlice> build_m_slices(uint32_t m_dim, uint32_t max_m,
                                    bool builtin_active, bool allow_m_pad,
-                                   bool allow_lt_64x, bool batched_lt) {
+                                   bool allow_lt_64x, bool batched_lt,
+                                   bool force_m1 = false) {
   std::vector<MSlice> out;
   if (!builtin_active) {
     for (uint32_t m0 = 0; m0 < m_dim; m0 += max_m) {
       uint32_t tm = std::min(max_m, m_dim - m0);
       out.push_back({m0, tm, tm});
+    }
+    return out;
+  }
+  if (force_m1) {
+    out.reserve(m_dim);
+    for (uint32_t m0 = 0u; m0 < m_dim; ++m0) {
+      out.push_back({m0, 1u, 1u});
     }
     return out;
   }
@@ -1412,15 +1420,28 @@ uint32_t ceil_lt_1x_dim(uint32_t d, bool prefer_576_for_le_512) {
   return 0u;
 }
 
-std::vector<DimSlice> build_lt_dim_slices(uint32_t dim, uint32_t cap) {
+uint32_t ceil_w8a16_1x_dim(uint32_t d) {
+  if (d <= 512u) return 512u;
+  if (d <= 1024u) return 1024u;
+  if (d <= 1536u) return 1536u;
+  if (d <= 2048u) return 2048u;
+  return 0u;
+}
+
+std::vector<DimSlice> build_lt_dim_slices(uint32_t dim, uint32_t cap,
+                                          bool w8a16_only = false) {
   std::vector<DimSlice> out;
   if (dim == 0u) return out;
   static constexpr uint32_t kSteps[4] = {2048u, 1536u, 1024u, 512u};
   uint32_t off = 0u;
   while (off < dim) {
     uint32_t rem = dim - off;
-    uint32_t padded_rem = ceil_lt_1x_dim(rem, false);
-    if (rem <= cap && (rem < 512u || (padded_rem != 0u && padded_rem <= cap))) {
+    uint32_t padded_rem = w8a16_only ? ceil_w8a16_1x_dim(rem)
+                                     : ceil_lt_1x_dim(rem, false);
+    const bool fits_rem = w8a16_only
+        ? (rem <= cap && padded_rem != 0u && padded_rem <= cap)
+        : (rem <= cap && (rem < 512u || (padded_rem != 0u && padded_rem <= cap)));
+    if (fits_rem) {
       out.push_back({off, rem});
       break;
     }
@@ -1442,13 +1463,22 @@ std::vector<DimSlice> build_lt_dim_slices(uint32_t dim, uint32_t cap) {
 }
 
 bool try_lt_1x_hw_dims(uint32_t tk, uint32_t tn, uint32_t max_k, uint32_t max_n,
-                       uint32_t* out_hw_k, uint32_t* out_hw_n) {
-  if (tk < 192u || tn < 192u || (tk < 512u && tn < 512u)) return false;
+                       uint32_t* out_hw_k, uint32_t* out_hw_n,
+                       bool w8a16_only = false) {
   if (max_k < 512u || max_n < 512u) return false;
-  bool pref_n_576 = (tk == 576u && tn <= 512u && max_n >= 576u);
-  bool pref_k_576 = (tn == 576u && tk <= 512u && max_k >= 576u);
-  uint32_t hk = ceil_lt_1x_dim(tk, pref_k_576);
-  uint32_t hn = ceil_lt_1x_dim(tn, pref_n_576);
+  uint32_t hk = 0u;
+  uint32_t hn = 0u;
+  if (w8a16_only) {
+    if (tk == 0u || tn == 0u) return false;
+    hk = ceil_w8a16_1x_dim(tk);
+    hn = ceil_w8a16_1x_dim(tn);
+  } else {
+    if (tk < 192u || tn < 192u || (tk < 512u && tn < 512u)) return false;
+    bool pref_n_576 = (tk == 576u && tn <= 512u && max_n >= 576u);
+    bool pref_k_576 = (tn == 576u && tk <= 512u && max_k >= 576u);
+    hk = ceil_lt_1x_dim(tk, pref_k_576);
+    hn = ceil_lt_1x_dim(tn, pref_n_576);
+  }
   if (hk == 0u || hn == 0u || hk > max_k || hn > max_n) return false;
   *out_hw_k = hk;
   *out_hw_n = hn;
@@ -1561,7 +1591,8 @@ std::vector<TileRect> build_tile_rects(uint32_t hw_m,
                                        bool allow_lt,
                                        bool lt_enabled,
                                        bool blt_enabled,
-                                       bool malibu_i8 = false) {
+                                       bool malibu_i8 = false,
+                                       bool w8a16_only = false) {
   std::vector<TileRect> out;
   if (builtin_active && allow_lt && blt_enabled &&
       hw_m == 64u && max_k >= 512u && max_n >= 128u &&
@@ -1582,15 +1613,15 @@ std::vector<TileRect> build_tile_rects(uint32_t hw_m,
   }
   if (builtin_active && allow_lt && lt_enabled &&
       hw_m == 1u && max_k >= 512u && max_n >= 512u &&
-      k_dim >= 192u && n_dim >= 192u && (k_dim >= 512u || n_dim >= 512u)) {
+      (w8a16_only || (k_dim >= 192u && n_dim >= 192u && (k_dim >= 512u || n_dim >= 512u)))) {
     const uint32_t k_cap = std::min<uint32_t>(max_k, 2048u);
     const uint32_t n_cap = std::min<uint32_t>(max_n, 2048u);
-    std::vector<DimSlice> ks = build_lt_dim_slices(k_dim, k_cap);
-    std::vector<DimSlice> ns = build_lt_dim_slices(n_dim, n_cap);
+    std::vector<DimSlice> ks = build_lt_dim_slices(k_dim, k_cap, w8a16_only);
+    std::vector<DimSlice> ns = build_lt_dim_slices(n_dim, n_cap, w8a16_only);
     for (const DimSlice& ks_i : ks) {
       for (const DimSlice& ns_j : ns) {
         uint32_t hk = 0u, hn = 0u;
-        if (try_lt_1x_hw_dims(ks_i.len, ns_j.len, k_cap, n_cap, &hk, &hn)) {
+        if (try_lt_1x_hw_dims(ks_i.len, ns_j.len, k_cap, n_cap, &hk, &hn, w8a16_only)) {
           out.push_back({ks_i.off, ks_i.len, ns_j.off, ns_j.len, hk, hn});
         } else {
           append_small_tile_rects(hw_m, ks_i.off, ks_i.len, ns_j.off, ns_j.len,
@@ -1625,7 +1656,8 @@ void build_scheduled_groups(uint32_t hw_m,
                             bool blt_enabled,
                             bool horiz_fusion,
                             std::vector<ScheduledGroup>* out,
-                            bool malibu_i8 = false) {
+                            bool malibu_i8 = false,
+                            bool w8a16_only = false) {
   out->clear();
 
   auto append_unfused_range = [&](uint32_t job_idx, uint32_t k0, uint32_t tk,
@@ -1700,12 +1732,13 @@ void build_scheduled_groups(uint32_t hw_m,
 
   // Horizontal fusion fast path for M=1 decode (lt_1x*)
   if (builtin_active && horiz_fusion && lt_enabled && num_jobs >= 2u &&
-      hw_m == 1u && max_k >= 512u && max_n >= 512u && k_dim >= 192u) {
+      hw_m == 1u && max_k >= 512u && max_n >= 512u &&
+      (w8a16_only || k_dim >= 192u)) {
     const uint32_t k_cap = std::min<uint32_t>(max_k, 2048u);
     const uint32_t n_cap = std::min<uint32_t>(max_n, 2048u);
-    std::vector<DimSlice> ks = build_lt_dim_slices(k_dim, k_cap);
+    std::vector<DimSlice> ks = build_lt_dim_slices(k_dim, k_cap, w8a16_only);
     for (const DimSlice& ks_i : ks) {
-      if (ks_i.len < 192u) {
+      if (!w8a16_only && ks_i.len < 192u) {
         for (uint32_t j = 0u; j < num_jobs; ++j) {
           append_unfused_range(j, ks_i.off, ks_i.len, 0u, jobs[j].n_dim);
         }
@@ -1713,14 +1746,14 @@ void build_scheduled_groups(uint32_t hw_m,
       }
       std::vector<ScheduledGroup> bins;
       for (uint32_t j = 0u; j < num_jobs; ++j) {
-        std::vector<DimSlice> ns = build_lt_dim_slices(jobs[j].n_dim, n_cap);
+        std::vector<DimSlice> ns = build_lt_dim_slices(jobs[j].n_dim, n_cap, w8a16_only);
         for (const DimSlice& ns_j : ns) {
           bool placed = false;
           for (ScheduledGroup& b : bins) {
             if (b.num_subs < kMaxFusedSubs && b.tn_total + ns_j.len <= n_cap) {
               uint32_t test_hk = 0u, test_hn = 0u;
               if (try_lt_1x_hw_dims(ks_i.len, b.tn_total + ns_j.len,
-                                    k_cap, n_cap, &test_hk, &test_hn)) {
+                                    k_cap, n_cap, &test_hk, &test_hn, w8a16_only)) {
                 b.subs[b.num_subs++] = {j, ns_j.off, ns_j.len, b.tn_total};
                 b.tn_total += ns_j.len;
                 b.hw_k = test_hk;
@@ -1738,7 +1771,7 @@ void build_scheduled_groups(uint32_t hw_m,
             b.num_subs = 1u;
             b.subs[0] = {j, ns_j.off, ns_j.len, 0u};
             uint32_t hk = 0u, hn = 0u;
-            if (try_lt_1x_hw_dims(ks_i.len, ns_j.len, k_cap, n_cap, &hk, &hn)) {
+            if (try_lt_1x_hw_dims(ks_i.len, ns_j.len, k_cap, n_cap, &hk, &hn, w8a16_only)) {
               b.hw_k = hk;
               b.hw_n = hn;
             }
@@ -1772,7 +1805,7 @@ void build_scheduled_groups(uint32_t hw_m,
   for (uint32_t j = 0u; j < num_jobs; ++j) {
     std::vector<TileRect> jtiles = build_tile_rects(
         hw_m, k_dim, jobs[j].n_dim, max_k, max_n, FREETPU_QK8_0,
-        builtin_active, true, lt_enabled, blt_enabled, malibu_i8);
+        builtin_active, true, lt_enabled, blt_enabled, malibu_i8, w8a16_only);
     for (const TileRect& tr : jtiles) {
       ScheduledGroup g {};
       g.k0 = tr.k0;
@@ -2736,7 +2769,9 @@ static void split_scheduled_group_subs(const ScheduledGroup& grp,
                                 uint32_t max_k,
                                 uint32_t max_n,
                                 bool builtin_active,
-                                std::vector<ScheduledGroup>* out) {
+                                std::vector<ScheduledGroup>* out,
+                                bool malibu_i8 = false,
+                                bool w8a16_only = false) {
   out->clear();
   const uint32_t k0 = grp.k0;
   const uint32_t tk = grp.tk;
@@ -2756,12 +2791,12 @@ static void split_scheduled_group_subs(const ScheduledGroup& grp,
       if (sh_k > 0u && sh_k <= k_cap && sh_n <= n_cap && is_lt_64x_shape(64u, sh_k, sh_n)) {
         rects.push_back({k0, tk, sub.n0, sub.tn, sh_k, sh_n});
       }
-    } else if (hw_m == 1u && try_lt_1x_hw_dims(tk, sub.tn, k_cap, n_cap, &sh_k, &sh_n)) {
+    } else if (hw_m == 1u && try_lt_1x_hw_dims(tk, sub.tn, k_cap, n_cap, &sh_k, &sh_n, w8a16_only)) {
       rects.push_back({k0, tk, sub.n0, sub.tn, sh_k, sh_n});
     }
     if (rects.empty()) {
       append_small_tile_rects(hw_m, k0, tk, sub.n0, sub.tn, max_k, max_n,
-                              FREETPU_QK8_0, builtin_active, &rects);
+                              FREETPU_QK8_0, builtin_active, &rects, malibu_i8);
     }
     for (const TileRect& r : rects) {
       ScheduledGroup sg {};
@@ -3361,11 +3396,13 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
   std::vector<int8_t>& b_tile = ctx->gemm_bq_scratch;
   std::vector<uint8_t> packed_tile;
 
+  const bool is_malibu = (ctx->detected_target == FREETPU_TARGET_MALIBU);
   const bool allow_m_pad = (zp_a == 0 && zp_b == 0);
-  const bool allow_lt_64x = allow_m_pad && k_dim >= 256u && n_dim >= 128u &&
+  const bool allow_lt_64x = !is_malibu && allow_m_pad && k_dim >= 256u && n_dim >= 128u &&
                             max_k >= 512u && max_n >= 128u;
   std::vector<ob::MSlice> m_slices = ob::build_m_slices(
-      m_dim, max_m, builtin_active, allow_m_pad, allow_lt_64x, blt_enabled);
+      m_dim, max_m, builtin_active, allow_m_pad, allow_lt_64x, blt_enabled,
+      builtin_active && is_malibu);
 
   for (const ob::MSlice& ms : m_slices) {
     const uint32_t m0 = ms.m0;
@@ -3655,6 +3692,7 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
 
       if (!tile_handled_by_hw) {
         used_cpu_fallback = true;
+        ctx->prof.cpu_fallbacks += 1u;
         ob::cpu_matmul_int8_tile(a_mk, b_nk, c_mn, k_dim, n_dim,
                                  m0, tm, k0, tk, n0, tn, zp_a, zp_b);
       }
@@ -4382,22 +4420,28 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
   std::vector<uint8_t> packed_tile;
   std::vector<ob::ScheduledGroup> groups;
 
-  const bool allow_lt_64x = ob::compute_allow_lt_64x(
+  const bool is_malibu = (ctx->detected_target == FREETPU_TARGET_MALIBU);
+  const bool malibu_w8a16 = is_malibu && builtin_active && hw_transport && w8a16_mode == 1u;
+  const bool allow_lt_64x = !is_malibu && ob::compute_allow_lt_64x(
       k_dim, jobs, num_jobs, max_k, max_n, builtin_active, lt_enabled, blt_enabled,
       horiz_fusion, &groups);
 
   std::vector<ob::MSlice> m_slices = ob::build_m_slices(
-      m_dim, max_m, builtin_active, true, allow_lt_64x, blt_enabled);
+      m_dim, max_m, builtin_active, true, allow_lt_64x, blt_enabled,
+      builtin_active && is_malibu);
 
+  uint32_t last_hw_m = 0xFFFFFFFFu;
   for (const ob::MSlice& ms : m_slices) {
     const uint32_t m0 = ms.m0;
     const uint32_t tm = ms.tm;
     const uint32_t hw_m = ms.hw_m;
 
-    ob::build_scheduled_groups(hw_m, k_dim, jobs, num_jobs, max_k, max_n,
-                               builtin_active, lt_enabled, blt_enabled,
-                               horiz_fusion, &groups,
-                               ctx->detected_target == FREETPU_TARGET_MALIBU);
+    if (hw_m != last_hw_m) {
+      ob::build_scheduled_groups(hw_m, k_dim, jobs, num_jobs, max_k, max_n,
+                                 builtin_active, lt_enabled, blt_enabled,
+                                 horiz_fusion, &groups, is_malibu, malibu_w8a16);
+      last_hw_m = hw_m;
+    }
 
     row_s_a.resize(tm);
     uint32_t cached_a_k0 = 0xFFFFFFFFu;
@@ -4423,7 +4467,8 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
       // Helper to split a rejected multi-sub horizontal fusion cleanly into 1-sub groups.
       auto fallback_split_subs = [&]() -> freetpu_status_t {
         std::vector<ob::ScheduledGroup> split_groups;
-        ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active, &split_groups);
+        ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active,
+                                       &split_groups, is_malibu, malibu_w8a16);
         for (const ob::ScheduledGroup& sg : split_groups) {
           freetpu_status_t sst = self_ref(sg, self_ref);
           if (sst != FREETPU_OK) return sst;
@@ -4436,7 +4481,7 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
         // Decide whether this tile uses opt-in native 7-chunk PT W8A16(FP16)
         // (full FP32 accumulator, zero activation quantization).
         const bool tile_use_w8a16 =
-            builtin_active && !ctx->mock_mode && w8a16_mode == 1u &&
+            builtin_active && hw_transport && w8a16_mode == 1u &&
             hw_m == 1u && ob::is_w8a16_pt_1x_shape(1u, hw_k, hw_n, ctx->detected_target);
 
         // 1. Quantize/prepare shared A ONCE per (k0, tk, hw_k, tile_use_w8a16) across sibling tiles
@@ -4846,6 +4891,7 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
           }
         }
         used_cpu_fallback = true;
+        ctx->prof.cpu_fallbacks += 1u;
         for (uint32_t si = 0u; si < num_subs; ++si) {
           const ob::FusedSubSlice& sub = grp.subs[si];
           const freetpu_gemm_f32_quant_job_t& job = jobs[sub.job_idx];
@@ -4985,11 +5031,15 @@ freetpu_status_t freetpu_gemm_prepack_quant_batch(freetpu_context_t*            
   std::vector<int8_t>& b_q_tile = ctx->gemm_bq_scratch;
   std::vector<ob::ScheduledGroup> groups;
 
-  const bool allow_lt_64x = ob::compute_allow_lt_64x(
+  const bool hw_transport = ob::has_hw_transport(ctx);
+  const bool is_malibu = (ctx->detected_target == FREETPU_TARGET_MALIBU);
+  const bool malibu_w8a16 = is_malibu && builtin_active && hw_transport && w8a16_mode == 1u;
+  const bool allow_lt_64x = !is_malibu && ob::compute_allow_lt_64x(
       k_dim, jobs, num_jobs, max_k, max_n, builtin_active, lt_enabled, blt_enabled,
       horiz_fusion, &groups);
   std::vector<ob::MSlice> m_slices = ob::build_m_slices(
-      m_hint, max_m, builtin_active, true, allow_lt_64x, blt_enabled);
+      m_hint, max_m, builtin_active, true, allow_lt_64x, blt_enabled,
+      builtin_active && is_malibu);
 
   std::vector<uint32_t> seen_hw_m;
   seen_hw_m.reserve(m_slices.size());
@@ -5003,15 +5053,14 @@ freetpu_status_t freetpu_gemm_prepack_quant_batch(freetpu_context_t*            
 
     ob::build_scheduled_groups(hw_m, k_dim, jobs, num_jobs, max_k, max_n,
                                builtin_active, lt_enabled, blt_enabled,
-                               horiz_fusion, &groups,
-                               ctx->detected_target == FREETPU_TARGET_MALIBU);
+                               horiz_fusion, &groups, is_malibu, malibu_w8a16);
 
     auto prepack_group = [&](const ob::ScheduledGroup& grp, auto& self_ref) -> freetpu_status_t {
       const uint32_t hw_k = grp.hw_k;
       const uint32_t hw_n = grp.hw_n;
       const uint32_t num_subs = grp.num_subs;
       const bool tile_use_w8a16 =
-          !ctx->mock_mode && w8a16_mode == 1u &&
+          hw_transport && w8a16_mode == 1u &&
           hw_m == 1u && ob::is_w8a16_pt_1x_shape(1u, hw_k, hw_n, ctx->detected_target);
       const bool is_lt64_tile = (!tile_use_w8a16) && ob::is_lt_64x_shape(hw_m, hw_k, hw_n);
       const uint32_t pack_fmt = tile_use_w8a16 ? 2u : (is_lt64_tile ? 1u : 0u);
@@ -5032,7 +5081,8 @@ freetpu_status_t freetpu_gemm_prepack_quant_batch(freetpu_context_t*            
       ob::CachedWeightTile* w_tile = (it != ctx->weight_cache_map.end()) ? it->second : nullptr;
       if (w_tile && w_tile->rejected_fusion) {
         std::vector<ob::ScheduledGroup> split_groups;
-        ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active, &split_groups);
+        ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active,
+                                       &split_groups, is_malibu, malibu_w8a16);
         for (const ob::ScheduledGroup& sg : split_groups) {
           freetpu_status_t sst = self_ref(sg, self_ref);
           if (sst != FREETPU_OK) return sst;
@@ -5060,7 +5110,8 @@ freetpu_status_t freetpu_gemm_prepack_quant_batch(freetpu_context_t*            
         }
         if (rejected_fusion) {
           std::vector<ob::ScheduledGroup> split_groups;
-          ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active, &split_groups);
+          ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active,
+                                         &split_groups, is_malibu, malibu_w8a16);
           for (const ob::ScheduledGroup& sg : split_groups) {
             freetpu_status_t sst = self_ref(sg, self_ref);
             if (sst != FREETPU_OK) return sst;
@@ -5088,6 +5139,13 @@ freetpu_status_t freetpu_gemm_prepack_quant_batch(freetpu_context_t*            
         ob::CachedGraph* entry = nullptr;
         bool was_hit = false;
         if (ob::acquire_tile_entry(ctx, emitter, emitter_ud, desc, &entry, &was_hit) == FREETPU_OK) {
+          if (!was_hit) local_stats.graphs_precompiled += 1u;
+          ob::release_tile_entry(ctx, entry);
+        }
+      } else {
+        ob::CachedGraph* entry = nullptr;
+        bool was_hit = false;
+        if (ob::acquire_w8a16_pt_1x_entry(ctx, hw_k, hw_n, 1.0f, 0u, &entry, &was_hit) == FREETPU_OK) {
           if (!was_hit) local_stats.graphs_precompiled += 1u;
           ob::release_tile_entry(ctx, entry);
         }

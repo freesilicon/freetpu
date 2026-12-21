@@ -505,6 +505,7 @@ struct ProfileCounters {
   uint64_t swiglu_calls = 0;
   uint64_t swiglu_chunks_chained = 0;
   uint64_t swiglu_fallbacks = 0;
+  uint64_t cpu_fallbacks = 0;
 };
 
 // Token-invariant weight-tile output scale ratio D and activation outlier/RMS helpers (freetpu_gemm.cpp).

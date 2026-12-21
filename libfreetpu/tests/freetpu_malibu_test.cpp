@@ -4,12 +4,17 @@
 
 #include "freetpu.h"
 #include "freetpu_internal.h"
+#include "freetpu_quant_unpack.hpp"
 #include "malibu_hw_defs.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <random>
 #include <vector>
 
 namespace {
@@ -330,6 +335,379 @@ void test_santafe_dgc0_synthesis() {
   std::printf("[PASS] test_santafe_dgc0_synthesis\n");
 }
 
+void test_default_w8a16_mode_by_target() {
+  ::unsetenv("FREETPU_W8A16");
+
+  // Tensor G6 defaults to W8A16 enabled unless FREETPU_W8A16 is explicitly set.
+  ::setenv("FREETPU_TARGET", "malibu", 1);
+  freetpu_config_t cfg = freetpu_config_default();
+  cfg.mock_mode = 1;
+  freetpu_context_t* ctx = nullptr;
+  CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK);
+  CHECK(ctx->detected_target == FREETPU_TARGET_MALIBU);
+  CHECK(ctx->w8a16_mode == 1u);
+  freetpu_context_destroy(ctx);
+  ctx = nullptr;
+
+  ::setenv("FREETPU_W8A16", "0", 1);
+  CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK);
+  CHECK(ctx->detected_target == FREETPU_TARGET_MALIBU);
+  CHECK(ctx->w8a16_mode == 0u);
+  freetpu_context_destroy(ctx);
+  ctx = nullptr;
+
+  // Tensor G5 keeps W8A16 opt-in (default 0).
+  ::unsetenv("FREETPU_W8A16");
+  ::setenv("FREETPU_TARGET", "buenos_a0", 1);
+  CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK);
+  CHECK(ctx->detected_target == FREETPU_TARGET_BUENOS_A0);
+  CHECK(ctx->w8a16_mode == 0u);
+  freetpu_context_destroy(ctx);
+  ctx = nullptr;
+
+  ::unsetenv("FREETPU_TARGET");
+  std::printf("[PASS] test_default_w8a16_mode_by_target\n");
+}
+
+uint16_t test_f32_to_f16_rne(float f) {
+  uint32_t x = 0u;
+  std::memcpy(&x, &f, sizeof(x));
+  const uint32_t sign = (x >> 16) & 0x8000u;
+  const int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+  uint32_t mant = x & 0x007FFFFFu;
+  if (exp <= 0) {
+    if (exp < -10) return static_cast<uint16_t>(sign);
+    mant |= 0x00800000u;
+    const uint32_t shift = static_cast<uint32_t>(14 - exp);
+    const uint32_t half = 1u << (shift - 1u);
+    uint32_t res = mant >> shift;
+    if ((mant & ((1u << shift) - 1u)) > half ||
+        ((mant & ((1u << shift) - 1u)) == half && (res & 1u))) {
+      ++res;
+    }
+    return static_cast<uint16_t>(sign | res);
+  }
+  if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+  const uint32_t round_bit = 0x00001000u;
+  if ((mant & 0x00001FFFu) > round_bit ||
+      ((mant & 0x00001FFFu) == round_bit && (mant & 0x00002000u))) {
+    mant += 0x00002000u;
+    if (mant & 0x00800000u) {
+      mant = 0u;
+      const int32_t nexp = exp + 1;
+      if (nexp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+      return static_cast<uint16_t>(sign | (static_cast<uint32_t>(nexp) << 10));
+    }
+  }
+  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+}
+
+void build_mock_vii_resp(uint8_t out[LITEBUF_VII_RESPONSE_BYTES],
+                         uint16_t resp_type,
+                         uint64_t exec_us = 0u) {
+  std::memset(out, 0, LITEBUF_VII_RESPONSE_BYTES);
+  struct litebuf_header hdr {};
+  hdr.schema_id = LITEBUF_SCHEMA_RUNTIME_MESSAGES;
+  hdr.log2_alignment = LITEBUF_LOG2_ALIGN_16;
+  hdr.root_offset = LITEBUF_HEADER_SIZE;
+  std::memcpy(out, &hdr, sizeof(hdr));
+  struct litebuf_vii_response_root root {};
+  root.table_size = 12u;
+  root.union_offset = 16;
+  root.union_type = resp_type;
+  std::memcpy(out + LITEBUF_HEADER_SIZE, &root, sizeof(root));
+  if (resp_type == LITEBUF_VII_RESP_EXECUTE) {
+    uint16_t m_sz = 12u;
+    uint32_t lo = static_cast<uint32_t>(exec_us & 0xffffffffu);
+    uint32_t hi = static_cast<uint32_t>(exec_us >> 32);
+    std::memcpy(out + 0x20u, &m_sz, 2u);
+    std::memcpy(out + 0x24u, &lo, 4u);
+    std::memcpy(out + 0x28u, &hi, 4u);
+  }
+}
+
+void test_q8_0_w8a16_quant_batch_via_hooks() {
+  struct HookTransport {
+    struct Pending {
+      uint64_t seq = 0u;
+      uint16_t cmd_type = 0u;
+      uint64_t in_iova = 0u;
+      uint64_t out_iova = 0u;
+      uint64_t param_iova = 0u;
+      uint32_t hw_k = 0u;
+      uint32_t hw_n = 0u;
+    };
+    uint64_t clock_ns = 1'000'000'000ULL;
+    uint32_t next_handle = 0x4000u;
+    std::deque<Pending> q;
+
+    static const uint8_t* find_ptr(freetpu_context* ctx, uint64_t iova, bool is_input, bool is_param) {
+      if (!is_param) {
+        const auto& a4k = is_input ? ctx->gemm_in_bufs_4k : ctx->gemm_out_bufs_4k;
+        const auto& astd = is_input ? ctx->gemm_in_bufs : ctx->gemm_out_bufs;
+        for (uint32_t i = 0u; i < FREETPU_MAX_CREDITS; ++i) {
+          if (a4k[i] && a4k[i]->slab.iova == iova) return a4k[i]->slab.data;
+          if (astd[i] && astd[i]->slab.iova == iova) return astd[i]->slab.data;
+        }
+        return nullptr;
+      }
+      for (const ob::CachedWeightTile* t : ctx->weight_cache_lru) {
+        if (t && t->ext2_buf && t->ext2_buf->slab.iova == iova) {
+          return t->ext2_buf->slab.data;
+        }
+      }
+      return nullptr;
+    }
+
+    static uint64_t now_ns(void* ud) { return static_cast<HookTransport*>(ud)->clock_ns; }
+
+    static int submit_cmd(freetpu_context* ctx,
+                          const void* outer_buf,
+                          size_t outer_len,
+                          uint64_t seq,
+                          int* out_errno,
+                          void* ud) {
+      auto* t = static_cast<HookTransport*>(ud);
+      const auto* p = static_cast<const uint8_t*>(outer_buf);
+      struct litebuf_header hdr{};
+      struct litebuf_vii_command_root root{};
+      std::memcpy(&hdr, p, sizeof(hdr));
+      std::memcpy(&root, p + hdr.root_offset, sizeof(root));
+      Pending pe{};
+      pe.seq = seq;
+      pe.cmd_type = root.union_type;
+      if (root.union_type == LITEBUF_VII_CMD_EXECUTE) {
+        struct litebuf_vii_execute vex{};
+        std::memcpy(&vex, p + hdr.root_offset + root.union_offset, sizeof(vex));
+        const uint8_t* inner = nullptr;
+        for (uint32_t i = 0u; i < ctx->credit_size; ++i) {
+          if (ctx->credits[i].exec_cmd_buf &&
+              ctx->credits[i].exec_cmd_buf->slab.iova == vex.dive_cmd_address) {
+            inner = ctx->credits[i].exec_cmd_buf->slab.data;
+            break;
+          }
+        }
+        if (!inner || outer_len == 0u) {
+          if (out_errno) *out_errno = EINVAL;
+          return -1;
+        }
+        struct litebuf_header dhdr{};
+        struct litebuf_dive_command_root droot{};
+        std::memcpy(&dhdr, inner, sizeof(dhdr));
+        std::memcpy(&droot, inner + dhdr.root_offset, sizeof(droot));
+        const uint8_t* dex_p = inner + dhdr.root_offset + droot.union_offset;
+        struct litebuf_dive_execute dex{};
+        std::memcpy(&dex, dex_p, sizeof(dex));
+        struct litebuf_dive_buffer_slice in_sl{}, out_sl{}, p_sl{};
+        std::memcpy(&in_sl, dex_p + dex.inputs_offset, sizeof(in_sl));
+        std::memcpy(&out_sl, dex_p + dex.outputs_offset, sizeof(out_sl));
+        std::memcpy(&p_sl, dex_p + dex.parameters_offset, sizeof(p_sl));
+        pe.in_iova = in_sl.address;
+        pe.out_iova = out_sl.address;
+        pe.param_iova = p_sl.address;
+        pe.hw_k = static_cast<uint32_t>(in_sl.size_bytes / sizeof(float));
+        pe.hw_n = static_cast<uint32_t>(out_sl.size_bytes / sizeof(float));
+        if (!ob::is_w8a16_pt_1x_shape(1u, pe.hw_k, pe.hw_n, FREETPU_TARGET_MALIBU) ||
+            p_sl.size_bytes != static_cast<uint64_t>(pe.hw_k) * pe.hw_n) {
+          if (out_errno) *out_errno = EINVAL;
+          return -1;
+        }
+      }
+      t->q.push_back(pe);
+      return 0;
+    }
+
+    static int pop_resp(freetpu_context* ctx,
+                        uint8_t resp_buf[LITEBUF_VII_RESPONSE_BYTES],
+                        uint64_t* out_seq,
+                        uint16_t* out_code,
+                        int* out_errno,
+                        void* ud) {
+      auto* t = static_cast<HookTransport*>(ud);
+      if (t->q.empty()) {
+        if (out_errno) *out_errno = ENOENT;
+        return -1;
+      }
+      const Pending item = t->q.front();
+      t->q.pop_front();
+      *out_seq = item.seq;
+      *out_code = 0u;
+      t->clock_ns += 50'000ULL;
+      if (item.cmd_type == LITEBUF_VII_CMD_REGISTER_MODEL) {
+        build_mock_vii_resp(resp_buf, LITEBUF_VII_RESP_REGISTER_MODEL);
+        uint16_t m_sz = 8u;
+        uint32_t handle = t->next_handle++;
+        std::memcpy(resp_buf + 0x20u, &m_sz, 2u);
+        std::memcpy(resp_buf + 0x24u, &handle, 4u);
+      } else if (item.cmd_type == LITEBUF_VII_CMD_EXECUTE) {
+        const float* in_ptr =
+            reinterpret_cast<const float*>(find_ptr(ctx, item.in_iova, true, false));
+        float* out_ptr =
+            const_cast<float*>(reinterpret_cast<const float*>(find_ptr(ctx, item.out_iova, false, false)));
+        const uint8_t* w_ext2 = find_ptr(ctx, item.param_iova, false, true);
+        if (!in_ptr || !out_ptr || !w_ext2) {
+          if (out_errno) *out_errno = EFAULT;
+          return -1;
+        }
+        const size_t grp_stride = static_cast<size_t>(item.hw_k / 2u) * 64u;
+        for (uint32_t n = 0u; n < item.hw_n; ++n) {
+          const uint32_t ng = n / 32u;
+          const uint32_t ni = n % 32u;
+          const uint8_t* gbase = w_ext2 + static_cast<size_t>(ng) * grp_stride + ni * 2u;
+          float acc = 0.0f;
+          for (uint32_t kp = 0u; kp < item.hw_k / 2u; ++kp) {
+            const uint8_t* blk = gbase + static_cast<size_t>(kp) * 64u;
+            const int8_t w0 = static_cast<int8_t>(blk[0] ^ 0x80u);
+            const int8_t w1 = static_cast<int8_t>(blk[1] ^ 0x80u);
+            acc += ob::round_f32_to_fp16_f32(in_ptr[kp * 2u + 0u]) * static_cast<float>(w0);
+            acc += ob::round_f32_to_fp16_f32(in_ptr[kp * 2u + 1u]) * static_cast<float>(w1);
+          }
+          out_ptr[n] = acc;
+        }
+        build_mock_vii_resp(resp_buf, LITEBUF_VII_RESP_EXECUTE, 42u);
+      } else {
+        build_mock_vii_resp(resp_buf, LITEBUF_VII_RESP_VOID_OK);
+      }
+      return 0;
+    }
+
+    static int poll_fds(freetpu_context*, int, bool* out_resp, bool* out_err, int*, void* ud) {
+      auto* t = static_cast<HookTransport*>(ud);
+      *out_err = false;
+      *out_resp = !t->q.empty();
+      return *out_resp ? 1 : 0;
+    }
+  };
+
+  ::unsetenv("FREETPU_W8A16");
+  ::setenv("FREETPU_TARGET", "malibu", 1);
+
+  HookTransport transport{};
+  ob::DeviceTestHooks hooks{};
+  hooks.user_data = &transport;
+  hooks.now_ns = &HookTransport::now_ns;
+  hooks.submit_cmd = &HookTransport::submit_cmd;
+  hooks.pop_resp = &HookTransport::pop_resp;
+  hooks.poll_fds = &HookTransport::poll_fds;
+
+  freetpu_config_t cfg = freetpu_config_default();
+  cfg.mock_mode = 1;
+  freetpu_context_t* ctx = nullptr;
+  CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK);
+  ctx->test_hooks = &hooks;
+  ctx->detected_target = FREETPU_TARGET_MALIBU;
+  ctx->w8a16_mode = 1u;
+  ctx->builtin_emitter_active = true;
+  ctx->builtin_dive_interp.assign(1024u, 0x13u);
+  ctx->gemm_emitter = reinterpret_cast<freetpu_gemm_emitter_fn>(1);
+
+  std::mt19937 rng(7331u);
+  auto make_q8 = [&](uint32_t n, uint32_t k) {
+    const uint32_t nb = k / FREETPU_QK8_0;
+    std::vector<freetpu_block_q8_0_t> w(static_cast<size_t>(n) * nb);
+    std::uniform_real_distribution<float> sd(0.005f, 0.02f);
+    std::uniform_int_distribution<int> qd(-127, 127);
+    for (auto& blk : w) {
+      blk.d = test_f32_to_f16_rne(sd(rng));
+      for (uint32_t j = 0u; j < FREETPU_QK8_0; ++j) blk.qs[j] = static_cast<int8_t>(qd(rng));
+    }
+    return w;
+  };
+  auto check_rel = [&](const std::vector<float>& got, const std::vector<float>& ref) {
+    double e2 = 0.0, n2 = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+      const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+      e2 += d * d;
+      n2 += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+    }
+    const double rel = (n2 > 0.0) ? std::sqrt(e2 / n2) : std::sqrt(e2);
+    CHECK(rel < 1e-2);
+  };
+
+  struct Shape { uint32_t m, k, n; };
+  const Shape shapes[] = {
+      {1u, 576u, 576u},
+      {1u, 576u, 192u},
+      {1u, 896u, 128u},
+      {1u, 896u, 4864u},
+      {4u, 576u, 1536u},
+      {1u, 32u, 32u},
+  };
+  CHECK(freetpu_context_set_profile(ctx, 1) == FREETPU_OK);
+  for (const Shape& s : shapes) {
+    auto w = make_q8(s.n, s.k);
+    std::vector<float> a(static_cast<size_t>(s.m) * s.k);
+    std::normal_distribution<float> ad(0.0f, 1.0f);
+    for (float& v : a) v = ad(rng);
+    std::vector<float> c(static_cast<size_t>(s.m) * s.n, -123.0f);
+    std::vector<float> ref(c.size(), 0.0f);
+    ob::quant::cpu_matmul_f32_tile(FREETPU_QUANT_Q8_0, a.data(), w.data(), ref.data(),
+                                   s.k, s.n, 0u, s.m, 0u, s.k, 0u, s.n);
+
+    freetpu_gemm_f32_quant_job_t pj{};
+    pj.b_nk = w.data();
+    pj.n_dim = s.n;
+    pj.activation = FREETPU_ACT_NONE;
+    freetpu_gemm_f32_quant_job_set_type(&pj, FREETPU_QUANT_Q8_0);
+    freetpu_prepack_stats_t ps{};
+    CHECK(freetpu_gemm_prepack_quant_batch(ctx, s.m, s.k, &pj, 1u, &ps) == FREETPU_OK);
+    CHECK(ps.tiles_prepacked > 0u);
+
+    freetpu_invoke_stats_t st{};
+    CHECK(freetpu_gemm_matmul_f32_q8_0(ctx, a.data(), w.data(), c.data(), s.m, s.k, s.n, &st) == FREETPU_OK);
+    CHECK((st.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) == 0u);
+    CHECK((st.flags & FREETPU_STAT_FLAG_EMITTER_USED) != 0u);
+    CHECK(st.tiles_dispatched > 0u);
+    CHECK(st.hw_execution_us > 0u);
+    check_rel(c, ref);
+  }
+
+  // Horizontally fused Q+K+V (576, 576+192+192 -> 1 tile of 1x1024x1024)
+  {
+    const uint32_t k = 576u, nq = 576u, nk = 192u, nv = 192u;
+    auto wq = make_q8(nq, k);
+    auto wk = make_q8(nk, k);
+    auto wv = make_q8(nv, k);
+    std::vector<float> a(k);
+    std::normal_distribution<float> ad(0.0f, 1.0f);
+    for (float& v : a) v = ad(rng);
+    std::vector<float> cq(nq, 0.0f), ck(nk, 0.0f), cv(nv, 0.0f);
+    std::vector<float> rq(nq, 0.0f), rk(nk, 0.0f), rv(nv, 0.0f);
+    ob::quant::cpu_matmul_f32_tile(FREETPU_QUANT_Q8_0, a.data(), wq.data(), rq.data(), k, nq, 0u, 1u, 0u, k, 0u, nq);
+    ob::quant::cpu_matmul_f32_tile(FREETPU_QUANT_Q8_0, a.data(), wk.data(), rk.data(), k, nk, 0u, 1u, 0u, k, 0u, nk);
+    ob::quant::cpu_matmul_f32_tile(FREETPU_QUANT_Q8_0, a.data(), wv.data(), rv.data(), k, nv, 0u, 1u, 0u, k, 0u, nv);
+    freetpu_gemm_f32_quant_job_t jobs[3]{};
+    jobs[0].b_nk = wq.data(); jobs[0].c_mn = cq.data(); jobs[0].n_dim = nq;
+    jobs[1].b_nk = wk.data(); jobs[1].c_mn = ck.data(); jobs[1].n_dim = nk;
+    jobs[2].b_nk = wv.data(); jobs[2].c_mn = cv.data(); jobs[2].n_dim = nv;
+    for (auto& j : jobs) {
+      j.activation = FREETPU_ACT_NONE;
+      freetpu_gemm_f32_quant_job_set_type(&j, FREETPU_QUANT_Q8_0);
+    }
+    freetpu_invoke_stats_t st{};
+    CHECK(freetpu_gemm_matmul_f32_quant_batch(ctx, a.data(), 1u, k, jobs, 3u, &st) == FREETPU_OK);
+    CHECK((st.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) == 0u);
+    CHECK(st.tiles_dispatched == 1u);
+    check_rel(cq, rq);
+    check_rel(ck, rk);
+    check_rel(cv, rv);
+  }
+
+  freetpu_profile_stats_t prof{};
+  CHECK(freetpu_context_get_profile(ctx, &prof) == FREETPU_OK);
+  CHECK(ctx->prof.cpu_fallbacks == 0u);
+  CHECK(prof.weight_cache_evictions == 0u);
+  CHECK(prof.horiz_fusions == 1u);
+  CHECK(prof.horiz_jobs_saved == 2u);
+
+  ctx->test_hooks = nullptr;
+  ctx->gemm_emitter = nullptr;
+  ctx->builtin_emitter_active = false;
+  freetpu_context_destroy(ctx);
+  ::unsetenv("FREETPU_TARGET");
+  std::printf("[PASS] test_q8_0_w8a16_quant_batch_via_hooks\n");
+}
+
 }  // namespace
 
 int main() {
@@ -339,10 +717,12 @@ int main() {
   test_query_device_info_and_mock_gemm();
   test_interpreter_target_guard();
   test_santafe_dgc0_synthesis();
+  test_default_w8a16_mode_by_target();
+  test_q8_0_w8a16_quant_batch_via_hooks();
   if (g_failures != 0) {
     std::fprintf(stderr, "FREETPU MALIBU TESTS FAILED (%d failures)\n", g_failures);
     return 1;
   }
-  std::printf("ALL FREETPU MALIBU TESTS PASSED (5/5 suites)\n");
+  std::printf("ALL FREETPU MALIBU TESTS PASSED (7/7 suites)\n");
   return 0;
 }

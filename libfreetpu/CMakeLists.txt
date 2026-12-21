@@ -161,6 +161,11 @@ if (FREETPU_BUILD_TESTS)
     target_link_libraries(malibu_w8a16_oracle PRIVATE freetpu)
     target_compile_options(malibu_w8a16_oracle PRIVATE ${FREETPU_COMPILE_FLAGS} -fPIE)
     target_link_options(malibu_w8a16_oracle PRIVATE -pie -static-libstdc++ -Wl,--as-needed)
+
+    add_executable(tensor_g6_q8_oracle tests/tensor_g6_q8_oracle.cpp)
+    target_link_libraries(tensor_g6_q8_oracle PRIVATE freetpu)
+    target_compile_options(tensor_g6_q8_oracle PRIVATE ${FREETPU_COMPILE_FLAGS} -fPIE)
+    target_link_options(tensor_g6_q8_oracle PRIVATE -pie -static-libstdc++ -Wl,--as-needed)
   else()
     enable_testing()
 
