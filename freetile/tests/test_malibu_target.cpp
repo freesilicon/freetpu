@@ -37,7 +37,7 @@ int main() {
 
     const TargetProfile narrow = malibu_a0_target_profile();
     CHECK_TRUE(narrow.target == ChipTarget::MALIBU_A0, "malibu_a0_target_profile target");
-    CHECK_TRUE(narrow.vmem_bytes == 786432u, "conservative 768 KiB narrow floor preserved");
+    CHECK_TRUE(narrow.vmem_bytes == 655360u, "640 KiB per-tile narrow SRAM ceiling");
 
     const MalibuHardwareProfile& hw = malibu_hardware_profile();
     CHECK_TRUE(hw.tpu.sram_residency_knee_bytes == 4ULL * 1024ULL * 1024ULL,

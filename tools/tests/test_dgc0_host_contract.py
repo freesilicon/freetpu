@@ -429,6 +429,18 @@ class TestDmaHeaderDecoder(unittest.TestCase):
         self.assertIsNone(dgc0_dump.decode_buenos_dma_header(b"\x00" * 64))
 
 
+class TestDiveOpTables(unittest.TestCase):
+    """Verify DIVE op names cover all 76 indices without gaps or shifts."""
+
+    def test_names_align_with_type_map(self) -> None:
+        self.assertEqual(sorted(dgc0_dump.DIVE_OP_TYPE_MAP), list(range(76)))
+        self.assertEqual(dict(enumerate(dgc0_dump.DIVE_OP_NAMES)), dgc0_dump.DIVE_OP_TYPE_MAP)
+        self.assertEqual(len(set(dgc0_dump.DIVE_OP_NAMES)), 76)
+        for idx, name in ((16, "Sub"), (17, "Equal"), (18, "Greater"), (24, "NotEqual"),
+                          (25, "Copy"), (47, "DispatchHardwareInstruction"), (75, "Fill")):
+            self.assertEqual(dgc0_dump.DIVE_OP_NAMES[idx], name)
+
+
 class TestFBReaderAndContainerBounds(unittest.TestCase):
     """Verify FBReader and container parsers fail closed on malformed / truncated inputs."""
 
