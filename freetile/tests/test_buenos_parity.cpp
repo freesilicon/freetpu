@@ -412,6 +412,62 @@ bool check_four_core_reference(const std::vector<GemmPacketRef>& packets, std::s
     return true;
 }
 
+// The M > 1 stages of a Tensor G6 core split against the Tensor G5 stream of the same shape. For an odd M
+// both convert all rows on one core. Fields are compared in Tensor G5 encoding.
+bool check_row_loops(const std::vector<GemmPacketRef>& g6, const std::vector<GemmPacketRef>& g5,
+                     uint32_t* compared, std::string* err) {
+    const freetile::EdgeTpuPacketProfile& p6 = freetile::santafe_a0_packet_profile();
+    const freetile::EdgeTpuPacketProfile& p5 = freetile::buenos_a0_packet_profile();
+    const auto conversions = [](const std::vector<GemmPacketRef>& packets) {
+        std::vector<freetile::TensorOpDesc> out;
+        for (const GemmPacketRef& p : packets) {
+            if (p.tag == 0x200u) {
+                out.push_back(p.tensor);
+                out.back().header.seq = 0u;
+            }
+        }
+        return out;
+    };
+    // The gather of the broadcast activations: the last narrow receive before the weights.
+    const auto gather = [err](const freetile::EdgeTpuPacketProfile& profile,
+                              const std::vector<GemmPacketRef>& packets, freetile::RingReceiveDesc* out) {
+        for (const GemmPacketRef& p : packets) {
+            freetile::RingReceiveDesc r;
+            if (p.tag != 0x440u) continue;
+            if (!freetile::decode_gemm_packet(profile, p.bytes.data(), p.bytes.size(), &r, err)) return false;
+            if (r.to_wide_memory) break;
+            *out = r;
+        }
+        out->header.seq = 0u;
+        out->channel_mask = 1u;
+        return true;
+    };
+    const std::vector<freetile::TensorOpDesc> a = conversions(g6);
+    const std::vector<freetile::TensorOpDesc> b = conversions(g5);
+    freetile::RingReceiveDesc ga;
+    freetile::RingReceiveDesc gb;
+    if (a.size() != 2u || b.size() != 2u || !gather(p6, g6, &ga) || !gather(p5, g5, &gb)) {
+        *err = "row stages are missing: " + *err;
+        return false;
+    }
+    std::vector<uint8_t> x;
+    std::vector<uint8_t> y;
+    for (size_t i = 0u; i < 2u; ++i, ++*compared) {
+        if (!freetile::encode_gemm_packet(p5, a[i], &x, nullptr, err) ||
+            !freetile::encode_gemm_packet(p5, b[i], &y, nullptr, err) || x != y) {
+            *err = "0x200 row loop differs from Tensor G5 " + *err;
+            return false;
+        }
+    }
+    if (!freetile::encode_gemm_packet(p5, ga, &x, nullptr, err) ||
+        !freetile::encode_gemm_packet(p5, gb, &y, nullptr, err) || x != y) {
+        *err = "0x440 gather loop differs from Tensor G5 " + *err;
+        return false;
+    }
+    ++*compared;
+    return true;
+}
+
 uint32_t to_ob_act(freetile::EpilogueActivation act) {
     switch (act) {
         case freetile::EpilogueActivation::NONE: return FREETPU_ACT_NONE;
@@ -1215,7 +1271,7 @@ int main() {
         CHECK_TRUE(!freetile::try_emit_buenos_swiglu(bad_sw, &bad_res, &bad_err),
                    "NaN SwiGLU scale rejected cleanly");
     }
-    std::printf("PASS [8/12]: 6/6 11-chunk chained SwiGLU shapes + bridge + Horner simulator bit-exact (0 byte diffs)\n");
+    std::printf("PASS [8/13]: 6/6 11-chunk chained SwiGLU shapes + bridge + Horner simulator bit-exact (0 byte diffs)\n");
 
     // -------------------------------------------------------------------------
     // 9. Extended W8A16(FP16) emitter: M=1 K=576 / N=576 (SmolLM2-135M) AND
@@ -1370,7 +1426,7 @@ int main() {
         CHECK_TRUE(!freetile::is_buenos_w8a16_64x_shape(64u, 2048u, 2048u),
                    "W8A16_PT_64X rejects 64x2048x2048 (768 KiB SRAM ceiling guard)");
     }
-    std::printf("PASS [9/12]: W8A16 K=576/N=576 (5 shapes) + W8A16_PT_64X (6 shapes) structural/DIVE/pack parity verified\n");
+    std::printf("PASS [9/13]: W8A16 K=576/N=576 (5 shapes) + W8A16_PT_64X (6 shapes) structural/DIVE/pack parity verified\n");
 
     // -------------------------------------------------------------------------
     // 10. Selective Mixed-Precision Auto Policy (buenos_should_prefer_w8a16).
@@ -1449,7 +1505,7 @@ int main() {
         CHECK_TRUE(!freetile::buenos_should_prefer_w8a16(bad_sh, &dec),
                    "Unsupported W8A16 shape stays on W8A8");
     }
-    std::printf("PASS [10/12]: buenos_should_prefer_w8a16 selective mixed-precision policy verified\n");
+    std::printf("PASS [10/13]: buenos_should_prefer_w8a16 selective mixed-precision policy verified\n");
 
     // -------------------------------------------------------------------------
     // 11. Profile-parameterized packet encoders vs. libfreetpu (Tensor G5 + Tensor G6)
@@ -1502,7 +1558,7 @@ int main() {
             }
         }
         CHECK_TRUE(compared == 23u * 6u, "every packet of every case was compared");
-        std::printf("PASS [11/12]: %u packets bit-exact vs libfreetpu (Tensor G5 + Tensor G6)\n",
+        std::printf("PASS [11/13]: %u packets bit-exact vs libfreetpu (Tensor G5 + Tensor G6)\n",
                     compared);
     }
 
@@ -1583,9 +1639,87 @@ int main() {
                        (err + " for G5 INT8 64x512x512").c_str());
             CHECK_TRUE(check_four_core_reference(packets, &err), err.c_str());
         }
-        std::printf("PASS [12/12]: %u GEMM packets decode and re-encode bit-exact, %u built "
+        std::printf("PASS [12/13]: %u GEMM packets decode and re-encode bit-exact, %u built "
                     "bit-exact vs libfreetpu\n",
                     stats.roundtrip, stats.built);
+    }
+
+    // -------------------------------------------------------------------------
+    // 13. Tensor G6 core splits (FREETPU_GEMM_CORES)
+    // -------------------------------------------------------------------------
+    {
+        std::string err;
+        uint32_t encoded = 0u;
+        uint32_t programs = 0u;
+        GemmParityStats stats;
+        const auto int8_parts = [&err](freetpu_target_t target, uint32_t m, uint32_t k, uint32_t n,
+                                       uint32_t cores, ob::GemmSynthResult* parts) {
+            const std::vector<int8_t> w = make_weights(n, k, 7u);
+            freetpu_gemm_desc_t desc{};
+            desc.m_dim = m;
+            desc.k_dim = k;
+            desc.n_dim = n;
+            desc.s_in = 0.02f;
+            desc.s_w = 0.01f;
+            desc.s_out = 0.05f;
+            desc.weights_nk = w.data();
+            return ob::synthesize_gemm_parts(desc, parts, &err, target, cores) == FREETPU_OK;
+        };
+        // Shared-memory and DMA packets follow the encoders, every other packet its codec.
+        const auto check_split = [&](const ob::GemmSynthResult& parts, uint32_t m, uint32_t in_bytes,
+                                     uint32_t out_bytes) {
+            std::vector<GemmPacketRef> packets;
+            ++programs;
+            if (parts.split_cores < 2u) {
+                err = "no core split";
+                return false;
+            }
+            return check_gemm_packets(freetile::santafe_a0_packet_profile(), parts.chunks, m, in_bytes,
+                                      static_cast<uint32_t>(parts.ext2_params.size()), out_bytes,
+                                      &encoded, &err) &&
+                   roundtrip_chunks(freetile::santafe_a0_packet_profile(), parts, &packets, &stats, &err);
+        };
+        for (uint32_t cores = 2u; cores <= 6u; ++cores) {
+            const struct {
+                uint32_t m, k, n;
+            } shapes[] = {{cores, 64u, 64u}, {1u, 64u, 96u},   {1u, 64u, 64u * cores},
+                          {1u, 128u, 128u},  {1u, 128u, 160u}, {1u, 512u, 512u},
+                          {1u, 512u, 2048u}};
+            for (const auto& s : shapes) {
+                ob::GemmSynthResult parts;
+                CHECK_TRUE(int8_parts(FREETPU_TARGET_MALIBU, s.m, s.k, s.n, cores, &parts) &&
+                               check_split(parts, s.m, s.m * s.k, s.m * s.n),
+                           (err + " for INT8 " + std::to_string(s.m) + "x" + std::to_string(s.k) + "x" +
+                            std::to_string(s.n) + " cores=" + std::to_string(cores)).c_str());
+            }
+            for (uint32_t n : {512u, 2048u}) {
+                const std::vector<int8_t> w = make_weights(n, 1024u, 11u);
+                ob::GemmSynthResult parts;
+                CHECK_TRUE(ob::synthesize_w8a16_pt_1x_parts(1024u, n, 0.01f, w.data(), &parts, &err,
+                                                            FREETPU_TARGET_MALIBU, cores) == FREETPU_OK &&
+                               check_split(parts, 1u, 4096u, 4u * n),
+                           (err + " for W8A16 1x1024x" + std::to_string(n) +
+                            " cores=" + std::to_string(cores)).c_str());
+            }
+        }
+        CHECK_TRUE(encoded == 6u * programs, "every shared-memory and DMA packet was compared");
+
+        uint32_t loops = 0u;
+        for (uint32_t m : {3u, 5u}) {
+            ob::GemmSynthResult g6;
+            ob::GemmSynthResult g5;
+            std::vector<GemmPacketRef> p6;
+            std::vector<GemmPacketRef> p5;
+            CHECK_TRUE(int8_parts(FREETPU_TARGET_MALIBU, m, 64u, 64u, 6u, &g6) &&
+                           int8_parts(FREETPU_TARGET_BUENOS_A0, m, 64u, 64u, 1u, &g5) &&
+                           roundtrip_chunks(freetile::santafe_a0_packet_profile(), g6, &p6, &stats, &err) &&
+                           roundtrip_chunks(freetile::buenos_a0_packet_profile(), g5, &p5, &stats, &err) &&
+                           check_row_loops(p6, p5, &loops, &err),
+                       (err + " for M=" + std::to_string(m)).c_str());
+        }
+        std::printf("PASS [13/13]: %u core-split programs match the packet encoders, %u row loops match "
+                    "Tensor G5\n",
+                    programs, loops);
     }
     std::printf("PASS: ALL freetile BUENOS_A0 bit-exact parity checks succeeded!\n");
     return 0;

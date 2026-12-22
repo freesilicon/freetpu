@@ -33,7 +33,6 @@ constexpr uint32_t kParameterInfeedFlag = 1u;
 constexpr uint32_t kWideReleaseFlag = 1u;
 constexpr uint32_t kBiasReadyFlag = 12u;
 constexpr uint32_t kReceiveFlag = 14u;
-constexpr int32_t kVerifiedBiasTarget = 3;
 
 uint32_t float_bits(float v) {
     uint32_t bits = 0u;
@@ -45,7 +44,8 @@ uint32_t activation_bytes(GemmPrecision p) { return p == GemmPrecision::INT8 ? 1
 uint32_t output_block_bytes(GemmPrecision p) { return p == GemmPrecision::INT8 ? 32u : 128u; }
 
 bool is_hardware_verified(const EdgeTpuPacketProfile& profile, const GemmStreamDesc& d) {
-    if (std::strcmp(profile.name, santafe_a0_packet_profile().name) != 0) {
+    // libfreetpu adds the bias on the host, so no stream with a 0x500 has run on Tensor G6.
+    if (d.has_bias || std::strcmp(profile.name, santafe_a0_packet_profile().name) != 0) {
         return false;
     }
     if (d.precision == GemmPrecision::INT8) {
@@ -90,8 +90,12 @@ public:
     bool build(GemmStream* out) {
         uint32_t seq = d_.compute_seq;
         if (plan_.split == GemmSplit::CHANNELS) {
-            // Receives are issued next to their infeed: they block until the MAC frees wide
-            // memory, so the MAC must already be queued.
+            // Every infeed that has run found a receive queued on its tile, so queue the first one
+            // here. The rest follow their infeed: they block until the MAC frees wide memory, so
+            // the MAC must already be queued.
+            for (uint32_t t = 0u; t < plan_.tiles; ++t) {
+                emit(&out->compute, channel_split_receive(t, 0u, 0u, seq++));
+            }
             for (uint32_t core = 0u; core < plan_.num_cores; ++core) {
                 emit_core_bases(&out->compute, core, &seq);
             }
@@ -282,18 +286,24 @@ private:
         return r;
     }
 
-    // One packet per (iteration, pass, core), in the order of the interleaved weight stream.
+    // One pass for one core. `pass` counts over all iterations.
+    RingReceiveDesc channel_split_receive(uint32_t tile, uint32_t pass, uint32_t core,
+                                          uint32_t seq) const {
+        RingReceiveDesc r = wide_receive(tile, 1u << core, seq);
+        r.destination.base = (pass % 2u) * kGemmWideRing;
+        r.destination.loops[0] = {1, steps_in_pass(pass % plan_.passes) - 1u, true};
+        r.watchers[0] = wide_release_watcher(core, pass);
+        return r;
+    }
+
+    // One packet per (iteration, pass, core) after the first, in the order of the interleaved
+    // weight stream.
     void emit_channel_split_receives(std::vector<GemmPacket>* section, uint32_t tile,
                                      uint32_t* seq) {
-        for (uint32_t iter = 0u; iter < plan_.blocks_per_core; ++iter) {
-            for (uint32_t pass = 0u; pass < plan_.passes; ++pass) {
-                const uint32_t global_pass = iter * plan_.passes + pass;
-                for (uint32_t core = 0u; core < cores_on_tile(tile); ++core) {
-                    RingReceiveDesc r = wide_receive(tile, 1u << core, (*seq)++);
-                    r.destination.base = (global_pass % 2u) * kGemmWideRing;
-                    r.destination.loops[0] = {1, steps_in_pass(pass) - 1u, true};
-                    r.watchers[0] = wide_release_watcher(core, global_pass);
-                    emit(section, r);
+        for (uint32_t pass = 0u; pass < plan_.blocks_per_core * plan_.passes; ++pass) {
+            for (uint32_t core = 0u; core < cores_on_tile(tile); ++core) {
+                if (pass != 0u || core != 0u) {
+                    emit(section, channel_split_receive(tile, pass, core, (*seq)++));
                 }
             }
         }
@@ -317,14 +327,10 @@ private:
         b.destination.ring_loop = 2u;
         b.destination.ring_size = beats;
         b.produce = {true, 2u};
+        // Same count as the MAC: the bias row arrives with the first weight pass of its block.
         b.watchers[0].flag = kReceiveFlag;
         b.watchers[0].loop = 1u;
-        // The Tensor G6 streams that ran on hardware use 3 for every K. That equals the rule only
-        // at K = 64 (two activation receives); every Tensor G5 stream follows the rule. Verified
-        // shapes keep the exact bits that ran.
-        b.watchers[0].target = plan_.hardware_verified
-                                   ? kVerifiedBiasTarget
-                                   : static_cast<int32_t>(d_.activation_receives) + 1;
+        b.watchers[0].target = static_cast<int32_t>(d_.activation_receives) + 1;
         b.watchers[0].increment = plan_.passes;
         b.watchers[0].enable = true;
         b.watchers[1].unknown_flag = true;

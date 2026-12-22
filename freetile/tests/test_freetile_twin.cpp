@@ -424,7 +424,8 @@ void test_dgc0_wire_integrity() {
     // 8. Invalid workload enum fails cleanly with valid bounded reward
     {
         ft_twin_request_t bad_req = ft_twin_request_default();
-        bad_req.workload = static_cast<ft_twin_workload_t>(99);
+        // 15 is the largest value this enum can hold in C++. Casting a larger one is undefined.
+        bad_req.workload = static_cast<ft_twin_workload_t>(15);
         ft_twin_result_t res{};
         CHECK_TRUE(ft_twin_eval(&bad_req, &res) == FT_TWIN_OK, "invalid workload eval returns OK status");
         CHECK_TRUE(res.pass == 0 && res.has_fault &&

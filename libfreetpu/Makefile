@@ -34,7 +34,11 @@ SRCS := \
 
 FREETILE_SRCS := \
 	$(ROOT)/freetile/src/tile_ir.cpp \
-	$(ROOT)/freetile/src/buenos_emitter.cpp
+	$(ROOT)/freetile/src/buenos_emitter.cpp \
+	$(ROOT)/freetile/src/buenos_splines.cpp \
+	$(ROOT)/freetile/src/edgetpu_packets.cpp \
+	$(ROOT)/freetile/src/edgetpu_gemm_packets.cpp \
+	$(ROOT)/freetile/src/gemm_stream.cpp
 
 HDRS := \
 	$(THIS_DIR)/include/freetpu.h \
@@ -42,6 +46,11 @@ HDRS := \
 	$(THIS_DIR)/src/freetpu_quant_unpack.hpp \
 	$(ROOT)/freetile/include/freetile/tile_ir.hpp \
 	$(ROOT)/freetile/include/freetile/buenos_emitter.hpp \
+	$(ROOT)/freetile/include/freetile/buenos_splines.hpp \
+	$(ROOT)/freetile/include/freetile/edgetpu_packets.hpp \
+	$(ROOT)/freetile/include/freetile/edgetpu_gemm_packets.hpp \
+	$(ROOT)/freetile/include/freetile/gemm_stream.hpp \
+	$(ROOT)/freetile/src/bit_codec.hpp \
 	$(THIS_DIR)/src/abi/litebuf_vii_wire.h \
 	$(THIS_DIR)/src/abi/malibu_hw_defs.h \
 	$(THIS_DIR)/src/abi/gxp_laguna_uapi.h \
@@ -62,6 +71,7 @@ QUANT_TEST        := $(HOST_DIR)/freetpu_quant_unpack_test
 POOL_GUARDS_TEST  := $(HOST_DIR)/freetpu_pool_guards_test
 RUNTIME_CONF_TEST := $(HOST_DIR)/freetpu_runtime_conformance_test
 MALIBU_TEST       := $(HOST_DIR)/freetpu_malibu_test
+MULTICORE_TEST    := $(HOST_DIR)/freetpu_malibu_multicore_test
 ANDROID_LIB       := $(ANDROID_DIR)/libfreetpu.a
 ANDROID_TEST      := $(ANDROID_DIR)/freetpu_selftest
 ANDROID_TPU_PROBE := $(ANDROID_DIR)/tpu_soc_probe
@@ -71,7 +81,7 @@ ANDROID_GXP_PROBE := $(ANDROID_DIR)/gxp_malibu_probe
 
 all: host android
 
-host: $(HOST_LIB) $(HOST_TEST) $(QUANT_TEST) $(POOL_GUARDS_TEST) $(RUNTIME_CONF_TEST) $(MALIBU_TEST)
+host: $(HOST_LIB) $(HOST_TEST) $(QUANT_TEST) $(POOL_GUARDS_TEST) $(RUNTIME_CONF_TEST) $(MALIBU_TEST) $(MULTICORE_TEST)
 
 android: $(ANDROID_LIB) $(ANDROID_TEST) $(ANDROID_TPU_PROBE) $(ANDROID_GXP_PROBE)
 
@@ -107,6 +117,10 @@ $(MALIBU_TEST): $(THIS_DIR)/tests/freetpu_malibu_test.cpp $(HOST_LIB) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(HOST_CXXFLAGS) $< $(HOST_LIB) -o $@ $(HOST_LDFLAGS)
 
+$(MULTICORE_TEST): $(THIS_DIR)/tests/freetpu_malibu_multicore_test.cpp $(THIS_DIR)/tests/malibu_stream_model.hpp $(HOST_LIB) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $< $(HOST_LIB) -o $@ $(HOST_LDFLAGS)
+
 $(ANDROID_DIR)/obj/%.o: $(THIS_DIR)/src/%.cpp $(HDRS)
 	@mkdir -p $(dir $@)
 	$(ANDROID_CXX) $(ANDROID_CXXFLAGS) -c $< -o $@
@@ -131,12 +145,13 @@ $(ANDROID_GXP_PROBE): $(THIS_DIR)/tests/gxp_malibu_probe.cpp $(ANDROID_LIB) $(HD
 	@mkdir -p $(dir $@)
 	$(ANDROID_CXX) $(ANDROID_CXXFLAGS) $< $(ANDROID_LIB) -o $@ $(ANDROID_LDFLAGS)
 
-test: $(HOST_TEST) $(QUANT_TEST) $(POOL_GUARDS_TEST) $(RUNTIME_CONF_TEST) $(MALIBU_TEST)
+test: $(HOST_TEST) $(QUANT_TEST) $(POOL_GUARDS_TEST) $(RUNTIME_CONF_TEST) $(MALIBU_TEST) $(MULTICORE_TEST)
 	$(HOST_TEST)
 	$(QUANT_TEST)
 	$(POOL_GUARDS_TEST)
 	$(RUNTIME_CONF_TEST)
 	$(MALIBU_TEST)
+	$(MULTICORE_TEST)
 
 verify-header-host: $(THIS_DIR)/include/freetpu.h
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Werror $<
