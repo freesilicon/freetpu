@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "freetile/buenos_emitter.hpp"
+#include "freetile/edgetpu_packets.hpp"
 #include "freetile/tile_ir.hpp"
 
 #include "freetpu_internal.h"
 #include "freetpu.h"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -58,6 +60,87 @@ std::vector<int32_t> make_bias(uint32_t n, uint32_t seed) {
         b[i] = static_cast<int32_t>(x % 1024u) - 512;
     }
     return b;
+}
+
+// Compares the packet at chunk[off] with `packet`.
+bool chunk_has(const std::vector<uint8_t>& chunk, size_t off, const std::vector<uint8_t>& packet) {
+    return off + packet.size() <= chunk.size() &&
+           std::memcmp(chunk.data() + off, packet.data(), packet.size()) == 0;
+}
+
+uint32_t packet_seq(const std::vector<uint8_t>& chunk, size_t off) {
+    uint32_t w = 0u;
+    if (off + sizeof(w) <= chunk.size()) {
+        std::memcpy(&w, chunk.data() + off, sizeof(w));
+    }
+    return w >> 12;
+}
+
+// Re-encodes every shared-memory, DRAM and ring-outfeed packet of a 7-chunk GEMM and compares
+// it with what libfreetpu emitted for the same target.
+bool check_gemm_packets(const freetile::EdgeTpuPacketProfile& prof,
+                        const std::array<std::vector<uint8_t>, 7>& chunks,
+                        uint32_t m, uint32_t in_bytes, uint32_t param_bytes, uint32_t out_bytes,
+                        uint32_t* compared, std::string* err) {
+    std::vector<uint8_t> pkt;
+    const auto match = [&](size_t chunk, size_t off, const char* what) {
+        if (chunk_has(chunks[chunk], off, pkt)) {
+            ++*compared;
+            return true;
+        }
+        *err = std::string(prof.name) + " " + what + " differs from libfreetpu";
+        return false;
+    };
+
+    freetile::PopInputDesc in;
+    in.seq = packet_seq(chunks[1], 32u);
+    in.batch_m = m;
+    in.bytes = in_bytes;
+    if (!freetile::encode_pop_input(prof, in, &pkt, nullptr, err) || !match(1u, 32u, "input 0x940")) {
+        return false;
+    }
+
+    freetile::PopInputDesc par;
+    par.seq = packet_seq(chunks[5], 0u);
+    par.is_activation = false;
+    par.bytes = param_bytes;
+    par.ring_bytes = freetile::kPopInputParameterRingBytes;
+    par.sync_flag = freetile::kPopInputParameterSyncFlag;
+    if (!freetile::encode_pop_input(prof, par, &pkt, nullptr, err) ||
+        !match(5u, 0u, "parameter 0x940")) {
+        return false;
+    }
+
+    const struct {
+        size_t chunk;
+        freetile::FlexibleDmaKind kind;
+        uint64_t slot;
+        uint32_t bytes;
+        const char* what;
+    } dmas[] = {
+        {2u, freetile::FlexibleDmaKind::INPUT, 0u, in_bytes, "input 0xa40"},
+        {4u, freetile::FlexibleDmaKind::PARAMETER, 1u, param_bytes, "parameter 0xa40"},
+        {6u, freetile::FlexibleDmaKind::OUTPUT, 2u, out_bytes, "output 0xa40"},
+    };
+    for (const auto& d : dmas) {
+        freetile::FlexibleDmaDesc dma;
+        dma.seq = packet_seq(chunks[d.chunk], 0u);
+        dma.kind = d.kind;
+        dma.dram_base_or_slot = d.slot;
+        dma.bytes = d.bytes;
+        if (!freetile::encode_flexible_dma(prof, dma, &pkt, nullptr, err) ||
+            !match(d.chunk, 0u, d.what)) {
+            return false;
+        }
+    }
+
+    // Tensor G6 places a 96-byte 0x900 barrier between the output 0xa40 and the 0x9c0.
+    const size_t outfeed_off = prof.flexible_dma_packet_bytes == 96u ? 192u : 64u;
+    freetile::RingOutfeedDesc of;
+    of.seq = packet_seq(chunks[6], outfeed_off);
+    of.bytes = out_bytes;
+    return freetile::encode_ring_outfeed(prof, of, &pkt, nullptr, err) &&
+           match(6u, outfeed_off, "0x9c0");
 }
 
 uint32_t to_ob_act(freetile::EpilogueActivation act) {
@@ -701,7 +784,7 @@ int main() {
                        "Out-of-envelope shape rejected identically by libfreetpu");
         }
     }
-    std::printf("PASS [7/10]: weight packers, pre-packed ext[2], and shape rejection parity verified\n");
+    std::printf("PASS [7/11]: weight packers, pre-packed ext[2], and shape rejection parity verified\n");
 
     // -------------------------------------------------------------------------
     // 8. All 6 silicon-proven 11-chunk chained SwiGLU shapes with distinct
@@ -863,7 +946,7 @@ int main() {
         CHECK_TRUE(!freetile::try_emit_buenos_swiglu(bad_sw, &bad_res, &bad_err),
                    "NaN SwiGLU scale rejected cleanly");
     }
-    std::printf("PASS [8/10]: 6/6 11-chunk chained SwiGLU shapes + bridge + Horner simulator bit-exact (0 byte diffs)\n");
+    std::printf("PASS [8/11]: 6/6 11-chunk chained SwiGLU shapes + bridge + Horner simulator bit-exact (0 byte diffs)\n");
 
     // -------------------------------------------------------------------------
     // 9. Extended W8A16(FP16) emitter: M=1 K=576 / N=576 (SmolLM2-135M) AND
@@ -1018,7 +1101,7 @@ int main() {
         CHECK_TRUE(!freetile::is_buenos_w8a16_64x_shape(64u, 2048u, 2048u),
                    "W8A16_PT_64X rejects 64x2048x2048 (768 KiB SRAM ceiling guard)");
     }
-    std::printf("PASS [9/10]: W8A16 K=576/N=576 (5 shapes) + W8A16_PT_64X (6 shapes) structural/DIVE/pack parity verified\n");
+    std::printf("PASS [9/11]: W8A16 K=576/N=576 (5 shapes) + W8A16_PT_64X (6 shapes) structural/DIVE/pack parity verified\n");
 
     // -------------------------------------------------------------------------
     // 10. Selective Mixed-Precision Auto Policy (buenos_should_prefer_w8a16).
@@ -1097,7 +1180,62 @@ int main() {
         CHECK_TRUE(!freetile::buenos_should_prefer_w8a16(bad_sh, &dec),
                    "Unsupported W8A16 shape stays on W8A8");
     }
-    std::printf("PASS [10/10]: buenos_should_prefer_w8a16 selective mixed-precision policy verified\n");
+    std::printf("PASS [10/11]: buenos_should_prefer_w8a16 selective mixed-precision policy verified\n");
+
+    // -------------------------------------------------------------------------
+    // 11. Profile-parameterized packet encoders vs. libfreetpu (Tensor G5 + Tensor G6)
+    // -------------------------------------------------------------------------
+    {
+        uint32_t compared = 0u;
+        std::string pkt_err;
+        const struct {
+            freetpu_target_t target;
+            uint32_t m, k, n;
+        } int8_cases[] = {
+            {FREETPU_TARGET_BUENOS_A0, 1u, 32u, 32u},   {FREETPU_TARGET_BUENOS_A0, 1u, 64u, 64u},
+            {FREETPU_TARGET_BUENOS_A0, 4u, 128u, 64u},  {FREETPU_TARGET_BUENOS_A0, 8u, 64u, 32u},
+            {FREETPU_TARGET_MALIBU, 1u, 64u, 64u},      {FREETPU_TARGET_MALIBU, 1u, 128u, 128u},
+            {FREETPU_TARGET_MALIBU, 1u, 512u, 512u},
+        };
+        for (const auto& tc : int8_cases) {
+            const std::vector<int8_t> w = make_weights(tc.n, tc.k, 7u);
+            freetpu_gemm_desc_t desc{};
+            desc.m_dim = tc.m;
+            desc.k_dim = tc.k;
+            desc.n_dim = tc.n;
+            desc.s_in = 0.02f;
+            desc.s_w = 0.01f;
+            desc.s_out = 0.05f;
+            desc.weights_nk = w.data();
+            ob::GemmSynthResult parts;
+            CHECK_TRUE(ob::synthesize_gemm_parts(desc, &parts, &pkt_err, tc.target) == FREETPU_OK,
+                       ("packet parity INT8 synthesis: " + pkt_err).c_str());
+            const bool g6 = tc.target == FREETPU_TARGET_MALIBU;
+            CHECK_TRUE(check_gemm_packets(g6 ? freetile::santafe_a0_packet_profile()
+                                             : freetile::buenos_a0_packet_profile(),
+                                          parts.chunks, tc.m, tc.m * tc.k,
+                                          static_cast<uint32_t>(parts.ext2_params.size()),
+                                          tc.m * tc.n, &compared, &pkt_err),
+                       (pkt_err + " for INT8 " + std::to_string(tc.m) + "x" + std::to_string(tc.k) +
+                        "x" + std::to_string(tc.n)).c_str());
+        }
+        for (uint32_t k : {512u, 1024u, 1536u, 2048u}) {
+            for (uint32_t n : {512u, 1024u, 1536u, 2048u}) {
+                const std::vector<int8_t> w = make_weights(n, k, 11u);
+                ob::GemmSynthResult parts;
+                CHECK_TRUE(ob::synthesize_w8a16_pt_1x_parts(k, n, 0.01f, w.data(), &parts, &pkt_err,
+                                                            FREETPU_TARGET_MALIBU) == FREETPU_OK,
+                           ("packet parity W8A16 synthesis: " + pkt_err).c_str());
+                CHECK_TRUE(check_gemm_packets(freetile::santafe_a0_packet_profile(), parts.chunks, 1u,
+                                              4u * k, n * k, 4u * n, &compared, &pkt_err),
+                           (pkt_err + " for W8A16 1x" + std::to_string(k) + "x" +
+                            std::to_string(n)).c_str());
+            }
+        }
+        CHECK_TRUE(compared == 23u * 6u, "every packet of every case was compared");
+        std::printf("PASS [11/11]: %u packets bit-exact vs libfreetpu (Tensor G5 + Tensor G6)\n",
+                    compared);
+    }
     std::printf("PASS: ALL freetile BUENOS_A0 bit-exact parity checks succeeded!\n");
     return 0;
 }

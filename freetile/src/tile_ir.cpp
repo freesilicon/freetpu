@@ -138,12 +138,12 @@ TargetProfile target_profile(ChipTarget target) {
             break;
         case ChipTarget::MALIBU_A0:
             p.name = "malibu_a0";
-            p.mxu_m = 64;
-            p.mxu_n = 64;
+            p.mxu_m = 96;   // 16 tiles * 6 cores
+            p.mxu_n = 128;  // 32 cells * 4 INT8 MACs per core
             p.sublane_align = 8;
             p.lane_align = 64;
-            p.vmem_bytes = 4ULL * 1024ULL * 1024ULL;  // 4 MiB shared SRAM residency cliff
-            p.smem_bytes = 64ULL * 1024ULL;
+            p.vmem_bytes = 4ULL * 1024ULL * 1024ULL;  // measured residency knee, not a memory size
+            p.smem_bytes = 512ULL * 1024ULL;
             p.supports_mosaic = false;
             p.supports_s4_native = false;
             p.supports_bf16 = true;

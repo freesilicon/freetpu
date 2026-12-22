@@ -42,7 +42,8 @@ def decode_0xa40(words: List[int]) -> Dict[str, Any]:
     w0_b28_31 = (w0 >> 28) & 0xF
     tag = (w0 >> 32) & 0xFF
     w0_hi = (w0 >> 40) & 0xFFFFFF
-    addr_slot_64 = ((w4 >> 40) & 0xFFFFFF) | ((w5 & 0xFFFFFFFFFF) << 24)
+    # Bits [100:37]: PutBits offset 37 counts bits. At rest the field holds the DMA slot number.
+    addr_slot_64 = (w0 >> 37) | ((w1 & ((1 << 37) - 1)) << 27)
     prod_bytes = (((w6 >> 51) | ((w7 & 0x7FFFF) << 13)) & 0xFFFFFFFF) + 1
     cons_bytes = ((w7 >> 19) & 0xFFFFFFFF) + 1
     return {
@@ -56,7 +57,8 @@ def decode_0xa40(words: List[int]) -> Dict[str, Any]:
         "w1": w1,
         "w2": w2,
         "w3": w3,
-        "w4_lo40": w4 & 0xFFFFFFFFFF,
+        "w4": w4,
+        "w5_lo40": w5 & 0xFFFFFFFFFF,
         "addr_slot_64": addr_slot_64,
         "w5_b40_63": (w5 >> 40) & 0xFFFFFF,
         "w6_lo51": w6 & ((1 << 51) - 1),
@@ -323,8 +325,10 @@ def main() -> int:
                     odd_0xa40.append(f"{model_name} ch[{ci}] w0_b28_31={d['w0_b28_31']} w0_hi={hex(d['w0_hi24'])}")
                 if d["w1"] != 0x0000002000000000:
                     failures.append(f"{model_name} ch[{ci}] 0xa40 w1={hex(d['w1'])}")
-                if d["w2"] != 0 or d["w3"] != 0 or d["w4_lo40"] != 0 or d["addr_slot_64"] != 0:
-                    failures.append(f"{model_name} ch[{ci}] 0xa40 nonzero w2/w3/w4/addr")
+                if d["w2"] != 0 or d["w3"] != 0 or d["w4"] != 0 or d["w5_lo40"] != 0:
+                    failures.append(f"{model_name} ch[{ci}] 0xa40 nonzero w2/w3/w4/w5_lo40")
+                if d["addr_slot_64"] != d["tag_slot"]:
+                    failures.append(f"{model_name} ch[{ci}] 0xa40 addr at rest={hex(d['addr_slot_64'])}")
                 if d["w5_b40_63"] != 2:
                     failures.append(f"{model_name} ch[{ci}] 0xa40 w5_hi={hex(d['w5_b40_63'])}")
                 if d["w6_lo51"] != 0x0000800000000000:

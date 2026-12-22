@@ -10,10 +10,16 @@ Offline clean-room recovery and machine verification of the Google Tensor G5 (`l
 
 ## Executive Summary
 
-1. **Flexible DMA (`0xa40`, 64 B)**: Transfer byte counts span **32 bits** across `w6:w7` (`prod_dma_bytes - 1` at `[466:435]`, `cons_dma_bytes - 1` at `[498:467]`), fixing the 13-bit (`0x1FFF`) display truncation in [dgc0_dump.py](../../tools/dgc0/dgc0_dump.py#L628-L629). Inputs/parameters transfer at exact byte lengths; outputs align UP to 4 bytes (`((out_bytes + 3) // 4) * 4`). Runtime DRAM pointers are patched via DIVE `PutBits(offset=37, bit_width=64)` (`[359:296]`).
+1. **Flexible DMA (`0xa40`, 64 B)**: Transfer byte counts span **32 bits** across `w6:w7` (`prod_dma_bytes - 1` at `[466:435]`, `cons_dma_bytes - 1` at `[498:467]`), fixing the 13-bit (`0x1FFF`) display truncation in [dgc0_dump.py](../../tools/dgc0/dgc0_dump.py#L628-L629). Inputs/parameters transfer at exact byte lengths; outputs align UP to 4 bytes (`((out_bytes + 3) // 4) * 4`). Runtime DRAM pointers are patched via DIVE `PutBits(offset=37, bit_width=64)`; the offset counts bits, so the address occupies `[100:37]`.
 2. **Output DMA Tail (`0x9c0`, 64 B at `chunk[-1][64:128]`)**: Encodes `single_beat_le32` (`w8[50]`), 32-byte beat count minus 1 (`w9 = ((ceil32(out_dma)//32)-1) << 5`), `multi_beat_gt32` (`w12[45]`), tail/head beat bounds (`w12[54:50] = (out_dma-1)%32`, `w12[59:55] = min(out_dma,32)-1`), and `w14 = (out_dma << 15) | 0x4040`.
-3. **SRAM Ring & TTU Descriptors (`0x940` 48 B & `0x980` 80 B)**: `0x940` packs 4 x 31-bit TTU dims (`dims[1] = 0x7f008000 | max(0, ceil(B/16384)-1)`), `16 KiB` (`in`) / `64 KiB` (`par`) ring counters/slack in `w3`, `sram_off_mod32k_32b` in `w0[47:33]`, and `(M << 2) + sram_off_32b` in `w4[25:16]`. `0x980` shifts that payload by `+1` bit (`bit 65+`) for quarter-tiles/half-banks and carries absolute `sram_off // 64` in `w5[63:42]` plus the 16-tile multicast mask `[519:504]`.
+3. **SRAM Ring & TTU Descriptors (`0x940` 48 B & `0x980` 80 B)**: `0x940` packs five 31-bit loops (16-bit signed residual stride + 15-bit trip), a `16 KiB` (`in`) / `128 KiB` (`par`) ring size with short-last-pass fields, the base row in `w0[47:33]`, and a signed 25-bit sync target (`4*M + base_row - 2*ring_rows`) in `w4[40:16]`. `0x980` shifts that payload by `+1` bit (`bit 65+`) for quarter-tiles/half-banks and carries absolute `sram_off // 64` in `w5[63:42]` plus the 16-tile multicast mask `[519:504]`.
 4. **DMA Lowering & Tiling Regimes**: `Reshape` compiles to RV64 `Copy` (`0` TPU chunks); aligned `Slice` (`origin`, `c_off4`, `c_off16`, `w_off3`) compiles directly in `5` chunks via TTU; unaligned `Slice` (`b2_slice_c_off1`) lowers to a `7`-chunk parameterized `identity_conv` (`params = 96 B`). `>= 64 KiB` elementwise ops switch from unrolled `0x900` instructions (`ch[4] = 41,952 B` at `32 KiB`) to a fixed hardware loop (`ch[3] = 6,176 B`, `ch[4] = 3,616 B`).
+
+---
+
+## Tensor G6 (`santafe_a0`)
+
+Tensor G6 uses the same field order with 64 B rows, a 13-bit shared-memory row address and 6 ring channels. See [section 10](dma_ttu_bitfields.md#10-tensor-g6-santafe_a0-packet-widths) for the widths and [`edgetpu_packets.hpp`](../../freetile/include/freetile/edgetpu_packets.hpp) for the encoders.
 
 ---
 

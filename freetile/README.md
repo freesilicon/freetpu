@@ -19,6 +19,8 @@
   - Emits **11-chunk zero-DRAM in-SRAM chained SwiGLU** (`try_emit_buenos_swiglu` / `emit_buenos_swiglu`: `gate -> 0x640 SiLU * up [0x100 MUL] -> down`) with 100% bit-exact parity against `libfreetpu` across all 6 silicon-proven shapes (`M=1`: `(576,512,576)`, `(576,1536,576)`, `(1536,512,1536)`, `(1536,1024,1536)`; `M=64`: `(576,512,576)`, `(1536,512,1536)`), plus an exact IEEE-754 RNE Horner simulator (`buenos_simulate_swiglu_exact`).
   - Extends 7-chunk per-tensor `W8A16(FP16)` (`[N/32, K/2, 32, 2]` `w^0x80` layout, `FP32` accumulator, zero intermediate `FP16` overflow hazard) to `K=576`/`N=576` (`SmolLM2-135M`, `M=1`) and batched `M=64` prefill (`W8A16_PT_64X`, `K,N in {512,576,1024,1536}` within the `768 KiB` Core-0 narrow SRAM ceiling), tagged `silicon_verified = false` until live `rango` verification; includes `buenos_should_prefer_w8a16(...)` encoding the selective mixed-precision policy (`lm_head`, `down_proj`, Layer 0–1, `Q6_K`, outlier crest guard, `>32768` FP16 prescale advisory).
   - Pure C++17 standard library only (zero dependency on `libfreetpu`, LLVM, MLIR, or Python; `-fno-exceptions -fno-rtti` safe). Optional `test_buenos_parity` verifies bit-exact byte-for-byte parity against `libfreetpu` when the sibling directory is present.
+- **Tensor G5 / G6 packet encoders (`include/freetile/edgetpu_packets.hpp`):**
+  - Encodes `0xa40` flexible DMA, `0x940` PopInput, `0x9c0` RingOutfeed and `0x640` spline packets for `buenos_a0` and `santafe_a0` from one hardware profile per target. `test_buenos_parity` checks them bit for bit against the packets `libfreetpu` emits for both targets. Layouts are in [`dma_ttu_bitfields.md`](../docs/isa-dma/dma_ttu_bitfields.md).
 
 ## Build & Test
 

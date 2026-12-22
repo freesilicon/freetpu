@@ -28,7 +28,8 @@ CORE_SRCS := \
 	$(THIS_DIR)/src/buenos_emitter.cpp \
 	$(THIS_DIR)/src/buenos_splines.cpp \
 	$(THIS_DIR)/src/flash_attn_planner.cpp \
-	$(THIS_DIR)/src/malibu_profile.cpp
+	$(THIS_DIR)/src/malibu_profile.cpp \
+	$(THIS_DIR)/src/edgetpu_packets.cpp
 
 CORE_HDRS := \
 	$(THIS_DIR)/include/freetile/tile_ir.hpp \
@@ -37,7 +38,8 @@ CORE_HDRS := \
 	$(THIS_DIR)/include/freetile/buenos_emitter.hpp \
 	$(THIS_DIR)/include/freetile/buenos_splines.hpp \
 	$(THIS_DIR)/include/freetile/flash_attn_planner.hpp \
-	$(THIS_DIR)/include/freetile/malibu_profile.hpp
+	$(THIS_DIR)/include/freetile/malibu_profile.hpp \
+	$(THIS_DIR)/include/freetile/edgetpu_packets.hpp
 
 TWIN_HDR := $(THIS_DIR)/include/freetile/twin.h
 TWIN_SRC := $(THIS_DIR)/src/twin.cpp
@@ -56,13 +58,14 @@ TEST_SPLINES      := $(BUILD_DIR)/test_splines_and_flash_attn
 TEST_PARITY       := $(BUILD_DIR)/test_buenos_parity
 TEST_TWIN         := $(BUILD_DIR)/test_freetile_twin
 TEST_SELECT_TREE  := $(BUILD_DIR)/test_select_tree_lut
+TEST_PACKETS      := $(BUILD_DIR)/test_edgetpu_packets
 
 .PHONY: all host twin test verify-header clean freetpu-host
 
 all: host
 
 host: $(FREETILE_LIB) $(FREETILE_TWIN_LIB) $(TWIN_CLI) $(ROOT_TWIN_CLI) \
-      $(TEST_FREETILE) $(TEST_SPLINES) $(TEST_PARITY) $(TEST_TWIN) $(TEST_SELECT_TREE)
+      $(TEST_FREETILE) $(TEST_SPLINES) $(TEST_PARITY) $(TEST_TWIN) $(TEST_SELECT_TREE) $(TEST_PACKETS)
 
 twin: $(TWIN_CLI) $(ROOT_TWIN_CLI)
 
@@ -116,16 +119,21 @@ $(TEST_SELECT_TREE): $(THIS_DIR)/tests/test_select_tree_lut.cpp $(FREETILE_LIB) 
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS_BASE) $< $(FREETILE_LIB) -o $@ $(LDFLAGS)
 
+$(TEST_PACKETS): $(THIS_DIR)/tests/test_edgetpu_packets.cpp $(FREETILE_LIB) $(CORE_HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(CXXFLAGS_NOEXC) $< $(FREETILE_LIB) -o $@ $(LDFLAGS)
+
 verify-header: $(TWIN_HDR)
 	$(HOST_CC) -x c -std=c11 -fsyntax-only -Wall -Wextra -Wpedantic -Werror $<
 	$(HOST_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Wpedantic -Werror $<
 
-test: verify-header $(TEST_FREETILE) $(TEST_SPLINES) $(TEST_PARITY) $(TEST_TWIN) $(TEST_SELECT_TREE) $(ROOT_TWIN_CLI)
+test: verify-header $(TEST_FREETILE) $(TEST_SPLINES) $(TEST_PARITY) $(TEST_TWIN) $(TEST_SELECT_TREE) $(TEST_PACKETS) $(ROOT_TWIN_CLI)
 	$(TEST_FREETILE)
 	$(TEST_SPLINES)
 	$(TEST_PARITY)
 	$(TEST_TWIN)
 	$(TEST_SELECT_TREE)
+	$(TEST_PACKETS)
 
 clean:
 	rm -rf $(THIS_DIR)/build $(ROOT_TWIN_CLI)
