@@ -160,10 +160,12 @@ Loop 0 walks one ring pass (`stride = 1`, `trip = R - 1`, or `trip = 0` when `ro
 
 Inside `before_flexible_dma` chunks (`ch[3]`, `ch[5]`), the compiler emits `80 B` **`0x980`** TTU descriptors with `w0[63:49] == 1` (`338` verified instances across `74` TPU models; distinguish from non-DMA `0x980` conv3x3 compute ops with `w0[63:49] = 0x1000` and `stride = 26 x u64`):
 
-- **Bit-shift equivalence with `0x940`**: In `0x980`, `w1[0]` (`global bit 64`) is `0`, so the `4 x 31`-bit `dims` and `w3` payload start at **`bit 65`** (`(w1 \| (w2 << 64)) >> 1` and `(w3 \| (w4 << 64)) >> 1`), decoding via the exact same `0x940` formulas for that **tile slice** (`quarter_bytes = total_bytes / 4`, or `par_bytes / 2` when `N=64` FC splits across dual banks)!
+> **Correction:** the "+1 bit shift" against `0x940` is a field width. The kind field is **2 bits** wide in `0x980` (`[33:32]`: 0 parameter, 1 activation, 2 scalar-core memory) and 1 bit wide in `0x940`. The base row is therefore `[48:34]`, in 32 B rows. The full layout is in [Tensor G6 GEMM packets](../isa-gemm/tensor_g6_gemm_packets.md#3-0x980-ringinfeed-511-bits-g5-546).
+
+- **Same loop fields as `0x940`, one bit later**: the `4 x 31`-bit `dims` and `w3` payload start at **`bit 65`** (`(w1 \| (w2 << 64)) >> 1` and `(w3 \| (w4 << 64)) >> 1`), decoding via the exact same `0x940` formulas for that **tile slice** (`quarter_bytes = total_bytes / 4`, or `par_bytes / 2` when `N=64` FC splits across dual banks)!
 - **Key addressing & multicast fields**:
-  - `w0[32]`: `1` (input/narrow) vs `0` (param).
-  - `w0[48:33]`: **`(sram_byte_off % 32768) // 16`** (`16 B`-aligned offset modulo `32 KiB`, e.g. `add 4K`: `0x000, 0x040, 0x080, 0x0c0`; `b2_q 96K`: `0x000, 0x600, 0x400, 0x200`).
+  - `w0[33:32]`: kind, `1` (input/narrow) vs `0` (param).
+  - `w0[48:34]`: base row, **`(sram_byte_off % 32768) // 32`**. The hex values below include bit 33, which is always 0 here, so they read `(sram_byte_off % 32768) // 16` (e.g. `add 4K`: `0x000, 0x040, 0x080, 0x0c0`; `b2_q 96K`: `0x000, 0x600, 0x400, 0x200`).
   - `w0[63:49]`: `0x0001` (`bit 49 = 1`).
   - **`w5[63:42]`**: **Absolute narrow SRAM byte offset divided by 64** (`sram_byte_off // 64` -> `w5` increases by `quarter_bytes << 36`! Verified on `b1_add_1x512` where `in1` starts at `32,768 B -> w5[63:42] = 0x200..0x380` even while `w0[48:33]` wraps mod `32 KiB`).
   - **`w7[63:56] \| (w8[7:0] << 8)` (`[519:504]`)**: **16-tile multicast bitmask** (`0x000f, 0x00f0, 0x0f00, 0xf000` for 4x4 clusters in `<=32 KiB`; unicast `0x0001, 0x0080, 0x0100, 0x8000` at corner tiles in `>=64 KiB` loop schedules; `0xffff` on all-tile broadcast). `w9 == 0`.
@@ -216,7 +218,7 @@ To patch an existing 7-chunk INT8 `FULLY_CONNECTED` template (`in = M*K`, `out =
 | `0xa40` 32-bit `prod-1`/`cons-1` at `[466:435]`/`[498:467]`, `tag` `[39:32]`, `PutBits` bit offset `37` len=`64`, `out` 4-byte ceiling alignment | **Observed** | Verified `184/184` across all `74` TPU `.dgc0` models (`1 B..262,144 B`) |
 | `0x9c0` `w8[50]`, `w9`, `w12` (`[45]`, `[54:50]`, `[59:55]`), `w14 = (out_dma<<15)\|0x4040`, `w10=w11=w13=w15=0` | **Observed** | Verified `74/74` output tails (`4..262,144 B` DMA sizes) |
 | `0x940` 31-bit loop words, `16 KiB`/`128 KiB` ring and short-last-pass fields, sync target `4*M + base - 2*R`, `chunk[1]` `0x680` header | **Observed** | Verified `110/110` `0x940` packets (`89` in, `21` par) |
-| `0x980` `+1` bit shift vs `0x940`, `w0[48:33]` mod-32K `//16`, `w5[63:42]` abs `//64`, `w7:w8` `[519:504]` 16-tile mask | **Observed** | Verified `338/338` DMA `0x980` packets across `74` TPU models |
+| `0x980` 2-bit kind `[33:32]` (1 bit in `0x940`), base row `[48:34]` mod 32 KiB, `w5[63:42]` abs `//64`, `w7:w8` `[519:504]` 16-tile mask | **Observed** | Verified `338/338` DMA `0x980` packets across `74` TPU models |
 | `Reshape` RV64-only (`0` chunks), unaligned `Slice` lowering to `96 B` `identity_conv`, `>=64 KiB` loop shift (`w17`, `w23`) | **Observed** | Verified by live `rango` compile+execute+verify (`27+35+12`) + diff inspection |
 | Hardware semantics of constant flag `w6[47]` (`0xa40`) and `w5[40:0]` `0x8400` vs `0x8c00` (`0x980` at exact `64 KiB`) | **Inferred** | Consistent across all sweeps (`0x8400` appears solely at exact single-pass `16 KiB/tile` = `64 KiB`), not perturbed standalone via `dgc0_patcher` live run |
 | Exact `0xa40` behavior for `prod_dma_bytes != cons_dma_bytes`, async multi-core split (`core_or_cluster_count=2` with DMA `seq` spanning >256 KiB SRAM spill), and `> 256 KiB` / `> 768 KiB` narrow memory spill | **Unknown** | All `77` models stayed `<= 716,800 B` scratchpad (`<= 256 KiB` tensor) and had `prod_dma_bytes == cons_dma_bytes` |
@@ -308,7 +310,6 @@ IDP is an optional prefetcher that walks a buffer in 4 KiB pages to warm IOMMU t
 | `0xa40`, `0x940` and `0x9c0` as emitted for `M = 1` GEMM (INT8 `64`, `128`, `512`; W8A16 `512..2048`) | **Observed**: the encoders match, bit for bit, the `libfreetpu` packets [executed on Tensor G6](../../proof/malibu-tensor-g6-phase2-bringup/PROOF.md) |
 | `0x940` with `M > 1`, a non-zero base or several activation passes; `0x9c0` with a partial last beat or more than one channel | **Derived** from the field widths, not yet run on Tensor G6 |
 | `0x640` on Tensor G6 | **Derived**, not yet run on Tensor G6 |
-| `0x200` / `0x040` compute packet bodies | Open: fields not mapped for general shapes |
-| `0x980` RingInfeed | Open: only the fixed forms used by the existing emitter are known |
-| Tile DMA `0x5c0` and `0x700` (`LoadTtu`) | Open: field layout not mapped |
-| Weight packing for 6 cores per tile | Open: a split built for another core count leaves cores idle |
+| `0x040`, `0x200`, `0x240`, `0x980`, `0x5c0` and the other tile DMA packets in those streams | **Observed**: layouts in [Tensor G6 GEMM packets](../isa-gemm/tensor_g6_gemm_packets.md); decode and re-encode is bit-exact against `libfreetpu` |
+| `0x700` (`LoadTtu`) | **Derived**: layout known, not used by any GEMM stream |
+| More than one core per tile | **Derived**: streams are host-verified only, not yet run on Tensor G6 |
