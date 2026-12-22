@@ -15,9 +15,26 @@ Clean-room hardware topology, kernel device-node contract, and runtime enablemen
 | **EdgeTPU Platform Node** | `/sys/devices/platform/sswrp_tpu@36000000/36558000.santafe` | Live `/sys/class/edgetpu/` symlinks |
 | **EdgeTPU MMIO Regions** | `top` `0x36558000+0x3e9000`, `lpcm` `0x36009000+0xd034`, split `kci` (`0x3650c000`), `vii` (`0x3650e000`), `iif` (`0x36510000`) (`0x2000` each) | [`malibu_hw_defs.h`](../libfreetpu/src/abi/malibu_hw_defs.h) |
 | **EdgeTPU IOMMU & VFIO** | `5` host SIDs (`0x00..0x90` subset) + `3` VFIO guest mailboxes; `36-bit` DMA aperture `0x84000000 + 0xf7bf00000` | [`malibu_hw_defs.h`](../libfreetpu/src/abi/malibu_hw_defs.h) |
-| **EdgeTPU SRAM & OPPs** | `4 MiB` shared SRAM residency knee (`640 KiB` narrow SRAM per tile, `4x4` tiles, `10 MiB` total, per compiler target descriptor), `16` OPPs up to `1286.4 MHz` (`1113.6 MHz` sustained sweet spot), `16` VII credits | [`malibu_profile.hpp`](../freetile/include/freetile/malibu_profile.hpp) |
+| **EdgeTPU MAC Array** | `16` tiles (`4x4`) x `6` cores x `32` cells x `4` = **`12,288` INT8 MACs/cycle** (see [EdgeTPU compute geometry](#edgetpu-compute-geometry)) | [`malibu_profile.hpp`](../freetile/include/freetile/malibu_profile.hpp) |
+| **EdgeTPU On-Chip Memory** | `640 KiB` (`655,360 B`) narrow SRAM per tile, `10 MiB` total; **`512 KiB`** shared memory (`8,192` rows x `64 B`, 13-bit row address) | [`malibu_profile.hpp`](../freetile/include/freetile/malibu_profile.hpp) |
+| **EdgeTPU Residency Knee & OPPs** | Throughput knee measured at `4 MiB`; its cause is open and it is not the size of any on-chip memory. `16` OPPs up to `1286.4 MHz` (`1113.6 MHz` sustained sweet spot), `16` VII credits | [`malibu_profile.hpp`](../freetile/include/freetile/malibu_profile.hpp) |
 | **Aurora GXP DSP (`google,gxp-mbu`)** | `2` DSP cores (`0x388a0000+0x240000`, `lpm` `0x38000000+0x40000`), peak `1190.4 MHz`, `3.0 GiB` DMA window (`0x02000000+0xc0000000`) | [`gxp_malibu_uapi.h`](../libfreetpu/src/abi/gxp_malibu_uapi.h) |
 | **HW-IIF Inter-IP Tables** | `iif_wait_table` `0xa1360000+0x20000`, `iif_signal_table` `0xa1380000+0x20000`, `gxp-tpu-mbx-offset` `0x5c000` | [`malibu_hw_defs.h`](../libfreetpu/src/abi/malibu_hw_defs.h) |
+
+### EdgeTPU compute geometry
+
+| Level | INT8 x INT8 MACs/cycle |
+| --- | ---: |
+| Cell | `4` |
+| Core (`32` cells) | `128` |
+| Tile (`6` parallel tensorop cores) | `768` |
+| Chip (`16` tiles) | **`12,288`** |
+
+- Counting two operations per MAC, the peak is `24.576 GOPS/MHz`: `27.5 TOPS` at `1,120 MHz` and `31.6 TOPS` at `1,286.4 MHz`.
+- INT16 x INT8 and BF16/FP16 run at half the INT8 MAC rate. INT4 activations are not supported for convolution.
+- The elementwise and reduce path handles `16 B` per cycle per tile.
+- These are architectural peaks. A single-core throughput sweep on silicon is still needed to confirm them.
+- Packet layouts: [Tensor G6 packet widths](isa-dma/dma_ttu_bitfields.md#10-tensor-g6-santafe_a0-packet-widths).
 
 ---
 

@@ -75,12 +75,15 @@ TargetProfile malibu_a0_target_profile() {
     TargetProfile p;
     p.target = ChipTarget::MALIBU_A0;
     p.name = kMalibuProfile.target_name;
-    p.mxu_m = 64;
-    p.mxu_n = 64;
+    // 96 tensorop cores (16 tiles * 6) by 128 INT8 MACs per core (32 cells * 4).
+    p.mxu_m = static_cast<int64_t>(malibu_tile_count(kMalibuProfile.tpu)) *
+              kMalibuProfile.tpu.cores_per_tile;
+    p.mxu_n = static_cast<int64_t>(kMalibuProfile.tpu.cells_per_core) *
+              kMalibuProfile.tpu.int8_macs_per_cell;
     p.sublane_align = 8;
     p.lane_align = 64;
     p.vmem_bytes = kMalibuProfile.tpu.core_narrow_sram_bytes;
-    p.smem_bytes = 64ULL * 1024ULL;
+    p.smem_bytes = malibu_shared_memory_bytes(kMalibuProfile.tpu);
     p.supports_mosaic = false;
     p.supports_s4_native = kMalibuProfile.tpu.supports_s4_native;  // false (Day-1 safe)
     p.supports_bf16 = kMalibuProfile.tpu.supports_bf16;

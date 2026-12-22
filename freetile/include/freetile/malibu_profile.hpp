@@ -111,18 +111,31 @@ struct MalibuGpuProfile {
     uint32_t serialize_workgroups_n_ctx_threshold = kMalibuGpuSerializeNCtxThreshold;
 };
 
-// The Tensor G6 compiler target descriptor specifies one 4x4 tile cluster (16 tiles):
-// 32 cells/tile, 6 compute threads, 8 spline segments, 640 KiB narrow memory per tile
-// (10 MiB total) and 8 KiB low-power wide memory per tile.
+// Tensor G6 (santafe_a0) has one 4x4 tile cluster. Each tile has 6 parallel tensorop cores of
+// 32 cells, and each cell does 4 INT8 MACs per cycle: 16 * 6 * 32 * 4 = 12,288 MACs/cycle.
+// Memory: 640 KiB narrow and 8 KiB low-power wide per tile, plus 512 KiB shared by all tiles.
+// The MAC geometry is the architectural peak; no single-core silicon sweep has confirmed it yet.
 struct MalibuTpuProfile {
     const char* codename = "santafe";
     const char* fw_family = "gchips-mbu";
     bool dual_heavy_nano = false;  // No Heavy+Nano split in the G6 target descriptor
     bool has_heavy_core = true;    // The single 4x4 cluster
     bool has_nano_core = false;    // Opt-in only; set true to route vision to EDGETPU_NANO
+    uint32_t tile_grid_x = 4u;
+    uint32_t tile_grid_y = 4u;
+    uint32_t cores_per_tile = 6u;     // parallel tensorop pipelines, not time-shared threads
+    uint32_t cells_per_core = 32u;
+    uint32_t int8_macs_per_cell = 4u;
+    uint32_t int16x8_mac_rate_divisor = 2u;    // INT16xINT8 runs at 1/2 the INT8 MAC rate
+    uint32_t half_float_mac_rate_divisor = 2u; // BF16 / FP16 run at 1/2 the INT8 MAC rate
+    uint32_t elementwise_bytes_per_cycle = 16u;  // per tile, elementwise and reduce path
     size_t core_narrow_sram_bytes = 655360u;  // 640 KiB per tile (not the 10 MiB total)
+    uint32_t shared_memory_rows = 8192u;      // 13-bit row address
+    uint32_t shared_memory_row_bytes = 64u;   // 8192 * 64 B = 512 KiB
     uint32_t async_queue_credits = 16u;
-    float estimated_tops = 27.0f;
+    uint32_t nominal_clock_mhz = 1120u;
+    float peak_clock_mhz = 1286.4f;
+    float estimated_tops = 27.5f;  // INT8 peak at nominal_clock_mhz
     bool supports_s4_native = false;   // INT4 activations unsupported on conv ops (u8 unpack)
     bool supports_hw_huffman = false;  // Day-1 safe assumption until unlocked G6 probe
     bool supports_w8a8 = true;
@@ -130,9 +143,28 @@ struct MalibuTpuProfile {
     bool supports_fp16 = true;
     bool supports_bf16 = true;
     bool silicon_abi_verified = false;  // Explicitly false until unlocked Pixel 11 root probe
+    // Measured throughput knee. It is not the capacity of any single on-chip memory.
     size_t sram_residency_knee_bytes = 4ULL * 1024ULL * 1024ULL;
     uint32_t sustained_sweetspot_mhz = 1114u;
 };
+
+constexpr uint32_t malibu_tile_count(const MalibuTpuProfile& tpu) {
+    return tpu.tile_grid_x * tpu.tile_grid_y;
+}
+
+constexpr uint32_t malibu_int8_macs_per_cycle(const MalibuTpuProfile& tpu) {
+    return malibu_tile_count(tpu) * tpu.cores_per_tile * tpu.cells_per_core *
+           tpu.int8_macs_per_cell;
+}
+
+constexpr size_t malibu_shared_memory_bytes(const MalibuTpuProfile& tpu) {
+    return static_cast<size_t>(tpu.shared_memory_rows) * tpu.shared_memory_row_bytes;
+}
+
+// Peak INT8 TOPS at `mhz`, counting one MAC as two operations.
+constexpr double malibu_peak_int8_tops(const MalibuTpuProfile& tpu, double mhz) {
+    return 2.0 * malibu_int8_macs_per_cycle(tpu) * mhz / 1.0e6;
+}
 
 struct MalibuGxpProfile {
     const char* dt_compat = "google,gxp-mbu";

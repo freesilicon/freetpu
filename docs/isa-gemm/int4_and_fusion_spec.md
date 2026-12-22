@@ -86,7 +86,7 @@ Clean-room ISA specification, verification proof, and C++17 emitter design for O
 
 1. **Container & DIVE IR Integrity (Identical to Working 9-Chunk Models)**:
    - `ext[1]` RV64 interpreter (`638,977 B`): **SHA-256 identical** to `fc_i4_pc_1x64x32_bias.dgc0`.
-   - `DIVE` IR: exact same **28 ops**, including Op 18 `Add(parameter_0, +0x400)` (`+1024 B` offset in stock output) and all 4 `PutBits` (`ch=2, 4, 6, 8`, `byte_off=37`, `bw=64`) properly zeroed.
+   - `DIVE` IR: exact same **28 ops**, including Op 18 `Add(parameter_0, +0x400)` (`+1024 B` offset in stock output) and all 4 `PutBits` (`ch=2, 4, 6, 8`, bit offset `37`, `bw=64`) properly zeroed.
    - `DWS0` IO & `MultiExecutable`: `input [1,64]` `data_type = 7` (`256 B` -> **`FLOAT32`**, note `dgc0_dump.py` mislabels enum `7` as `FLOAT16`), `output [1,32]` `data_type = 7` (`128 B`, `FLOAT32`), `dive_scratch_192512`, `compiler_options_pb` byte-for-byte identical, `Executable.scalars` identical except `field_14 = 6464` cycles.
    - All 9 chunks packetize cleanly with monotonic sequence IDs `0x00..0x3d`.
 2. **Exact `0x980` & `W8A16 (BF16)` VLIW Wiring**:
