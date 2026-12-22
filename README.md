@@ -162,7 +162,7 @@ Detailed hardware microbenchmarks, DVFS/power sweeps, and quantized kernel repor
 - [Tensor G6 Phase 1 Bring-Up Proof](proof/malibu-tensor-g6-bringup/PROOF.md)
 - [Litebuf VII Wire Protocol](docs/baremetal-vii/litebuf_vii_protocol.md) & [DVFS / Power States / WakeLock](docs/baremetal-vii/dvfs_power_states.md)
 - [Kernel UAPI Reference](docs/kernel-abi/README.md)
-- [Multi-Tile GEMM ISA](docs/isa-gemm/multitile_gemm_isa.md), [Chained Fusion & W8A16](docs/isa-gemm/chained_fusion_and_w8a16_spec.md), [DMA & TTU Bitfields](docs/isa-dma/dma_ttu_bitfields.md), [Vector ALU ISA](docs/isa-vec/vector_alu_isa.md), [`0x640` Minimax Splines](docs/int4-splines/splines_silu_gelu_exp.md)
+- [Multi-Tile GEMM ISA](docs/isa-gemm/multitile_gemm_isa.md), [Tensor G6 GEMM Packets](docs/isa-gemm/tensor_g6_gemm_packets.md), [Chained Fusion & W8A16](docs/isa-gemm/chained_fusion_and_w8a16_spec.md), [DMA & TTU Bitfields](docs/isa-dma/dma_ttu_bitfields.md), [Vector ALU ISA](docs/isa-vec/vector_alu_isa.md), [`0x640` Minimax Splines](docs/int4-splines/splines_silu_gelu_exp.md)
 
 ---
 

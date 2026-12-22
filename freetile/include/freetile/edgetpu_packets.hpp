@@ -9,8 +9,8 @@
 //   - 0x9c0 ring outfeed       (423 bits on both)
 //   - 0x640 spline table       (shared layout; core mask is cores_per_tile bits wide)
 //
-// Bit layouts: docs/isa-dma/dma_ttu_bitfields.md. The GEMM compute packets (0x200 / 0x040),
-// 0x980 ring infeed and tile DMA (0x5c0 / 0x700) are not covered here.
+// Bit layouts: docs/isa-dma/dma_ttu_bitfields.md. The GEMM compute, ring infeed and tile DMA
+// packets are in edgetpu_gemm_packets.hpp.
 //
 // Builds cleanly under -std=c++17 -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti.
 
@@ -30,8 +30,14 @@ struct EdgeTpuPacketProfile {
     uint32_t row_bytes;                  // shared-memory row and ring beat size
     uint32_t shared_memory_rows;         // sets the row-address field width
     uint32_t ring_channels;              // 0x9c0 channel-mask width
-    uint32_t cores_per_tile;             // 0x640 core-mask width
+    uint32_t cores_per_tile;             // core-mask width
     uint32_t flexible_dma_packet_bytes;  // 64 (compact 0xa40) or 96 (extended 0xa40)
+    uint32_t narrow_memory_bytes;        // per tile
+    uint32_t sub_flag_bits;              // per-core index in a sync watcher
+    uint32_t mesh_sync_watchers;         // 0x5c0
+    uint32_t ring_sync_watchers;         // 0x400, 0x440, 0x480, 0x4c0, 0x500
+    uint32_t copy_sync_watchers;         // 0x3c0, for each of source and destination
+    uint32_t mesh_packet_bytes;          // 0x5c0 wire size; 17 flits on G6, more than its fields need
 };
 
 const EdgeTpuPacketProfile& buenos_a0_packet_profile();

@@ -1,0 +1,217 @@
+# Tensor G6 (`santafe_a0`) GEMM Packets, Weight Packing and Multi-Core Streams
+
+Bit layouts of the TensorOp, ring infeed and tile DMA packets, with the Tensor G5 (`buenos_a0`) positions where they differ. Both chips share one field order, so [`edgetpu_gemm_packets.hpp`](../../freetile/include/freetile/edgetpu_gemm_packets.hpp) has one codec for both. [`gemm_stream.hpp`](../../freetile/include/freetile/gemm_stream.hpp) packs weights and builds the GEMM body of a stream.
+
+| Tag | Meaning |
+|---|---|
+| `[OBSERVED]` | Present in `libfreetpu` streams, or fixed by the packet sizes and field round trips |
+| `[INFERRED]` | Consistent with every known stream, not tested on its own |
+| `[OPEN]` | Not established |
+
+> **Status:** single-core streams match the packets [executed on Tensor G6](../../proof/malibu-tensor-g6-phase2-bringup/PROOF.md). Multi-core and `M > 1` streams are **host-verified only** and have not run on Tensor G6.
+
+---
+
+## 1. Common blocks
+
+### 1.1 Tile header
+
+Used by every tile packet except `0x6c0`.
+
+| Bits | Field |
+|---|---|
+| `[4:0]`, `[5]` | Predicate, flag (0) |
+| `[11:6]` | Opcode; packet tag = opcode << 6 |
+| `[27:12]` | Tile mask, natural order |
+| `[38:28]` | Overwrite info (0) |
+| `[67:48]` | Sequence ID |
+| `[75:68]` | **Per-core base-register enables**: bit 68 activation, bit 70 output. This is not a core mask; core masks are in the packet bodies |
+| `[76]` | 1 = delta form (section 2.2) |
+
+`0x980` and `0x900` use the scalar header: opcode `[11:6]`, sequence ID `[31:12]`. **`0x900` is ScalarFence**, a scalar instruction, not a tensor operation.
+
+### 1.2 Traversal (address generator)
+
+Start bit `b`, address width `a`, `n` loops, loop-ID width `L`:
+
+| Field | Width | Position |
+|---|---|---|
+| Base | `a` | `b` |
+| Stride `i`, signed residual | `a + 1` | `b + a + i(2a + 1)` |
+| Trip `i` (iterations - 1) | `a` | `b + 2a + 1 + i(2a + 1)` |
+| Affects-address bits | `n` | `E = b + a + n(2a + 1)` |
+| Ring loop, ring size, unknown flag | `L`, `a`, 1 | `E + n` |
+| Short pass: last trip, loop, skip | `a`, `L`, `a` | |
+| Prologue: enable, loop, 4 addresses, bytes - 1 | 1, `L`, `4a`, - | some packets |
+| Tail mask, tail bytes - 1, beat bytes - 1 | - | some packets |
+
+- Residual stride: `stride[i] = step[i] - sum(step[j] * trip[j])` over inner loops that affect the address. Unused loops carry the negative sum.
+- Short pass: on the final pass of `last_loop`, loop 0 stops at `last_trip`, and `last_skip = (trip[0] - last_trip) * step[0]`.
+
+| Packet | Traversal | `b` | `a` | `n` | `L` | Prologue bytes | Tail mask / bytes |
+|---|---|---:|---:|---:|---:|---:|---|
+| TensorOp | activation, output | 206, 645 | 20 | 8 | 3 | - | 8 / 4, 8 / 20 |
+| | weight | 1116 | 20 | 8 | 3 | - | - |
+| | accumulator | 1539 | 12 | 8 | 3 | - | - |
+| `0x980` | shared memory | 34 | 13 (G5 15) | 5 | 3 | 6 (G5 5) | 5 / 6 (G5 5) |
+| `0x5c0` | source, destination | 77, 419 | 20 | 5 | 3 | - | 5 / 20 |
+| `0x400`, `0x440`, `0x480` | narrow memory | 77 | 20 | 4 | 2 | 20 | 4 / 20 |
+| `0x4c0` | source, destination | 77, 566 | 20, 12 | 6, 4 | 3, 2 | 20, 7 | 6 / 20, 4 / 7 |
+| `0x500` | source, destination | 77, 306 | 18 | 4, 6 | 2, 3 | none; destination has a prologue without a byte field | - |
+| `0x3c0` | source, destination | 77, 374 | 20 | 4 | 2 | - | 4 / 20 |
+| `0x700` | loaded traversal | 77 | 26 | 8 | 3 | - | no ring fields |
+
+### 1.3 Sync watcher
+
+`flag` (5), unknown (1), `loop` (L), `target` (signed 25), `increment` (25), `enable` (1), `sub_flag` (3; G5 2), and in the tile DMA packets a destination bit. `0x980` has neither the unknown bit nor the sub-flag. The `sync_present` bit in older notes is the low bit of `increment`.
+
+`sub_flag` is the **core index** `[OBSERVED]`: four-core Tensor G5 streams put one watcher per core in each wide-memory receive.
+
+| Watchers | G6 | G5 |
+|---|---:|---:|
+| TensorOp | 6 | 6 |
+| `0x5c0` | 16 | 12 |
+| `0x400`, `0x440`, `0x480`, `0x4c0`, `0x500` | 8 | 6 |
+| `0x3c0`, source + destination | 10 + 10 | 8 + 8 |
+| `0x980` | 2 | 2 |
+
+---
+
+## 2. TensorOp: `0x040`, `0x100`, `0x200`, `0x240`
+
+### 2.1 Full form, 2,532 bits (G5 2,524)
+
+MAC, PARALLEL_DOT_PRODUCT, HIGH_BANDWIDTH_MAC and PARTIAL_SUM_ADD share this layout.
+
+| G6 bits | G5 bits | Field |
+|---|---|---|
+| `[188:77]` | same | Shared trips, 8 x 14 bits |
+| `[202:189]`, `[205:203]` | same | Short pass: trip, loop |
+| `[1801:206]` | same | Four traversals |
+| `[1821:1802]` | same | Sync produce, 4 x (enable, 4-bit loop): output, weight, accumulator, activation |
+| `[2199:1822]` | `[2193:1822]` | 6 watchers |
+| **`[2232:2227]`** | `[2224:2221]` | **Core enable** |
+| `[2238:2236]`, `[2241:2239]` | `[2230:2228]`, `[2233:2231]` | Activation type, weight type |
+| `[2246:2243]` | `[2238:2235]` | Element mode: 0, 4, 8, 10, 12 or 14 |
+| `[2263:2248]`, `[2279:2264]` | `[2255:2240]`, `[2271:2256]` | Weight and activation zero point (+128 for INT8) |
+| `[2301:2299]` | `[2293:2291]` | Loops inside one output block `[INFERRED]` |
+| `[2309:2302]` | `[2301:2294]` | Mask of the loops that sum over K `[INFERRED]` |
+| `[2314:2310]`, `[2319:2315]` | `[2306:2302]`, `[2311:2307]` | Active cells - 1, two copies |
+| `[2321]`, `[2322]` | `[2313]`, `[2314]` | Short pass applies to loop 1: activation, weight |
+| `[2372:2370]` | `[2364:2362]` | Output type |
+| `[2404:2373]` | `[2396:2365]` | Output scale, fp32 |
+| `[2437:2406]`, `[2474:2443]` | `[2429:2398]`, `[2466:2435]` | Clamp max, clamp min, fp32 |
+| `[2511:2480]` | `[2503:2472]` | Offset; `0x80000000` with float output |
+| `[2527:2512]` | `[2519:2504]` | Output zero point (+128 for INT8) |
+| `[2528]` | `[2520]` | Layer has a bias |
+
+Operand types: `0` INT8, `1` INT16, `2` BF16, `3` FP16, `4` FP32, `5` INT32. Output types: `0` INT8, `1` INT16, `2` INT32, `3` BF16, `4` FP16, `5` FP32. W8A16 uses FP16 activations, BF16 weights and FP32 output.
+
+### 2.2 Delta form
+
+Bits `[2531:77]` act as 25-bit registers: register `r` is bits `[101 + 25r : 77 + 25r]`. The "CSR" IDs in the Tensor G5 notes are these slices, so one register often holds parts of several fields.
+
+| Bits | Field |
+|---|---|
+| `[75:0]` | Normal header |
+| `[76]` | 1 |
+| `[83:77]` | Entry count |
+| `[95:84]` | 0 |
+| `96 + 32i` | Entry `i`: register `[6:0]`, value `[31:7]`, ascending |
+
+The base is the previous TensorOp on the same tiles.
+
+---
+
+## 3. `0x980` RingInfeed: 511 bits (G5 546)
+
+| G6 bits | G5 bits | Field |
+|---|---|---|
+| `[33:32]` | same | **Kind, 2 bits**: 0 parameter, 1 activation, 2 scalar-core memory |
+| `[46:34]` | `[48:34]` | Shared-memory base in rows (64 B; G5 32 B) |
+| `[324:320]`, `[352:328]` | `[357:353]`, `[385:361]` | Watcher 0 flag, target |
+| `[377:353]`, `[378]` | `[410:386]`, `[411]` | Watcher 0 increment, enable |
+| `[462:438]` | `[495:471]` | Constant 1 |
+| `[468:463]` | `[503:496]` | Ring channel mask |
+| `[485:469]` | `[520:504]` | Target mask: 16 tiles, then the shared-memory endpoint |
+| `[498]`, `[506:499]` | `[533]`, `[541:534]` | UINT8 to BF16 unpack, zero point |
+
+The target mask is in ring order: tile `t` is bit `SNAKE[t]` with `SNAKE = 0,1,2,3,7,6,5,4,8,9,10,11,15,14,13,12`.
+
+A weight stream starts at byte `off` and holds `rows = bytes / 64`. The ring has 2,048 rows:
+
+| Field | Value |
+|---|---|
+| Base | `(off / 64) mod 4096` |
+| Trips | `2047`, `ceil(rows / 2048) - 1` |
+| Short pass, if `rows mod 2048 != 0` | `rows mod 2048 - 1`, loop 1, skip `2048 - rows mod 2048` |
+| Watcher 0 | flag 1, target `1 + off / 64`, increment 1 |
+
+---
+
+## 4. Tile DMA, `0x700` and `0x6c0`
+
+| Packet | Bits (G5) | Fields after the traversals |
+|---|---:|---|
+| `0x5c0` mesh | 1,828 (1,560) | Produce `[765:762]`, `[769:766]`; watchers from 770; mask `[1826:1795]` (`[1558:1527]`): 34 on G6, 18 on G5 |
+| `0x400` ring transmit | 1,013 (883) | Produce `[481:478]`, `[485:482]`; watchers from 486; channel mask `[995:990]` (`[865:858]`); target mask `[1012:996]` (`[882:866]`) in ring order |
+| `0x440`, `0x480` ring receive | 1,079 (947) | Produce `[481:478]`; watchers from 482; channel mask `[991:986]` (`[861:854]`); **to wide memory** `[992]` (`[862]`); byte filter from 993 (863); **core mask** `[1078:1073]` (`[946:943]`) |
+| `0x4c0` narrow to wide | 1,405 (1,269) | Produce `[803:800]`; watchers from 804; core mask `[1404:1399]` (`[1268:1265]`) |
+| `0x500` wide to narrow | 1,250 (1,114) | Produce `[693:690]`; watchers from 694; core mask `[1249:1244]` (`[1113:1110]`) |
+| `0x3c0` narrow copy | 1,971 (1,707) | Produce `[675:672]`, `[679:676]`; watchers from 680 and 1300 (1168); fill bytes `[1931:1924]`, `[1939:1932]` (`[1667:1660]`, `[1675:1668]`) |
+| `0x700` LoadTtu | 596 (594) | Short pass `[560:535]`, `[563:561]`, `[589:564]`; core mask `[595:590]` (`[593:590]`) |
+| `0x6c0` TileLoadStore | 126 (124) | Tile mask `[27:12]`; sequence ID `[47:28]`; address `[66:49]`; register `[78:73]`; write `[79]`; data `[111:80]`; core mask `[125:120]` (`[123:120]`) |
+
+- `0x5c0` occupies **17 flits (272 B)** on Tensor G6 although its fields fill 15. Keep the two zero flits `[OPEN: reason]`.
+- With "to wide memory" set, `0x440` addresses count 128 B rows, one row across 32 cells.
+- `0x6c0` registers: 0 activation base, 2 output base. Known streams set the packet base to 0, so it is not established whether the register replaces the base or adds to it. Keep it 0.
+
+---
+
+## 5. Weight packing
+
+```text
+g      = 4 for INT8 activations, 2 for 16-bit activations
+B      = (bias ? 128 : 0) + 32*K                 bytes per 32-channel block
+offset = (oc/32)*B + (bias ? 128 : 0) + (ic/g)*32*g + (oc%32)*g + ic%g
+byte   = uint8(weight) ^ 0x80
+```
+
+This is a reshape to `[N/32, 32, K/g, g]` and a permute `(0, 2, 1, 3)`. The bias header is 32 little-endian `int32`. Missing channels are raw `0x00`. With `C` cores splitting channels, `block = (tile*C + core)*I + iter`, where `I` is the number of blocks each core computes.
+
+---
+
+## 6. Multi-core streams (experimental)
+
+By default a stream enables core 0 only, so it can use at most one sixth of the Tensor G6 MACs. `GemmStreamOptions::num_cores` selects more, and the builder returns an error unless `allow_unverified` is also set. `libfreetpu` does not use this path.
+
+| | `M > 1` (prefill): split rows | `M = 1` (decode): split channels |
+|---|---|---|
+| Weights | `0x440` with every core in the mask; one wide-memory watcher per active core | `0x440` with a one-hot core mask, one per (iteration, 12-step pass, core) |
+| Bases | `0x6c0` activation and output base per core; header bits 68 and 70 | Same registers; the activation base is the same on every core |
+| MAC core mask | `(1 << num_cores) - 1` | Same; a last tile with fewer blocks gets its own MAC packet |
+| MAC weight wait | One receive per pass | One receive per core and pass |
+| Weight order | Section 5 | Same block placement; the cores of a tile are interleaved pass by pass |
+| Basis | Tensor G5 `M = 64` streams already run four cores this way | Derived from the packet semantics only |
+
+**Why decode interleaves the weights.** Wide memory holds two passes per core and the cores run in lockstep. If a tile received all weights of core 0 first, core 0 would fill its two passes and stall, and the MAC would never start because core 1 has no weights yet. For the same reason the MAC is issued before the receives, and each tile's receives follow its own `0x980`.
+
+**Cost.** Decode needs `cores * passes * iterations` receive packets of 144 B per tile. At `K = 512` that is 66 packets (9.3 KiB) for 96 KiB of weights with six cores.
+
+**Limits:** `K` a multiple of 16 with at least two passes, `N` a multiple of 32, zero points 0. Bias needs INT8 and one core.
+
+### Host checks
+
+[`test_edgetpu_gemm.cpp`](../../freetile/tests/test_edgetpu_gemm.cpp) runs built streams through a per-tile model that follows the packets: in-order receives, sync targets, two-pass wide memory and per-core bases. It compares the accumulated products with a plain matrix multiply for 1 to 6 cores and detects stalls and early reads. [`test_buenos_parity.cpp`](../../freetile/tests/test_buenos_parity.cpp) compares the packets with `libfreetpu`.
+
+The model encodes the sync rules in this document. It cannot show that the hardware follows them.
+
+### Before enabling on hardware
+
+| Item | Check |
+|---|---|
+| Multi-core MAC on Tensor G6 | `M = 6`, `K = N = 64`, core mask `0x3f`, then compare every row |
+| Full-form `0x040` on Tensor G6 | Single core with `previous_tensor_op` unset |
+| One-hot receives | `M = 1`, `K = 64`, `N = 192` on one tile |
+| Bias wait in `0x500` | The Tensor G6 streams for `K = 128` and `512` wait for 3 receives, while the rule every other stream follows gives 5 and 17. The builder keeps the executed value for those shapes. Test with a bias that changes on every call |
+| Unknown TensorOp fields | `[2226:2200]`, `[2235:2233]`, `[2298:2280]`, `[2369:2356]`: values copied from working streams |

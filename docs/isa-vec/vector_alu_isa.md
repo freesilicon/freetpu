@@ -9,7 +9,8 @@ Clean-room VLIW, CSR, spline-LUT, and live-hardware behavioral specification rec
 Chunks (`chunk[0]..chunk[last]`) contain a **64-bit little-endian qword stream** (instructions are multiples of `8 B`, **not** strictly 16 B aligned).
 
 - **`[11:0]`**: 12-bit instruction opcode (`w0 & 0xfff`).
-- **`[47:12]`**: Core / tile enable mask (`0x00001`..`0x0ffff` for 16 cores) on `0x3c0`, `0x440`, `0x5c0`, `0x4c0`, `0x640`, `0x400`, `0x200` (`[47:12]` carries sequence in `0x680`/`0x6c0`/`0x900`..`0xa40`).
+- **`[27:12]`**: Tile enable mask (`0x0001`..`0xffff` for 16 tiles; `[47:28]` is 0) on `0x3c0`, `0x440`, `0x5c0`, `0x4c0`, `0x640`, `0x400`, `0x200` (these bits carry the sequence in `0x680`/`0x6c0`/`0x900`..`0xa40`).
+- **`[75:68]`**: Per-core base-register enables of the tile header (bit 68 activation, bit 70 output), set after `0x6c0` writes a different base per core. The core mask is inside each packet body.
 - **Sequence counter**: `[63:48]` for `0x100`, `0x200`, `0x3c0`, `0x400(112B)`, `0x440`, `0x4c0`, `0x500`, `0x5c0`, `0x640`; `[43:28]` for `0x680`, `0x6c0`; `[27:12]` for `0x900`, `0x940`, `0x980`, `0x9c0`, `0xa40`.
 
 | Opcode | Bytes | Qwords | Role (Observed) |
@@ -27,7 +28,7 @@ Chunks (`chunk[0]..chunk[last]`) contain a **64-bit little-endian qword stream**
 | `0x640` | `208` | `26` | **`LoadCoefficientTables`**: 47 IEEE-754 `float32` entries (`8 x 5` coeffs + `7` breakpoints) packed at bit `76` |
 | `0x680` | `32` | `4` | Guard / sync descriptor before `0x900` (`[47:12]` carries mask `0x0ffff`) |
 | `0x6c0` | `16` | `2` | Per-tile lane/bank step (`[1,64,1,64]` & `[1,16,16,16]` loops, `w1` carries core/offset stepping) |
-| `0x900` | `72` | `9` | Event/barrier sync (`0x000fffff4000<m>900` in tail) paired with `0x100`/`0x180`/`0x3e0`/`0x400` |
+| `0x900` | `72` | `9` | ScalarFence: event/barrier sync (`0x000fffff4000<m>900` in tail) paired with `0x100`/`0x180`/`0x3e0`/`0x400` |
 | `0x940` | `48` | `6` | SRAM/TTU ring descriptor (handoff to next chunk) |
 | `0x980` | `80` | `10` | Quarter-tile / bank descriptor |
 | `0x9c0` | `64` | `8` | Output DMA tail setup (`chunk[last]`) |

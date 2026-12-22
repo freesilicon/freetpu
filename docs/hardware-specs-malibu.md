@@ -34,7 +34,8 @@ Clean-room hardware topology, kernel device-node contract, and runtime enablemen
 - INT16 x INT8 and BF16/FP16 run at half the INT8 MAC rate. INT4 activations are not supported for convolution.
 - The elementwise and reduce path handles `16 B` per cycle per tile.
 - These are architectural peaks. A single-core throughput sweep on silicon is still needed to confirm them.
-- Packet layouts: [Tensor G6 packet widths](isa-dma/dma_ttu_bitfields.md#10-tensor-g6-santafe_a0-packet-widths).
+- Packet layouts: [Tensor G6 packet widths](isa-dma/dma_ttu_bitfields.md#10-tensor-g6-santafe_a0-packet-widths) and [GEMM packets](isa-gemm/tensor_g6_gemm_packets.md).
+- Current GEMM streams enable one core per tile, so they reach at most `2,048` MACs/cycle. A six-core builder exists but is [host-verified only](isa-gemm/tensor_g6_gemm_packets.md#6-multi-core-streams-experimental).
 
 ---
 
