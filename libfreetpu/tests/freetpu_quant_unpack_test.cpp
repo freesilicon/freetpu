@@ -400,7 +400,8 @@ void test_abi_and_validation() {
   CHECK(freetpu_quant_block_elements(FREETPU_QUANT_Q6_K) == 256u);
   CHECK(freetpu_quant_block_elements(FREETPU_QUANT_IQ4_NL) == 32u);
   CHECK(freetpu_quant_block_elements(FREETPU_QUANT_IQ4_XS) == 256u);
-  CHECK(freetpu_quant_block_elements(static_cast<freetpu_quant_type_t>(99)) == 0u);
+  // 7 is the largest value this enum can hold in C++. Casting a larger one is undefined.
+  CHECK(freetpu_quant_block_elements(static_cast<freetpu_quant_type_t>(7)) == 0u);
 
   CHECK(freetpu_quant_block_bytes(FREETPU_QUANT_Q8_0) == 34u);
   CHECK(freetpu_quant_block_bytes(FREETPU_QUANT_Q4_0) == 18u);
@@ -408,7 +409,7 @@ void test_abi_and_validation() {
   CHECK(freetpu_quant_block_bytes(FREETPU_QUANT_Q6_K) == 210u);
   CHECK(freetpu_quant_block_bytes(FREETPU_QUANT_IQ4_NL) == 18u);
   CHECK(freetpu_quant_block_bytes(FREETPU_QUANT_IQ4_XS) == 136u);
-  CHECK(freetpu_quant_block_bytes(static_cast<freetpu_quant_type_t>(99)) == 0u);
+  CHECK(freetpu_quant_block_bytes(static_cast<freetpu_quant_type_t>(7)) == 0u);
 
   CHECK(std::strcmp(freetpu_quant_type_name(FREETPU_QUANT_Q4_K), "Q4_K") == 0);
   CHECK(std::strcmp(freetpu_quant_type_name(FREETPU_QUANT_Q6_K), "Q6_K") == 0);
