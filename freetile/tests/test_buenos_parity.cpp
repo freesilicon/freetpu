@@ -1682,8 +1682,9 @@ int main() {
         for (uint32_t cores = 2u; cores <= 6u; ++cores) {
             const struct {
                 uint32_t m, k, n;
-            } shapes[] = {{cores, 64u, 64u}, {1u, 64u, 64u * cores}, {1u, 128u, 128u},
-                          {1u, 512u, 512u},  {1u, 512u, 2048u}};
+            } shapes[] = {{cores, 64u, 64u}, {1u, 64u, 96u},   {1u, 64u, 64u * cores},
+                          {1u, 128u, 128u},  {1u, 128u, 160u}, {1u, 512u, 512u},
+                          {1u, 512u, 2048u}};
             for (const auto& s : shapes) {
                 ob::GemmSynthResult parts;
                 CHECK_TRUE(int8_parts(FREETPU_TARGET_MALIBU, s.m, s.k, s.n, cores, &parts) &&

@@ -67,7 +67,7 @@ Start bit `b`, address width `a`, `n` loops, loop-ID width `L`:
 
 `sub_flag` is the **core index** `[OBSERVED]`: four-core Tensor G5 streams put one watcher per core in each wide-memory receive.
 
-**Receive count.** Flag 14 counts the `0x440` completions on a tile. The MAC and the `0x500` bias move wait for the same count: one completion for each activation broadcast plus the first weight pass, which brings the bias row. For `M = 1` INT8 that is `K/32 + 1`: 3, 5 and 17 at `K = 64`, `128` and `512`. A bias move that waits for less reads the bias of the previous call.
+**Receive count.** Flag 14 counts the `0x440` completions on a tile. The MAC and the `0x500` bias move wait for the same count: one completion for each activation receive plus the first weight pass, which brings the bias row. Tensor G6 INT8 streams receive one broadcast for each 32 B of `K`, so the count is `K/32 + 1`: 3, 5 and 17 at `K = 64`, `128` and `512`. A bias move that waits for less reads the bias of the previous call.
 
 | Watchers | G6 | G5 |
 |---|---:|---:|
@@ -208,7 +208,7 @@ By default a stream enables core 0 only, so it can use at most one sixth of the 
 
 | GEMM | With 2 to 6 cores |
 |---|---|
-| INT8, `M = 1`, `K` = 64, 128 or 512 | Channels split, `N` in blocks of 32 |
+| INT8, `M = 1`, `K` = 64, 128 or 512 | Channels split. `N` is padded to a multiple of 64, so every 64 B output row is full |
 | INT8, `K = N = 64`, `M <= cores` | One row per core. Larger `M` runs in slices of `cores` rows |
 | W8A16, `M = 1`, `K` and `N` in {512, 1024, 1536, 2048} | Channels split |
 | Everything else, and any GEMM with an on-device bias | Unchanged |
@@ -221,6 +221,7 @@ The stages around the GEMM body are the single-core packets with these edits:
 | Output conversion | One loop over the 32 B rows of a full tile |
 | Output drain | INT8 keeps one 32 B burst per 32-channel block, in output order. W8A16 sends one burst per tile |
 | Executable field 14 | Reserves the larger outputs of a tile |
+| DIVE scratch | 175,360 B plus the size of the DIVE module, the rule of the large `M = 1` Tensor G5 streams |
 
 ### Host checks
 
@@ -251,5 +252,6 @@ With more than one core a run must also print `core_split: ok=1`, which means a 
 | Full-form `0x040` on Tensor G6 | Single core with `previous_tensor_op` unset |
 | On-device bias (`0x500`) | Has never run on Tensor G6, because `libfreetpu` adds the bias on the host. Test `K` = 64, 128 and 512 with a bias that changes on every call |
 | Field 14 of single-core W8A16 `1536x512` and `2048x512` | Reserves 3,220 B and 4,244 B per tile, but the FP16 activations end at 3,264 B and 4,352 B. Neither shape has run on Tensor G6 |
+| Module size | The one-hot receives make the DIVE module grow with the weights: at most 44 KB for the runs above, but 215 KB for W8A16 `1024x1024` and 810 KB for `2048x2048`. The largest Tensor G5 INT8 module is 108 KB. Go up in steps |
 | Fence bit 718 before `0x980` | Not known whether it waits for the previous infeed. The model passes with both readings |
 | Unknown TensorOp fields | `[2226:2200]`, `[2235:2233]`, `[2298:2280]`, `[2369:2356]`: values copied from working streams |

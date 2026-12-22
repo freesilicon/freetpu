@@ -118,6 +118,7 @@ struct Call {
 bool make_call(const Shape& s, uint32_t cores, uint32_t seed, uint32_t bias_seed, Call* c, std::string* err) {
   constexpr float kScale = 1.0f / 64.0f;
   c->shape = s;
+  c->bias.clear();
   c->w = random_i8(static_cast<size_t>(s.n) * s.k, s.n * 31u + s.k);
   freetpu_status_t st = FREETPU_OK;
   if (s.w8a16) {
@@ -333,6 +334,7 @@ std::string test_core_splits() {
   for (uint32_t cores = 2u; cores <= 6u; ++cores) {
     std::vector<Shape> shapes = {
         {cores, 64u, 64u, false}, {1u, 64u, 64u, false},    {1u, 64u, 64u * cores, false},
+        {1u, 64u, 96u, false},    // the last 64 B output row is half full
         {1u, 128u, 128u, false},  {1u, 512u, 512u, false},  {1u, 512u, 128u, false},
         {1u, 512u, 2048u, false}, {1u, 512u, 512u, true},   {1u, 512u, 2048u, true},
         {1u, 2048u, 512u, true},  {1u, 1536u, 1024u, true},
@@ -349,6 +351,7 @@ std::string test_core_splits() {
       std::string err;
       CHECK_MSG(make_call(s, cores, 1u, 0u, &c, &err), err);
       CHECK_MSG(split > 1u && split <= cores && c.parts.split_cores == split, label);
+      CHECK_MSG(c.parts.dive_scratch_size >= 175360u + c.parts.ext0_dive.size(), label);
       CHECK_MSG(st.core_mask == (1u << split) - 1u, label);
       CHECK_MSG(st.base_writes == 2u * split, label);
       const uint32_t tiles = static_cast<uint32_t>(__builtin_popcount(st.mac_tiles));
@@ -416,6 +419,19 @@ std::string test_split_rules() {
   CHECK(make_call({1u, 512u, 512u, false}, 1u, 1u, 5u, &one, &err));
   CHECK(c.parts.split_cores == 1u && c.parts.chunks == one.parts.chunks &&
         c.parts.ext2_params == one.parts.ext2_params);
+
+  // Weights a caller packed are in the single-core order.
+  CHECK(make_call({1u, 512u, 512u, false}, 1u, 1u, 0u, &one, &err));
+  freetpu_gemm_desc_t packed{};
+  packed.m_dim = 1u;
+  packed.k_dim = packed.n_dim = 512u;
+  packed.s_in = packed.s_w = 1.0f;
+  packed.s_out = 64.0f;
+  packed.packed_params = one.parts.ext2_params.data();
+  packed.packed_params_bytes = one.parts.ext2_params.size();
+  ob::GemmSynthResult parts;
+  CHECK(ob::synthesize_gemm_parts(packed, &parts, &err, FREETPU_TARGET_MALIBU, 6u) == FREETPU_OK);
+  CHECK(parts.split_cores == 1u && parts.chunks == one.parts.chunks);
   return "shapes without a split keep the single-core stream";
 }
 
@@ -791,6 +807,62 @@ void check_w8a16_runtime(RuntimeContext* rt, uint32_t k, uint32_t n, uint32_t wa
   }
 }
 
+// Prepacks and runs a batch of Q8_0 jobs. The results come from the simulated device, within the error
+// of its INT8 activations and outputs.
+void check_quant_batch(RuntimeContext* rt, uint32_t m, uint32_t k, const std::vector<uint32_t>& ns) {
+  Rng rng(m * 1000u + k);
+  const std::vector<float> a = random_f32(static_cast<size_t>(m) * k, k);
+  std::vector<std::vector<freetpu_block_q8_0_t>> b(ns.size());
+  std::vector<std::vector<float>> got(ns.size());
+  std::vector<freetpu_gemm_f32_quant_job_t> jobs(ns.size());
+  std::string label = "Q8_0 " + std::to_string(m) + "x" + std::to_string(k) + "x{";
+  for (size_t j = 0u; j < ns.size(); ++j) {
+    label += (j == 0u ? "" : ",") + std::to_string(ns[j]);
+    b[j].resize(static_cast<size_t>(ns[j]) * k / 32u);
+    for (freetpu_block_q8_0_t& block : b[j]) {
+      block.d = 0x2C00u;  // 1/16 in FP16
+      for (int8_t& v : block.qs) v = static_cast<int8_t>(static_cast<int32_t>((rng.next() >> 9u) % 255u) - 127);
+    }
+    got[j].assign(static_cast<size_t>(m) * ns[j], -7.0f);
+    jobs[j] = freetpu_gemm_f32_quant_job_t{};
+    jobs[j].b_nk = b[j].data();
+    jobs[j].c_mn = got[j].data();
+    jobs[j].n_dim = ns[j];
+    freetpu_gemm_f32_quant_job_set_type(&jobs[j], FREETPU_QUANT_Q8_0);
+  }
+  label += "} cores=" + std::to_string(rt->ctx->gemm_cores) + " runtime";
+  const uint32_t count = static_cast<uint32_t>(jobs.size());
+  freetpu_prepack_stats_t prepack{};
+  CHECK_MSG(freetpu_gemm_prepack_quant_batch(rt->ctx, m, k, jobs.data(), count, &prepack) == FREETPU_OK, label);
+  const uint64_t packs = rt->ctx->weight_pack_count;
+  freetpu_invoke_stats_t stats{};
+  rt->tpu.dispatches.clear();
+  CHECK_MSG(freetpu_gemm_matmul_f32_quant_batch(rt->ctx, a.data(), m, k, jobs.data(), count, &stats) == FREETPU_OK,
+            label + ": " + rt->tpu.error);
+  CHECK_MSG(rt->tpu.error.empty(), label + ": " + rt->tpu.error);
+  CHECK_MSG((stats.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) == 0u, label);
+  CHECK_MSG(rt->ctx->weight_pack_count == packs, label + ": prepack missed a tile");
+  CHECK_MSG(!rt->tpu.dispatches.empty(), label);
+  for (const Dispatch& d : rt->tpu.dispatches) CHECK_MSG(d.core_mask > 1u, label);
+  for (size_t j = 0u; j < ns.size(); ++j) {
+    double error = 0.0;
+    double energy = 0.0;
+    for (uint32_t r = 0u; r < m; ++r) {
+      for (uint32_t n = 0u; n < ns[j]; ++n) {
+        double want = 0.0;
+        for (uint32_t i = 0u; i < k; ++i) {
+          want += static_cast<double>(a[static_cast<size_t>(r) * k + i]) *
+                  b[j][static_cast<size_t>(n) * (k / 32u) + i / 32u].qs[i % 32u] / 16.0;
+        }
+        const double diff = got[j][static_cast<size_t>(r) * ns[j] + n] - want;
+        error += diff * diff;
+        energy += want * want;
+      }
+    }
+    CHECK_MSG(error < 0.01 * energy, label + ": wrong result for job " + std::to_string(j));
+  }
+}
+
 std::string test_runtime() {
   // Only 2..6 on Tensor G6 turn the split on.
   const struct {
@@ -799,7 +871,7 @@ std::string test_runtime() {
     uint32_t cores;
   } knobs[] = {{"malibu", nullptr, 1u}, {"malibu", "", 1u},   {"malibu", "0", 1u}, {"malibu", "1", 1u},
                {"malibu", "2", 2u},     {"malibu", "6", 6u},  {"malibu", "7", 1u}, {"malibu", "-1", 1u},
-               {"malibu", "all", 1u},   {"buenos_a0", "4", 1u}};
+               {"malibu", "6abc", 1u},  {"malibu", "all", 1u}, {"buenos_a0", "4", 1u}};
   for (const auto& knob : knobs) {
     RuntimeContext rt(knob.target, knob.value);
     CHECK_MSG(rt.ctx->gemm_cores == knob.cores, knob.value != nullptr ? knob.value : "(unset)");
@@ -817,6 +889,8 @@ std::string test_runtime() {
       check_int8_runtime(&rt, 6u, 64u, 64u, 0u, 0u);
     } else {
       check_int8_runtime(&rt, 1u, 64u, 64u * cores, 1u, all);
+      check_int8_runtime(&rt, 1u, 64u, 90u, 1u, (1u << std::min(cores, 4u)) - 1u);  // N padded to 128
+      check_int8_runtime(&rt, 1u, 512u, 90u, 1u, (1u << std::min(cores, 4u)) - 1u);
       check_int8_runtime(&rt, cores, 64u, 64u, 1u, all);
       check_int8_runtime(&rt, cores + 1u, 64u, 64u, 2u, all);  // the last row is an M = 1 tile
       CHECK(rt.ctx->split_streams.load() >= 5u);
@@ -824,22 +898,14 @@ std::string test_runtime() {
     if (cores == 6u) check_int8_runtime(&rt, 1u, 64u, 192u, 1u, 0x3Fu);
     check_w8a16_runtime(&rt, 512u, 1024u, all);
     check_w8a16_runtime(&rt, 2048u, 1024u, all);
+    if (cores > 1u) {
+      check_quant_batch(&rt, 1u, 512u, {100u, 200u, 90u});
+      check_quant_batch(&rt, 1u, 128u, {90u, 300u});
+      check_quant_batch(&rt, 7u, 64u, {90u, 33u});
+      CHECK(rt.ctx->prof.horiz_fusions > 0u);
+    }
   }
 
-  // The float path uses the same tiles.
-  RuntimeContext rt("malibu", "6");
-  std::vector<freetpu_block_q8_0_t> q(64u * 2u);
-  Rng rng(5u);
-  for (freetpu_block_q8_0_t& b : q) {
-    b.d = 0x2C00u;  // 0.25 in FP16
-    for (int8_t& v : b.qs) v = static_cast<int8_t>(static_cast<int32_t>((rng.next() >> 9u) % 255u) - 127);
-  }
-  const std::vector<float> a = random_f32(6u * 64u, 9u);
-  std::vector<float> c(6u * 64u, 0.0f);
-  freetpu_invoke_stats_t stats{};
-  CHECK(freetpu_gemm_matmul_f32_q8_0(rt.ctx, a.data(), q.data(), c.data(), 6u, 64u, 64u, &stats) == FREETPU_OK);
-  CHECK_MSG(rt.tpu.error.empty(), rt.tpu.error);
-  CHECK(rt.tpu.dispatches.size() == 1u && rt.tpu.dispatches[0].core_mask == 0x3Fu);
   return "1..6 cores on a simulated device";
 }
 

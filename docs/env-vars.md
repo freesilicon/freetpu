@@ -24,7 +24,7 @@ All environment variables read by `libfreetpu/src/` at context creation or runti
 | Variable | Default | Description |
 | --- | --- | --- |
 | `FREETPU_FREETILE` | build default (`0`) | Set to `1` to route supported GEMM/SwiGLU shapes through the FreeTile `BUENOS_A0` emitter (auto-falls back to legacy emitter for unsupported shapes). |
-| `FREETPU_GEMM_CORES` | `1` | Tensor G6 only. `2`..`6` splits [supported GEMMs](isa-gemm/tensor_g6_gemm_packets.md#in-libfreetpu) over that many cores per tile. Host-verified, not yet run on hardware. Any other value keeps one core. |
+| `FREETPU_GEMM_CORES` | `1` | Tensor G6 only. `2`..`6` splits [supported GEMMs](isa-gemm/tensor_g6_gemm_packets.md#in-libfreetpu) over that many cores per tile. Host-verified, not yet run on hardware. Any other value keeps one core, and so does a build with `FREETPU_ENABLE_FREETILE=OFF`. |
 | `FREETPU_W8A16` | `0` | Set to `1` to enable experimental `W8A16` (FP16 activation) execution path. |
 | `FREETPU_ASYNC_DEQUANT` | `1` | Enable/disable SPSC overlapped async NEON dequantization. |
 | `FREETPU_STRICT_WEIGHT_HASH` | `1` | Set to `0` to relax strict weight content hashing for mutable weight buffers. |

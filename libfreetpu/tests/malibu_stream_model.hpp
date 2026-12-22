@@ -427,7 +427,11 @@ class Device {
         output_bytes_ = bytes;
       }
     } else if (in.tag == 0x9C0u) {
-      if (bits(in.raw, 399u, 24u) != output_bytes_) return fail("outfeed size");
+      if (bits(in.raw, 399u, 24u) != output_bytes_ ||
+          bits(in.raw, 306u, 6u) != (output_bytes_ - 1u) % kFlitBytes ||
+          bits(in.raw, 312u, 6u) != std::min(output_bytes_, kFlitBytes) - 1u) {
+        return fail("outfeed size");
+      }
     } else if (in.tag != 0x940u) {
       if (in.tile_mask == 0u) return fail("tile packet without tiles");
       for (uint32_t t = 0u; t < kTiles; ++t) {

@@ -1545,7 +1545,7 @@ void append_small_tile_rects(uint32_t hw_m,
   for (uint32_t dk = 0u; dk < k_len; dk += eff_max_k) {
     const uint32_t k0 = k_start + dk;
     const uint32_t tk = std::min<uint32_t>(eff_max_k, k_len - dk);
-    // A core split takes N in 32-channel blocks, at least two, up to a full tile per K tile.
+    // A core split takes any N that fills whole 64 B output rows, up to a full tile per K tile.
     const bool split = malibu_cores > 1u && (tk == 64u || (hw_m == 1u && (tk == 128u || tk == 512u)));
     uint32_t n_cap = (hw_m == 1u && (tk == 512u || (malibu_cores != 0u && tk == 128u))) ? 128u : 64u;
     if (split && hw_m == 1u && tk <= 128u) n_cap = malibu_cores * tk;
@@ -1556,7 +1556,7 @@ void append_small_tile_rects(uint32_t hw_m,
       uint32_t hk = tk;
       uint32_t hn = tn;
       if (builtin_active && split) {
-        hn = std::max<uint32_t>(64u, align_up_u32(tn, 32u));
+        hn = align_up_u32(tn, 64u);
       } else if (builtin_active) {
         compute_builtin_hw_dims(hw_m, tk, tn, &hk, &hn);
       }

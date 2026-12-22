@@ -547,7 +547,6 @@ struct GemmSynthResult {
 // Opt-in core split of Tensor G6 GEMMs (FREETPU_GEMM_CORES, not run on hardware yet). `gemm_cores` is
 // the requested cores per tile. Returns the cores a full tile uses, or 1 when the shape keeps the
 // single-core stream. With M = 1 a split also changes the weight order (pack_malibu_split_into).
-constexpr uint32_t kMaxGemmCores = 6u;
 uint32_t malibu_split_cores(uint32_t gemm_cores, uint32_t M, uint32_t K, uint32_t N, bool w8a16);
 bool pack_malibu_split_into(uint8_t* dst, uint32_t N, uint32_t K, const int8_t* weights_nk,
                             bool w8a16, uint32_t gemm_cores);

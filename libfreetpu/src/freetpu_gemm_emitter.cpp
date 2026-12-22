@@ -700,6 +700,12 @@ uint32_t compute_dive_scratch_size(uint32_t M, uint32_t N) {
   return (M * n4 >= 1024u) ? 196608u : 192512u;
 }
 
+// DIVE scratch for streams with many packets: a fixed part plus the module.
+uint32_t compute_dive_scratch_for_module(size_t ext0_bytes) {
+  return static_cast<uint32_t>(
+      std::max<uint64_t>(192512ULL, align_up_u64(175360ULL + ext0_bytes, 4096ULL)));
+}
+
 Flit dma_2d_rewind_f1(uint32_t step) {
   uint64_t s = static_cast<uint64_t>(step);
   uint64_t neg8 = mask_s(-static_cast<int64_t>(s) * 8LL, 16u);
@@ -4993,7 +4999,9 @@ std::vector<uint8_t> santafe_build_c6(uint32_t c6_pid0, uint32_t out_bytes,
   });
   const uint32_t n64_out = (out_bytes + 63u) / 64u;
   const uint64_t f0l_9c0 = ((n64_out == 1u) ? 0x0004000000000000ULL : 0ULL) | 0x9C0ULL;
-  const uint64_t f2l_9c0 = 0x3FFC000000000000ULL | ((n64_out > 1u) ? (1ULL << 45) : 0ULL);
+  const uint64_t f2l_9c0 = (static_cast<uint64_t>(std::min(out_bytes, 64u) - 1u) << 56) |
+                           (static_cast<uint64_t>((out_bytes - 1u) % 64u) << 50) |
+                           ((n64_out > 1u) ? (1ULL << 45) : 0ULL);
   ps.emit({
       {f0l_9c0, static_cast<uint64_t>(n64_out - 1u) * 0x20ULL},
       {0ULL, 0ULL},
@@ -5505,6 +5513,10 @@ freetpu_status_t synthesize_santafe_i8_parts(const freetpu_gemm_desc_t& desc,
   // Narrow memory reserved on the 16 tiles, up to the end of the activations or of the outputs.
   out->exec_field_14 = (K >= 512u) ? 16u * (K + 32u * out_rows) + 320u : 16u * (256u + M * K) + 256u;
   out->dive_scratch_size = compute_dive_scratch_size(M, N);
+  if (!single_core) {
+    out->dive_scratch_size =
+        std::max(out->dive_scratch_size, compute_dive_scratch_for_module(out->ext0_dive.size()));
+  }
   return FREETPU_OK;
 }
 
@@ -5738,6 +5750,10 @@ freetpu_status_t synthesize_santafe_w8a16_pt_1x_parts(uint32_t K, uint32_t N, fl
       ? 320u + 32u * K + 4u * N
       : 320u + 16u * (sram_base + std::max(K / 8u, 128u * split.row_blocks));
   out->dive_scratch_size = 192512u + static_cast<uint32_t>(align_up_u64(4ULL * (K + N), 4096ULL));
+  if (!single_core) {
+    out->dive_scratch_size =
+        std::max(out->dive_scratch_size, compute_dive_scratch_for_module(out->ext0_dive.size()));
+  }
   return FREETPU_OK;
 }
 
@@ -6074,7 +6090,8 @@ freetpu_status_t synthesize_gemm_parts(const freetpu_gemm_desc_t& desc,
         }
       }
     }
-    if (include_bias) gemm_cores = 1u;  // the core split has no bias path
+    // The core split has no bias path, and with M = 1 it needs its own weight order.
+    if (include_bias || (prepacked && desc.m_dim == 1u)) gemm_cores = 1u;
     const uint32_t split_cores = malibu_split_cores(gemm_cores, desc.m_dim, K, N, false);
     if (!validate_santafe_gemm_desc(desc, split_cores > 1u, err)) return FREETPU_ERR_UNSUPPORTED;
     if (prepacked) {
@@ -6178,8 +6195,7 @@ freetpu_status_t synthesize_gemm_parts(const freetpu_gemm_desc_t& desc,
   if (use_lt_64x) {
     out->dive_scratch_size = 192512u + 64u * (K + N);
   } else if (use_lt_1x) {
-    uint64_t raw_scr = align_up_u64(175360ULL + static_cast<uint64_t>(out->ext0_dive.size()), 4096ULL);
-    out->dive_scratch_size = static_cast<uint32_t>(std::max<uint64_t>(192512ULL, raw_scr));
+    out->dive_scratch_size = compute_dive_scratch_for_module(out->ext0_dive.size());
   } else {
     out->dive_scratch_size = compute_dive_scratch_size(M, N);
   }
