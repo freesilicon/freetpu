@@ -1589,6 +1589,14 @@ freetpu_status_t freetpu_context_create(const freetpu_config_t* config, freetpu_
   }
   ob::device_sync_fw_wakelock(ctx);
 
+  // Core split for Tensor G6 GEMMs. Any value but 2..6 keeps the single-core streams.
+  uint32_t env_cores = 1u;
+  if (ctx->detected_target == FREETPU_TARGET_MALIBU && ob::freetile_is_compiled_in() &&
+      read_env_u32("FREETPU_GEMM_CORES", &env_cores) &&
+      env_cores >= 2u && env_cores <= ob::kMaxGemmCores) {
+    ctx->gemm_cores = env_cores;
+  }
+
   *out_ctx = ctx;
   return FREETPU_OK;
 }

@@ -90,8 +90,12 @@ public:
     bool build(GemmStream* out) {
         uint32_t seq = d_.compute_seq;
         if (plan_.split == GemmSplit::CHANNELS) {
-            // Receives are issued next to their infeed: they block until the MAC frees wide
-            // memory, so the MAC must already be queued.
+            // Every infeed that has run found a receive queued on its tile, so queue the first one
+            // here. The rest follow their infeed: they block until the MAC frees wide memory, so
+            // the MAC must already be queued.
+            for (uint32_t t = 0u; t < plan_.tiles; ++t) {
+                emit(&out->compute, channel_split_receive(t, 0u, 0u, seq++));
+            }
             for (uint32_t core = 0u; core < plan_.num_cores; ++core) {
                 emit_core_bases(&out->compute, core, &seq);
             }
@@ -282,18 +286,24 @@ private:
         return r;
     }
 
-    // One packet per (iteration, pass, core), in the order of the interleaved weight stream.
+    // One pass for one core. `pass` counts over all iterations.
+    RingReceiveDesc channel_split_receive(uint32_t tile, uint32_t pass, uint32_t core,
+                                          uint32_t seq) const {
+        RingReceiveDesc r = wide_receive(tile, 1u << core, seq);
+        r.destination.base = (pass % 2u) * kGemmWideRing;
+        r.destination.loops[0] = {1, steps_in_pass(pass % plan_.passes) - 1u, true};
+        r.watchers[0] = wide_release_watcher(core, pass);
+        return r;
+    }
+
+    // One packet per (iteration, pass, core) after the first, in the order of the interleaved
+    // weight stream.
     void emit_channel_split_receives(std::vector<GemmPacket>* section, uint32_t tile,
                                      uint32_t* seq) {
-        for (uint32_t iter = 0u; iter < plan_.blocks_per_core; ++iter) {
-            for (uint32_t pass = 0u; pass < plan_.passes; ++pass) {
-                const uint32_t global_pass = iter * plan_.passes + pass;
-                for (uint32_t core = 0u; core < cores_on_tile(tile); ++core) {
-                    RingReceiveDesc r = wide_receive(tile, 1u << core, (*seq)++);
-                    r.destination.base = (global_pass % 2u) * kGemmWideRing;
-                    r.destination.loops[0] = {1, steps_in_pass(pass) - 1u, true};
-                    r.watchers[0] = wide_release_watcher(core, global_pass);
-                    emit(section, r);
+        for (uint32_t pass = 0u; pass < plan_.blocks_per_core * plan_.passes; ++pass) {
+            for (uint32_t core = 0u; core < cores_on_tile(tile); ++core) {
+                if (pass != 0u || core != 0u) {
+                    emit(section, channel_split_receive(tile, pass, core, (*seq)++));
                 }
             }
         }

@@ -185,7 +185,7 @@ This is a reshape to `[N/32, 32, K/g, g]` and a permute `(0, 2, 1, 3)`. The bias
 
 ## 6. Multi-core streams (experimental)
 
-By default a stream enables core 0 only, so it can use at most one sixth of the Tensor G6 MACs. `GemmStreamOptions::num_cores` selects more, and the builder returns an error unless `allow_unverified` is also set. `libfreetpu` does not use this path.
+By default a stream enables core 0 only, so it can use at most one sixth of the Tensor G6 MACs. `GemmStreamOptions::num_cores` selects more, and the builder returns an error unless `allow_unverified` is also set. `libfreetpu` uses this path only when [`FREETPU_GEMM_CORES`](../env-vars.md#experimental--low-level-tuning-variables) is 2 to 6 ([details](#in-libfreetpu)).
 
 | | `M > 1` (prefill): split rows | `M = 1` (decode): split channels |
 |---|---|---|
@@ -196,24 +196,60 @@ By default a stream enables core 0 only, so it can use at most one sixth of the 
 | Weight order | Section 5 | Same block placement; the cores of a tile are interleaved pass by pass |
 | Basis | Tensor G5 `M = 64` streams already run four cores this way | Derived from the packet semantics only |
 
-**Why decode interleaves the weights.** Wide memory holds two passes per core and the cores run in lockstep. If a tile received all weights of core 0 first, core 0 would fill its two passes and stall, and the MAC would never start because core 1 has no weights yet. For the same reason the MAC is issued before the receives, and each tile's receives follow its own `0x980`.
+**Why decode interleaves the weights.** Wide memory holds two passes per core and the cores run in lockstep. If a tile received all weights of core 0 first, core 0 would fill its two passes and stall, and the MAC would never start because core 1 has no weights yet. For the same reason the MAC is issued before the receives, and each tile's receives follow its own `0x980`. Only the first receive of a tile comes earlier, with the MAC: every `0x980` that has run found a receive already queued on its tile.
 
 **Cost.** Decode needs `cores * passes * iterations` receive packets of 144 B per tile. At `K = 512` that is 66 packets (9.3 KiB) for 96 KiB of weights with six cores.
 
 **Limits:** `K` a multiple of 16 with at least two passes, `N` a multiple of 32, zero points 0. Bias needs INT8 and one core.
 
+### In `libfreetpu`
+
+`FREETPU_GEMM_CORES` is read when a context is created. The default, 1, keeps every stream and weight buffer unchanged.
+
+| GEMM | With 2 to 6 cores |
+|---|---|
+| INT8, `M = 1`, `K` = 64, 128 or 512 | Channels split, `N` in blocks of 32 |
+| INT8, `K = N = 64`, `M <= cores` | One row per core. Larger `M` runs in slices of `cores` rows |
+| W8A16, `M = 1`, `K` and `N` in {512, 1024, 1536, 2048} | Channels split |
+| Everything else, and any GEMM with an on-device bias | Unchanged |
+
+The stages around the GEMM body are the single-core packets with these edits:
+
+| Stage | Change |
+|---|---|
+| Activation infeed, copy, conversion, broadcast | `M > 1` adds a row loop. The `0x200` and gather loops equal those of the Tensor G5 `M > 1` streams. Every 32 B row stays a ring beat of its own |
+| Output conversion | One loop over the 32 B rows of a full tile |
+| Output drain | INT8 keeps one 32 B burst per 32-channel block, in output order. W8A16 sends one burst per tile |
+| Executable field 14 | Reserves the larger outputs of a tile |
+
 ### Host checks
 
-[`test_edgetpu_gemm.cpp`](../../freetile/tests/test_edgetpu_gemm.cpp) runs built streams through a per-tile model that follows the packets: in-order receives, sync targets, two-pass wide memory and per-core bases. It compares the accumulated products with a plain matrix multiply for 1 to 6 cores and detects stalls and early reads. [`test_buenos_parity.cpp`](../../freetile/tests/test_buenos_parity.cpp) compares the packets with `libfreetpu`.
+| Test | Covers |
+|---|---|
+| [`test_edgetpu_gemm.cpp`](../../freetile/tests/test_edgetpu_gemm.cpp) | The GEMM body on a per-tile model: in-order receives, sync targets, two-pass wide memory, per-core bases, and a bias that changes on every call |
+| [`freetpu_malibu_multicore_test.cpp`](../../libfreetpu/tests/freetpu_malibu_multicore_test.cpp) | Whole programs, all seven chunks, with random interleavings of the tile engines. The model accepts the single-core streams that ran on hardware, computes exact results for every split and rejects broken streams. A simulated device behind the runtime covers weight packing, registration and submission |
+| [`test_buenos_parity.cpp`](../../freetile/tests/test_buenos_parity.cpp) | Packets against `libfreetpu` and against the Tensor G5 row loops |
 
-The model encodes the sync rules in this document. It cannot show that the hardware follows them.
+The models encode the sync rules in this document. They cannot show that the hardware follows them.
 
 ### Before enabling on hardware
 
+```sh
+FREETPU_GEMM_CORES=6 ./freetpu_selftest --emit-gemm 6 64 64 --dive-interp "$DIVE" --iters 100
+FREETPU_GEMM_CORES=6 ./freetpu_selftest --emit-gemm 1 64 192 --dive-interp "$DIVE" --iters 100
+for c in 1 2 3 4 5 6; do
+  FREETPU_GEMM_CORES=$c ./freetpu_selftest --emit-gemm 1 512 512 --dive-interp "$DIVE" --iters 100
+done
+```
+
+With more than one core a run must also print `core_split: ok=1`, which means a multi-core stream was emitted.
+
 | Item | Check |
 |---|---|
-| Multi-core MAC on Tensor G6 | `M = 6`, `K = N = 64`, core mask `0x3f`, then compare every row |
+| Multi-core MAC on Tensor G6 | `6 64 64` above: core mask `0x3f`, every row is compared |
+| One-hot receives | `1 64 192` above: one tile, six cores |
 | Full-form `0x040` on Tensor G6 | Single core with `previous_tensor_op` unset |
-| One-hot receives | `M = 1`, `K = 64`, `N = 192` on one tile |
 | On-device bias (`0x500`) | Has never run on Tensor G6, because `libfreetpu` adds the bias on the host. Test `K` = 64, 128 and 512 with a bias that changes on every call |
+| Field 14 of single-core W8A16 `1536x512` and `2048x512` | Reserves 3,220 B and 4,244 B per tile, but the FP16 activations end at 3,264 B and 4,352 B. Neither shape has run on Tensor G6 |
+| Fence bit 718 before `0x980` | Not known whether it waits for the previous infeed. The model passes with both readings |
 | Unknown TensorOp fields | `[2226:2200]`, `[2235:2233]`, `[2298:2280]`, `[2369:2356]`: values copied from working streams |

@@ -183,6 +183,15 @@ int run_mock_smoke() {
   return 0;
 }
 
+// With FREETPU_GEMM_CORES > 1 a run only counts if it emitted a multi-core stream.
+bool report_core_split(const freetpu_context_t* ctx) {
+  if (ctx->gemm_cores <= 1u) return true;
+  const uint64_t streams = ctx->split_streams.load();
+  std::printf("core_split: ok=%d gemm_cores=%u streams=%llu\n", streams > 0u ? 1 : 0, ctx->gemm_cores,
+              static_cast<unsigned long long>(streams));
+  return streams > 0u;
+}
+
 int run_emit_gemm(uint32_t M, uint32_t K, uint32_t N,
                   int iters, int perf_mode, const char* dive_interp_path,
                   bool mock, bool profile) {
@@ -488,6 +497,7 @@ int run_emit_gemm(uint32_t M, uint32_t K, uint32_t N,
     std::snprintf(tag, sizeof(tag), "emit_%ux%ux%u", M, K, N);
     print_profile_line(tag, ctx);
   }
+  if (!report_core_split(ctx)) ok = false;
 
   freetpu_context_destroy(ctx);
   return ok ? 0 : 1;
@@ -1796,6 +1806,7 @@ int run_test_w8a16(int iters, int perf_mode, const char* dive_interp_path, bool 
   }
 
   if (profile) print_profile_line("w8a16", ctx);
+  if (!mock && !report_core_split(ctx)) all_ok = false;
   freetpu_context_destroy(ctx);
   return all_ok ? 0 : 1;
 }

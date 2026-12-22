@@ -1325,37 +1325,46 @@ bool check_stream(const EdgeTpuPacketProfile& p, const GemmStreamDesc& d, uint32
     const GemmStreamPlan& plan = in.stream.plan;
     std::array<uint32_t, 4> count{};  // 0x440, 0x6c0, 0x040, 0x980
     uint32_t seq = d.compute_seq;
+    uint32_t queued = 0u;         // tiles with a receive before the first infeed
+    uint32_t receive_masks = 0u;  // cores of the one-hot receives
+    const auto check_one_hot = [&](const GemmPacket& pkt) {
+        RingReceiveDesc r;
+        CHECK_TRUE(decode_gemm_packet(p, pkt.bytes.data(), pkt.bytes.size(), &r), "0x440");
+        CHECK_TRUE(r.core_mask != 0u && (r.core_mask & (r.core_mask - 1u)) == 0u, "one-hot core");
+        CHECK_TRUE(r.watchers[0].sub_flag < 6u && r.core_mask == 1u << r.watchers[0].sub_flag,
+                   "receive watches its own core");
+        receive_masks |= r.core_mask;
+        return true;
+    };
     for (const GemmPacket& pkt : in.stream.compute) {
         const uint32_t lo = pkt.tag == 0x6C0u ? 28u : 48u;
         CHECK_TRUE(field(pkt.bytes, lo, 20u) == seq++, "compute sequence IDs are consecutive");
         count[0] += pkt.tag == 0x440u ? 1u : 0u;
         count[1] += pkt.tag == 0x6C0u ? 1u : 0u;
         count[2] += pkt.tag == 0x040u ? 1u : 0u;
+        if (pkt.tag == 0x440u) {
+            queued |= static_cast<uint32_t>(field(pkt.bytes, 12u, 16u));
+            if (plan.split == GemmSplit::CHANNELS && !check_one_hot(pkt)) return false;
+        }
     }
     seq = d.infeed_seq;
-    uint32_t receive_masks = 0u;
     for (const GemmPacket& pkt : in.stream.infeed) {
         const uint32_t lo = pkt.tag == 0x440u ? 48u : 12u;
         CHECK_TRUE(field(pkt.bytes, lo, 20u) == seq++, "infeed sequence IDs are consecutive");
         count[3] += pkt.tag == 0x980u ? 1u : 0u;
-        if (pkt.tag == 0x440u) {
-            RingReceiveDesc r;
-            CHECK_TRUE(decode_gemm_packet(p, pkt.bytes.data(), pkt.bytes.size(), &r), "0x440");
-            CHECK_TRUE(r.core_mask != 0u && (r.core_mask & (r.core_mask - 1u)) == 0u, "one-hot core");
-            CHECK_TRUE(r.watchers[0].sub_flag < 6u && r.core_mask == 1u << r.watchers[0].sub_flag,
-                       "receive watches its own core");
-            receive_masks |= r.core_mask;
-        }
+        if (pkt.tag == 0x440u && !check_one_hot(pkt)) return false;
     }
     CHECK_TRUE(count[3] == plan.tiles, "one infeed per tile");
+    CHECK_TRUE(count[0] == plan.tiles && queued == plan.tile_mask,
+               "every infeed finds a queued receive");
     const uint32_t enables = in.stream.mac.header.base_register_enable;
     if (plan.split == GemmSplit::CHANNELS) {
-        CHECK_TRUE(count[0] == 0u && receive_masks == plan.core_mask, "one-hot receives cover the cores");
+        CHECK_TRUE(receive_masks == plan.core_mask, "one-hot receives cover the cores");
         CHECK_TRUE(count[1] == 2u * plan.num_cores && enables == 5u, "per-core bases");
         CHECK_TRUE(count[2] == (plan.last_tile_cores == plan.num_cores || plan.tiles == 1u ? 1u : 2u),
                    "one MAC per distinct core count");
     } else {
-        CHECK_TRUE(count[0] == plan.tiles && receive_masks == 0u, "one broadcast receive per tile");
+        CHECK_TRUE(receive_masks == 0u, "weights are broadcast");
         CHECK_TRUE(count[1] == (plan.split == GemmSplit::ROWS ? 2u * plan.num_cores : 0u), "0x6c0 count");
         CHECK_TRUE(enables == (plan.split == GemmSplit::ROWS ? 5u : 0u), "header bits 68 and 70");
         CHECK_TRUE(count[2] == 1u && in.stream.mac.core_mask == plan.core_mask, "MAC core mask");

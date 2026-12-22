@@ -62,6 +62,10 @@ if (FREETPU_ENABLE_FREETILE)
     list(APPEND FREETPU_SOURCES
       ${FREETPU_ROOT}/freetile/src/tile_ir.cpp
       ${FREETPU_ROOT}/freetile/src/buenos_emitter.cpp
+      ${FREETPU_ROOT}/freetile/src/buenos_splines.cpp
+      ${FREETPU_ROOT}/freetile/src/edgetpu_packets.cpp
+      ${FREETPU_ROOT}/freetile/src/edgetpu_gemm_packets.cpp
+      ${FREETPU_ROOT}/freetile/src/gemm_stream.cpp
     )
   endif()
 endif()
@@ -179,6 +183,18 @@ if (FREETPU_BUILD_TESTS)
     target_compile_features(freetpu_malibu_test PRIVATE cxx_std_17)
     target_compile_options(freetpu_malibu_test PRIVATE ${FREETPU_COMPILE_FLAGS})
     add_test(NAME freetpu_malibu_test COMMAND freetpu_malibu_test)
+
+    if (_freetpu_use_freetile)
+      add_executable(freetpu_malibu_multicore_test tests/freetpu_malibu_multicore_test.cpp)
+      target_link_libraries(freetpu_malibu_multicore_test PRIVATE freetpu)
+      target_include_directories(freetpu_malibu_multicore_test PRIVATE
+        ${_freetpu_test_includes}
+        ${FREETPU_ROOT}/freetile/include
+      )
+      target_compile_features(freetpu_malibu_multicore_test PRIVATE cxx_std_17)
+      target_compile_options(freetpu_malibu_multicore_test PRIVATE ${FREETPU_COMPILE_FLAGS})
+      add_test(NAME freetpu_malibu_multicore_test COMMAND freetpu_malibu_multicore_test)
+    endif()
 
     add_executable(freetpu_adversarial_test tests/freetpu_adversarial_test.cpp)
     target_link_libraries(freetpu_adversarial_test PRIVATE freetpu)
