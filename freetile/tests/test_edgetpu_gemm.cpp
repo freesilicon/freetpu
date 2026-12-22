@@ -946,6 +946,9 @@ bool test_planner() {
 
 constexpr size_t kWideRowBytes = 128u;
 
+// 128 B rows of wide memory: [tile][core][row]. They keep their contents between calls.
+using WideMemory = std::array<std::array<std::array<Bytes, 64>, 6>, 16>;
+
 // Every address a traversal visits, in order.
 std::vector<int64_t> walk(const Traversal& t) {
     std::vector<int64_t> out;
@@ -987,9 +990,13 @@ struct ModelInput {
 };
 
 // Runs a stream on a per-tile model: tile DMA packets execute in issue order, a pass waits for its
-// sync targets, and wide memory holds two passes. Returns the [m][n] sums, or false on a stall,
-// unwritten memory, a doubly written output or inconsistent traversals.
-bool run_model(const ModelInput& in, std::vector<int64_t>* sums, std::string* why) {
+// sync targets, and wide memory holds two passes and the bias row. The bias move runs as soon as its
+// wait allows. Returns the [m][n] sums, or false on a stall, unwritten memory, a doubly written
+// output or inconsistent traversals.
+bool run_model(const ModelInput& in, std::vector<int64_t>* sums, std::string* why,
+               WideMemory* memory = nullptr) {
+    std::vector<WideMemory> scratch(memory == nullptr ? 1u : 0u);
+    WideMemory& wide_memory = memory == nullptr ? scratch[0] : *memory;
     const EdgeTpuPacketProfile& p = *in.profile;
     const GemmStreamDesc& d = in.desc;
     const GemmStreamPlan& plan = in.stream.plan;
@@ -1004,6 +1011,7 @@ bool run_model(const ModelInput& in, std::vector<int64_t>* sums, std::string* wh
     std::vector<RingInfeedDesc> infeeds;
     std::vector<Receive> receives;
     std::vector<TensorOpDesc> macs;
+    std::vector<WideToNarrowDesc> bias_moves;
     std::map<std::pair<uint32_t, uint32_t>, uint32_t> bases;  // (register, core)
     std::vector<GemmPacket> packets = in.stream.compute;
     packets.insert(packets.end(), in.stream.infeed.begin(), in.stream.infeed.end());
@@ -1028,6 +1036,9 @@ bool run_model(const ModelInput& in, std::vector<int64_t>* sums, std::string* wh
         } else if (pkt.tag == 0x040u) {
             macs.emplace_back();
             if (!decode_gemm_packet(p, b, size, &macs.back(), why)) return false;
+        } else if (pkt.tag == 0x500u) {
+            bias_moves.emplace_back();
+            if (!decode_gemm_packet(p, b, size, &bias_moves.back(), why)) return false;
         } else if (pkt.tag == 0x6C0u) {
             TileLoadStoreDesc s;
             if (!decode_gemm_packet(p, b, size, &s, why)) return false;
@@ -1076,8 +1087,15 @@ bool run_model(const ModelInput& in, std::vector<int64_t>* sums, std::string* wh
             return fail("MAC traversals disagree on the beat count");
         }
 
-        // Wide memory: per core, 24 weight rows, each with the bytes last written.
-        std::vector<std::array<Bytes, 24>> wide(p.cores_per_tile);
+        if (bias_moves.size() != (mac->has_bias ? 1u : 0u) ||
+            mac->watchers[1].enable != mac->has_bias) {
+            return fail("bias move and MAC disagree");
+        }
+
+        // Per core, 24 weight rows and the bias row, each with the bytes last written.
+        std::array<std::array<Bytes, 64>, 6>& wide = wide_memory[tile];
+        std::vector<std::vector<int32_t>> bias(p.cores_per_tile);  // moved so far, 32 per block
+        uint32_t bias_moved = 0u;
         std::vector<uint32_t> released(p.cores_per_tile, 0u);
         std::vector<std::map<int64_t, std::vector<int64_t>>> accumulators(p.cores_per_tile);
         uint32_t received = d.activation_receives;
@@ -1090,6 +1108,25 @@ bool run_model(const ModelInput& in, std::vector<int64_t>* sums, std::string* wh
         const uint32_t expand = 4u / g;  // UINT8 -> BF16 doubles the bytes on the ring
         while (mac_pass < pass_count * iter_count) {
             bool progress = false;
+            if (mac->has_bias && bias_moved < iter_count) {
+                const WideToNarrowDesc& b = bias_moves[0];
+                const int64_t block = bias_moved;
+                if (static_cast<int64_t>(received) >=
+                        b.watchers[0].target + int64_t{b.watchers[0].increment} * block &&
+                    static_cast<int64_t>(mac_pass / pass_count) >=
+                        b.watchers[1].target + int64_t{b.watchers[1].increment} * block) {
+                    for (uint32_t c = 0u; c < p.cores_per_tile; ++c) {
+                        if (((mac->core_mask >> c) & 1u) == 0u) continue;
+                        const Bytes& row = wide[c][b.source.base];
+                        if (row.size() != kWideRowBytes) return fail("bias move read an unwritten row");
+                        for (uint32_t cell = 0u; cell < 32u; ++cell) {
+                            bias[c].push_back(static_cast<int32_t>(field(row, cell * 32u, 32u)));
+                        }
+                    }
+                    ++bias_moved;
+                    progress = true;
+                }
+            }
             while (packet < receives.size() &&
                    receives[packet].desc.header.tile_mask != 1u << tile) {
                 ++packet;
@@ -1106,7 +1143,15 @@ bool run_model(const ModelInput& in, std::vector<int64_t>* sums, std::string* wh
                 if (ready) {
                     const uint32_t passes = r.desc.destination.loops[1].trip + 1u;
                     if (r.desc.destination.prologue_enable && packet_pass % passes == 0u) {
-                        ring_pos += kWideRowBytes;  // bias row
+                        if (ring_pos + kWideRowBytes > ring.size()) return fail("no bias row");
+                        for (uint32_t c = 0u; c < p.cores_per_tile; ++c) {
+                            if ((r.desc.core_mask >> c) & 1u) {
+                                wide[c][r.desc.destination.prologue_address[0]].assign(
+                                    ring.begin() + static_cast<std::ptrdiff_t>(ring_pos),
+                                    ring.begin() + static_cast<std::ptrdiff_t>(ring_pos + kWideRowBytes));
+                            }
+                        }
+                        ring_pos += kWideRowBytes;
                     }
                     const uint32_t bank = static_cast<uint32_t>(packet_pass % 2u) * 12u;
                     for (uint32_t i = 0u; i < r.pass_rows[packet_pass]; ++i) {
@@ -1132,8 +1177,12 @@ bool run_model(const ModelInput& in, std::vector<int64_t>* sums, std::string* wh
                 }
             }
             const SyncWatcher& w = mac->watchers[0];
+            const SyncWatcher& bias_ready = mac->watchers[1];
             if (static_cast<int64_t>(received) >=
-                w.target + static_cast<int64_t>(w.increment) * mac_pass) {
+                    w.target + static_cast<int64_t>(w.increment) * mac_pass &&
+                (!mac->has_bias ||
+                 static_cast<int64_t>(bias_moved) >=
+                     bias_ready.target + int64_t{bias_ready.increment} * (mac_pass / pass_count))) {
                 const uint32_t pass = mac_pass % pass_count;
                 const uint32_t steps = pass + 1u == pass_count && mac->last_loop != 0u
                                            ? mac->last_trip + 1u
@@ -1155,6 +1204,10 @@ bool run_model(const ModelInput& in, std::vector<int64_t>* sums, std::string* wh
                                 return fail("activation address out of range");
                             }
                             auto& sum = accumulators[c][acc[beat]];
+                            if (sum.empty() && mac->has_bias) {
+                                const auto first = bias[c].begin() + 32 * (mac_pass / pass_count);
+                                sum.assign(first, first + 32);
+                            }
                             sum.resize(32u, 0);
                             for (uint32_t cell = 0u; cell < 32u; ++cell) {
                                 for (uint32_t e = 0u; e < g; ++e) {
@@ -1219,8 +1272,13 @@ bool run_model(const ModelInput& in, std::vector<int64_t>* sums, std::string* wh
                : fail("output not written");
 }
 
+int32_t test_bias(uint32_t channel, uint32_t call) {
+    return static_cast<int32_t>((channel * 7919u + call * 104729u) % 200001u) * 2 - 200001;  // odd
+}
+
+// `call` changes the bias only.
 bool prepare(const EdgeTpuPacketProfile& p, const GemmStreamDesc& d, const GemmStreamOptions& o,
-             ModelInput* in, std::vector<int64_t>* want, std::string* err) {
+             ModelInput* in, std::vector<int64_t>* want, std::string* err, uint32_t call = 0u) {
     in->profile = &p;
     in->desc = d;
     if (!build_gemm_stream(p, d, o, &in->stream, err)) {
@@ -1228,7 +1286,10 @@ bool prepare(const EdgeTpuPacketProfile& p, const GemmStreamDesc& d, const GemmS
     }
     const std::vector<int8_t> w = random_i8(size_t{d.n} * d.k, d.n + d.k);
     const std::vector<int8_t> a = random_i8(size_t{d.m} * d.k, d.m + 99u);
-    const std::vector<int32_t> bias(d.n, 1);
+    std::vector<int32_t> bias(d.n);
+    for (uint32_t n = 0u; n < d.n; ++n) {
+        bias[n] = d.has_bias ? test_bias(n, call) : 0;
+    }
     in->activations.assign(a.begin(), a.end());
     if (!pack_gemm_stream_weights(in->stream.plan, w.data(), d.has_bias ? bias.data() : nullptr,
                                   &in->weights, err)) {
@@ -1237,7 +1298,7 @@ bool prepare(const EdgeTpuPacketProfile& p, const GemmStreamDesc& d, const GemmS
     want->assign(size_t{d.m} * d.n, 0);
     for (uint32_t m = 0u; m < d.m; ++m) {
         for (uint32_t n = 0u; n < d.n; ++n) {
-            int64_t sum = 0;
+            int64_t sum = bias[n];
             for (uint32_t k = 0u; k < d.k; ++k) {
                 sum += static_cast<int64_t>(a[size_t{m} * d.k + k]) * w[size_t{n} * d.k + k];
             }
@@ -1353,6 +1414,65 @@ bool test_streams() {
            check_stream(g5(), shape(1u, 512u, 2048u), 4u);
 }
 
+// The bias changes on every call and wide memory keeps the previous one, so a bias move that does not
+// wait for the first weight pass returns a stale bias.
+bool test_changing_bias() {
+    for (uint32_t k : {64u, 128u, 256u, 512u}) {
+        for (uint32_t n : {k, 1024u}) {  // one block per core, then several
+            GemmStreamDesc d = shape(1u, k, n);
+            d.has_bias = true;
+            d.activation_receives = k / 32u;  // one broadcast per K tile
+            char label[64];
+            std::snprintf(label, sizeof(label), "bias 1x%ux%u: ", k, n);
+            const auto msg = [&label](const std::string& what) { return label + what; };
+
+            std::vector<WideMemory> memory(2u);
+            std::vector<int64_t> previous;
+            for (uint32_t call = 0u; call < 4u; ++call) {
+                ModelInput in;
+                std::vector<int64_t> want;
+                std::vector<int64_t> got;
+                std::string err;
+                CHECK_TRUE(prepare(g6(), d, {}, &in, &want, &err, call), msg(err).c_str());
+                CHECK_TRUE(want != previous, msg("the bias must change").c_str());
+                CHECK_TRUE(run_model(in, &got, &err, &memory[0]), msg(err).c_str());
+                CHECK_TRUE(got == want, msg("wrong product or stale bias").c_str());
+                CHECK_TRUE(!in.stream.plan.hardware_verified, msg("no bias stream has run").c_str());
+
+                // The bias move waits for the same receive as the first MAC pass of each block.
+                WideToNarrowDesc move;
+                GemmPacket& pkt = in.stream.compute[in.stream.compute.size() - 2u];
+                CHECK_TRUE(pkt.tag == 0x500u && decode_gemm_packet(g6(), pkt.bytes.data(),
+                                                                   pkt.bytes.size(), &move, &err),
+                           msg(err).c_str());
+                const SyncWatcher& mac = in.stream.mac.watchers[0];
+                CHECK_TRUE(move.watchers[0].flag == mac.flag &&
+                               move.watchers[0].target == static_cast<int32_t>(k / 32u + 1u) &&
+                               move.watchers[0].target == mac.target &&
+                               move.watchers[0].increment == mac.increment * in.stream.plan.passes,
+                           msg("bias wait").c_str());
+
+                // Control: a wait of 3, right only for the two broadcasts of K = 64.
+                move.watchers[0].target = 3;
+                CHECK_TRUE(encode_gemm_packet(g6(), move, &pkt.bytes), msg("0x500").c_str());
+                const bool ran = run_model(in, &got, &err, &memory[1]);
+                if (k == 64u) {
+                    CHECK_TRUE(ran && got == want, msg("3 is right for K = 64").c_str());
+                } else if (call == 0u) {
+                    CHECK_TRUE(!ran && err == "bias move read an unwritten row", msg(err).c_str());
+                    // Give the broken stream valid contents to go stale.
+                    memory[1] = memory[0];
+                } else {
+                    CHECK_TRUE(ran && got != want, msg("a wait of 3 must read a stale bias").c_str());
+                    CHECK_TRUE(n != k || got == previous, msg("bias of the previous call").c_str());
+                }
+                previous = want;
+            }
+        }
+    }
+    return true;
+}
+
 // The model must notice the mistakes it exists to catch.
 bool test_model_controls() {
     std::vector<int64_t> want;
@@ -1421,7 +1541,7 @@ bool test_model_controls() {
 int main() {
     if (!test_packet_sizes() || !test_reference_packets() || !test_field_positions() ||
         !test_round_trips() || !test_delta_form() || !test_rejections() || !test_weight_packing() ||
-        !test_planner() || !test_streams() || !test_model_controls()) {
+        !test_planner() || !test_streams() || !test_changing_bias() || !test_model_controls()) {
         return 1;
     }
     std::printf("PASS: EdgeTPU GEMM packets, weight packing and streams (%d checks)\n", g_checks);

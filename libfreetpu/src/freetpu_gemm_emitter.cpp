@@ -5168,6 +5168,10 @@ freetpu_status_t synthesize_santafe_i8_parts(const freetpu_gemm_desc_t& desc,
     });
   }
 
+  // Receives each tile counts before its first weight pass (with the bias row) is in wide memory:
+  // one per K tile for the broadcast activations, plus the pass. The bias move must not start
+  // earlier than the MAC, or it reads the bias row of the previous call.
+  const uint64_t tok_wait = static_cast<uint64_t>(k_tiles) + 1ULL;
   if (include_bias) {
     ps.emit({
         {(static_cast<uint64_t>(n_mask) << 12) | 0x500ULL, 0x80030000ULL},
@@ -5175,7 +5179,8 @@ freetpu_status_t synthesize_santafe_i8_parts(const freetpu_gemm_desc_t& desc,
         {0x0020000000000000ULL, 0x00000A0001800010ULL},
         {0xFFE80001FFFF4000ULL, 0xA00007FFFD00003FULL},
         {0x0000220C0000FFFFULL, 0ULL},
-        {0x9394000000000000ULL, 0xA802000000000000ULL | (static_cast<uint64_t>(k_passes) << 24) | 1ULL},
+        {0x1394000000000000ULL | ((tok_wait & 1ULL) << 63),
+         0xA802000000000000ULL | (static_cast<uint64_t>(k_passes) << 24) | (tok_wait >> 1)},
         {0x0022000001FFFFFFULL, 0ULL},
         {0ULL, 0ULL}, {0ULL, 0ULL},
         {0x4240000000000000ULL, 0ULL},
@@ -5216,7 +5221,7 @@ freetpu_status_t synthesize_santafe_i8_parts(const freetpu_gemm_desc_t& desc,
   tgt[0x3B] = 11u << 12;
   tgt[0x3C] = (k_passes - 1u) << 12;
   tgt[0x45] = 0xE00063u;
-  tgt[0x46] = ((k_tiles + 1u) << 4) | 0x2u;
+  tgt[0x46] = (static_cast<uint32_t>(tok_wait) << 4) | 0x2u;
   tgt[0x47] = 0x10u;
   tgt[0x48] = include_bias ? 0x2AC10u : 0x10u;
   if (include_bias) {

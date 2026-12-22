@@ -33,7 +33,6 @@ constexpr uint32_t kParameterInfeedFlag = 1u;
 constexpr uint32_t kWideReleaseFlag = 1u;
 constexpr uint32_t kBiasReadyFlag = 12u;
 constexpr uint32_t kReceiveFlag = 14u;
-constexpr int32_t kVerifiedBiasTarget = 3;
 
 uint32_t float_bits(float v) {
     uint32_t bits = 0u;
@@ -45,7 +44,8 @@ uint32_t activation_bytes(GemmPrecision p) { return p == GemmPrecision::INT8 ? 1
 uint32_t output_block_bytes(GemmPrecision p) { return p == GemmPrecision::INT8 ? 32u : 128u; }
 
 bool is_hardware_verified(const EdgeTpuPacketProfile& profile, const GemmStreamDesc& d) {
-    if (std::strcmp(profile.name, santafe_a0_packet_profile().name) != 0) {
+    // libfreetpu adds the bias on the host, so no stream with a 0x500 has run on Tensor G6.
+    if (d.has_bias || std::strcmp(profile.name, santafe_a0_packet_profile().name) != 0) {
         return false;
     }
     if (d.precision == GemmPrecision::INT8) {
@@ -317,14 +317,10 @@ private:
         b.destination.ring_loop = 2u;
         b.destination.ring_size = beats;
         b.produce = {true, 2u};
+        // Same count as the MAC: the bias row arrives with the first weight pass of its block.
         b.watchers[0].flag = kReceiveFlag;
         b.watchers[0].loop = 1u;
-        // The Tensor G6 streams that ran on hardware use 3 for every K. That equals the rule only
-        // at K = 64 (two activation receives); every Tensor G5 stream follows the rule. Verified
-        // shapes keep the exact bits that ran.
-        b.watchers[0].target = plan_.hardware_verified
-                                   ? kVerifiedBiasTarget
-                                   : static_cast<int32_t>(d_.activation_receives) + 1;
+        b.watchers[0].target = static_cast<int32_t>(d_.activation_receives) + 1;
         b.watchers[0].increment = plan_.passes;
         b.watchers[0].enable = true;
         b.watchers[1].unknown_flag = true;

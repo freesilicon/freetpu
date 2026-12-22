@@ -67,6 +67,8 @@ Start bit `b`, address width `a`, `n` loops, loop-ID width `L`:
 
 `sub_flag` is the **core index** `[OBSERVED]`: four-core Tensor G5 streams put one watcher per core in each wide-memory receive.
 
+**Receive count.** Flag 14 counts the `0x440` completions on a tile. The MAC and the `0x500` bias move wait for the same count: one completion for each activation broadcast plus the first weight pass, which brings the bias row. For `M = 1` INT8 that is `K/32 + 1`: 3, 5 and 17 at `K = 64`, `128` and `512`. A bias move that waits for less reads the bias of the previous call.
+
 | Watchers | G6 | G5 |
 |---|---:|---:|
 | TensorOp | 6 | 6 |
@@ -213,5 +215,5 @@ The model encodes the sync rules in this document. It cannot show that the hardw
 | Multi-core MAC on Tensor G6 | `M = 6`, `K = N = 64`, core mask `0x3f`, then compare every row |
 | Full-form `0x040` on Tensor G6 | Single core with `previous_tensor_op` unset |
 | One-hot receives | `M = 1`, `K = 64`, `N = 192` on one tile |
-| Bias wait in `0x500` | The Tensor G6 streams for `K = 128` and `512` wait for 3 receives, while the rule every other stream follows gives 5 and 17. The builder keeps the executed value for those shapes. Test with a bias that changes on every call |
+| On-device bias (`0x500`) | Has never run on Tensor G6, because `libfreetpu` adds the bias on the host. Test `K` = 64, 128 and 512 with a bias that changes on every call |
 | Unknown TensorOp fields | `[2226:2200]`, `[2235:2233]`, `[2298:2280]`, `[2369:2356]`: values copied from working streams |
