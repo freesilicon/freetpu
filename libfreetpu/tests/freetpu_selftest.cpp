@@ -186,7 +186,7 @@ int run_mock_smoke() {
 // A run that asks for more than one core only counts if it emitted a multi-core stream.
 bool report_core_split(const freetpu_context_t* ctx) {
   const char* requested = std::getenv("FREETPU_GEMM_CORES");
-  if (requested == nullptr || std::strtoul(requested, nullptr, 10) <= 1u) return true;
+  if (requested == nullptr || requested[0] == '\0' || std::strcmp(requested, "1") == 0) return true;
   const uint64_t streams = ctx->split_streams.load();
   std::printf("core_split: ok=%d gemm_cores=%u streams=%llu\n", streams > 0u ? 1 : 0, ctx->gemm_cores,
               static_cast<unsigned long long>(streams));

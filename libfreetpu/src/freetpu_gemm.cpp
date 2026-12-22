@@ -1516,7 +1516,7 @@ void compute_builtin_hw_dims(uint32_t hw_m, uint32_t tk, uint32_t tn,
     hn = (hn > 32u) ? 64u : 32u;
     if (hk <= 16u) {
       hk = 16u;
-    } else if (hk <= 32u || hw_m < 8u) {
+    } else if (hk <= 32u) {
       hk = 32u;
     } else {
       hk = 64u;
@@ -2785,6 +2785,7 @@ static void split_scheduled_group_subs(const ScheduledGroup& grp,
                                 uint32_t max_k,
                                 uint32_t max_n,
                                 bool builtin_active,
+                                uint32_t gemm_cores,
                                 std::vector<ScheduledGroup>* out) {
   out->clear();
   const uint32_t k0 = grp.k0;
@@ -2809,8 +2810,9 @@ static void split_scheduled_group_subs(const ScheduledGroup& grp,
       rects.push_back({k0, tk, sub.n0, sub.tn, sh_k, sh_n});
     }
     if (rects.empty()) {
+      // One core keeps the plan it always had here, without the Tensor G6 N cap.
       append_small_tile_rects(hw_m, k0, tk, sub.n0, sub.tn, max_k, max_n,
-                              FREETPU_QK8_0, builtin_active, &rects);
+                              FREETPU_QK8_0, builtin_active, &rects, gemm_cores > 1u ? gemm_cores : 0u);
     }
     for (const TileRect& r : rects) {
       ScheduledGroup sg {};
@@ -4464,7 +4466,8 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
       // Helper to split a rejected multi-sub horizontal fusion cleanly into 1-sub groups.
       auto fallback_split_subs = [&]() -> freetpu_status_t {
         std::vector<ob::ScheduledGroup> split_groups;
-        ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active, &split_groups);
+        ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active, ctx->gemm_cores,
+                                       &split_groups);
         for (const ob::ScheduledGroup& sg : split_groups) {
           freetpu_status_t sst = self_ref(sg, self_ref);
           if (sst != FREETPU_OK) return sst;
@@ -5073,7 +5076,8 @@ freetpu_status_t freetpu_gemm_prepack_quant_batch(freetpu_context_t*            
       ob::CachedWeightTile* w_tile = (it != ctx->weight_cache_map.end()) ? it->second : nullptr;
       if (w_tile && w_tile->rejected_fusion) {
         std::vector<ob::ScheduledGroup> split_groups;
-        ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active, &split_groups);
+        ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active, ctx->gemm_cores,
+                                       &split_groups);
         for (const ob::ScheduledGroup& sg : split_groups) {
           freetpu_status_t sst = self_ref(sg, self_ref);
           if (sst != FREETPU_OK) return sst;
@@ -5101,7 +5105,8 @@ freetpu_status_t freetpu_gemm_prepack_quant_batch(freetpu_context_t*            
         }
         if (rejected_fusion) {
           std::vector<ob::ScheduledGroup> split_groups;
-          ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active, &split_groups);
+          ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active, ctx->gemm_cores,
+                                       &split_groups);
           for (const ob::ScheduledGroup& sg : split_groups) {
             freetpu_status_t sst = self_ref(sg, self_ref);
             if (sst != FREETPU_OK) return sst;

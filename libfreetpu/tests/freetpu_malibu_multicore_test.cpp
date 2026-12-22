@@ -718,6 +718,7 @@ struct RuntimeContext {
     ctx->gemm_emitter = ob::builtin_gemm_emitter_cb;
     ctx->gemm_emitter_user_data = ctx;
     ctx->builtin_emitter_active = true;
+    ctx->w8a16_mode = 0u;  // quantized batches use INT8 tiles
     hooks = tpu.hooks();
     ctx->test_hooks = &hooks;
   }
@@ -727,20 +728,23 @@ struct RuntimeContext {
 };
 
 // Checks INT8 dispatches at the device: a mock context adds the products on the host, so the values that
-// return through the API do not come from it. Tiles come in order of rows, then channels.
+// return through the API do not come from it. Tiles come in order of rows, then channels. `device_k` is the
+// part of K that runs on the device, 0 for all of it.
 void check_int8_runtime(RuntimeContext* rt, uint32_t m, uint32_t k, uint32_t n, uint32_t want_dispatches,
-                        uint32_t want_mask) {
+                        uint32_t want_mask, uint32_t device_k = 0u) {
   const std::string label = name({m, k, n, false}, rt->ctx->gemm_cores) + " runtime";
   const std::vector<int8_t> a = random_i8(static_cast<size_t>(m) * k, m + k + n);
   const std::vector<int8_t> b = random_i8(static_cast<size_t>(n) * k, 3u * k + n);
   std::vector<int32_t> bias(n);
   for (uint32_t i = 0u; i < n; ++i) bias[i] = static_cast<int32_t>(i) - 7;
   std::vector<int32_t> want(static_cast<size_t>(m) * n);
+  std::vector<int32_t> device_want(want.size());
   for (uint32_t r = 0u; r < m; ++r) {
     for (uint32_t c = 0u; c < n; ++c) {
       int32_t acc = 0;
       for (uint32_t j = 0u; j < k; ++j) {
         acc += static_cast<int32_t>(a[static_cast<size_t>(r) * k + j]) * b[static_cast<size_t>(c) * k + j];
+        if (j + 1u == (device_k == 0u ? k : device_k)) device_want[static_cast<size_t>(r) * n + c] = acc;
       }
       want[static_cast<size_t>(r) * n + c] = acc;
     }
@@ -769,7 +773,7 @@ void check_int8_runtime(RuntimeContext* rt, uint32_t m, uint32_t k, uint32_t n, 
       bool ok = true;
       for (uint32_t r = 0u; r < rows; ++r) {
         for (uint32_t x = 0u; x < std::min(cols, n - n0); ++x) {
-          const int32_t acc = want[static_cast<size_t>(m0 + r) * n + n0 + x];
+          const int32_t acc = device_want[static_cast<size_t>(m0 + r) * n + n0 + x];
           ok = ok && static_cast<int8_t>(d.output[static_cast<size_t>(r) * cols + x]) ==
                          requantize(acc, d.scale);
         }
@@ -809,7 +813,9 @@ void check_w8a16_runtime(RuntimeContext* rt, uint32_t k, uint32_t n, uint32_t wa
 
 // Prepacks and runs a batch of Q8_0 jobs. The results come from the simulated device, within the error
 // of its INT8 activations and outputs.
-void check_quant_batch(RuntimeContext* rt, uint32_t m, uint32_t k, const std::vector<uint32_t>& ns) {
+// With `sparse_last` the last job has nearly empty weights, too small to share a tile with the others.
+void check_quant_batch(RuntimeContext* rt, uint32_t m, uint32_t k, const std::vector<uint32_t>& ns,
+                       bool sparse_last = false) {
   Rng rng(m * 1000u + k);
   const std::vector<float> a = random_f32(static_cast<size_t>(m) * k, k);
   std::vector<std::vector<freetpu_block_q8_0_t>> b(ns.size());
@@ -821,7 +827,11 @@ void check_quant_batch(RuntimeContext* rt, uint32_t m, uint32_t k, const std::ve
     b[j].resize(static_cast<size_t>(ns[j]) * k / 32u);
     for (freetpu_block_q8_0_t& block : b[j]) {
       block.d = 0x2C00u;  // 1/16 in FP16
-      for (int8_t& v : block.qs) v = static_cast<int8_t>(static_cast<int32_t>((rng.next() >> 9u) % 255u) - 127);
+      for (int8_t& v : block.qs) {
+        const uint32_t r = rng.next() >> 9u;
+        const bool sparse = sparse_last && j + 1u == ns.size();
+        v = static_cast<int8_t>(sparse ? (r % 40u == 0u ? 1 : 0) : static_cast<int32_t>(r % 255u) - 127);
+      }
     }
     got[j].assign(static_cast<size_t>(m) * ns[j], -7.0f);
     jobs[j] = freetpu_gemm_f32_quant_job_t{};
@@ -844,6 +854,9 @@ void check_quant_batch(RuntimeContext* rt, uint32_t m, uint32_t k, const std::ve
   CHECK_MSG(rt->ctx->weight_pack_count == packs, label + ": prepack missed a tile");
   CHECK_MSG(!rt->tpu.dispatches.empty(), label);
   for (const Dispatch& d : rt->tpu.dispatches) CHECK_MSG(d.core_mask > 1u, label);
+  bool rejected = false;
+  for (const auto& kv : rt->ctx->weight_cache_map) rejected = rejected || kv.second->rejected_fusion;
+  CHECK_MSG(rejected == sparse_last, label);
   for (size_t j = 0u; j < ns.size(); ++j) {
     double error = 0.0;
     double energy = 0.0;
@@ -893,6 +906,10 @@ std::string test_runtime() {
       check_int8_runtime(&rt, 1u, 512u, 90u, 1u, (1u << std::min(cores, 4u)) - 1u);
       check_int8_runtime(&rt, cores, 64u, 64u, 1u, all);
       check_int8_runtime(&rt, cores + 1u, 64u, 64u, 2u, all);  // the last row is an M = 1 tile
+      // A K limit of 48 gives tiles of 48 and 16. The first is padded to 64, the second has no stream.
+      CHECK(freetpu_gemm_set_tile_limits(rt.ctx, 16u, 48u, 64u) == FREETPU_OK);
+      check_int8_runtime(&rt, cores, 64u, 64u, 1u, all, 48u);
+      CHECK(freetpu_gemm_set_tile_limits(rt.ctx, 64u, 2048u, 2048u) == FREETPU_OK);
       CHECK(rt.ctx->split_streams.load() >= 5u);
     }
     if (cores == 6u) check_int8_runtime(&rt, 1u, 64u, 192u, 1u, 0x3Fu);
@@ -903,6 +920,7 @@ std::string test_runtime() {
       check_quant_batch(&rt, 1u, 128u, {90u, 300u});
       check_quant_batch(&rt, 7u, 64u, {90u, 33u});
       CHECK(rt.ctx->prof.horiz_fusions > 0u);
+      check_quant_batch(&rt, 1u, 512u, {300u, 40u}, true);  // runs as two tiles instead
     }
   }
 
