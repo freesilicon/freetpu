@@ -505,6 +505,7 @@ struct ProfileCounters {
   uint64_t swiglu_calls = 0;
   uint64_t swiglu_chunks_chained = 0;
   uint64_t swiglu_fallbacks = 0;
+  uint64_t cpu_fallbacks = 0;
 };
 
 // Token-invariant weight-tile output scale ratio D and activation outlier/RMS helpers (freetpu_gemm.cpp).
@@ -830,7 +831,7 @@ struct freetpu_context {
   uint32_t spin_us = 450u; // Adaptive spin window (us) before poll(resp_efd) when ema_hw_us < 600
   uint32_t num_threads = ob::kDefaultWorkerThreads; // FREETPU_THREADS (default 1, opt-in >1)
   bool async_dequant_enabled = true; // FREETPU_ASYNC_DEQUANT (default 1, opt-out 0)
-  uint32_t w8a16_mode = 0u; // FREETPU_W8A16: 0=off, 1=opt-in supported M=1
+  uint32_t w8a16_mode = 0u; // FREETPU_W8A16: 0=off, 1=supported M=1 shapes (default on Tensor G6)
   bool freetile_enabled = false; // FREETPU_FREETILE: opt-in or build-defaultable FreeTile emitter
   uint32_t gemm_cores = 1u; // FREETPU_GEMM_CORES: 1..6 cores per tile, above 1 is opt-in and Tensor G6 only
   std::atomic<uint64_t> split_streams{0u}; // multi-core Tensor G6 streams emitted

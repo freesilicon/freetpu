@@ -1535,6 +1535,8 @@ freetpu_status_t freetpu_context_create(const freetpu_config_t* config, freetpu_
   ctx->num_threads = env_threads;
   ctx->worker_pool.init(ctx->num_threads);
   ctx->async_dequant_enabled = read_env_flag("FREETPU_ASYNC_DEQUANT", true);
+  const char* env_w8a16 = std::getenv("FREETPU_W8A16");
+  const bool has_env_w8a16 = (env_w8a16 != nullptr && env_w8a16[0] != '\0');
   ctx->w8a16_mode = read_env_flag("FREETPU_W8A16", false) ? 1u : 0u;
 #if defined(FREETPU_FREETILE_DEFAULT_ON_VAL) && FREETPU_FREETILE_DEFAULT_ON_VAL
   const bool freetile_default = ob::freetile_is_compiled_in();
@@ -1587,6 +1589,9 @@ freetpu_status_t freetpu_context_create(const freetpu_config_t* config, freetpu_
     delete ctx;
     return st;
   }
+  if (!has_env_w8a16 && ctx->detected_target == FREETPU_TARGET_MALIBU) {
+    ctx->w8a16_mode = 1u;
+  }
   ob::device_sync_fw_wakelock(ctx);
 
   // Core split for Tensor G6 GEMMs. Anything but a single digit from 2 to 6 keeps the single-core streams.
@@ -1614,7 +1619,7 @@ void freetpu_context_destroy(freetpu_context_t* ctx) {
           "submit_us=%llu wait_us=%llu dequant_us=%llu sat_retries=%llu spin_hits=%llu "
           "poll_waits=%llu pool_hits=%llu pool_misses=%llu w_hits=%llu w_misses=%llu "
           "w_evict=%llu w_bytes=%llu w_peak_bytes=%llu w_budget_bytes=%llu "
-          "w_entries=%llu w_peak_entries=%llu w_pack=%llu\n",
+          "w_entries=%llu w_peak_entries=%llu w_pack=%llu cpu_fb=%llu\n",
           static_cast<unsigned long long>(ps.calls),
           static_cast<unsigned long long>(ps.tiles_dispatched),
           static_cast<unsigned long long>(ps.horiz_fusions),
@@ -1644,7 +1649,8 @@ void freetpu_context_destroy(freetpu_context_t* ctx) {
           static_cast<unsigned long long>(ps.weight_cache_budget_bytes),
           static_cast<unsigned long long>(ctx->weight_cache_map.size()),
           static_cast<unsigned long long>(ctx->weight_cache_peak_entries),
-          static_cast<unsigned long long>(ctx->weight_pack_count));
+          static_cast<unsigned long long>(ctx->weight_pack_count),
+          static_cast<unsigned long long>(ctx->prof.cpu_fallbacks));
     }
   }
   ctx->async_dequant.shutdown();

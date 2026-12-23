@@ -4,7 +4,8 @@
 //   2. a bias that changes on every call never comes back stale;
 //   3. core splits (FREETPU_GEMM_CORES) compute the same products with the documented packets;
 //   4. the model rejects broken streams;
-//   5. the runtime registers, packs and submits every split to a simulated device.
+//   5. the runtime registers, packs and submits every split to a simulated device;
+//   6. FREETPU_W8A16 and FREETPU_GEMM_CORES choose between W8A16 rows, INT8 row batches and the CPU.
 
 #include "freetpu.h"
 #include "freetpu_internal.h"
@@ -625,6 +626,7 @@ bool chunks_from_dive(const Bytes& b, malibu_model::Chunks* out) {
 }
 
 struct Dispatch {
+  bool w8a16 = false;
   uint32_t core_mask = 0u;
   float scale = 0.0f;
   Bytes output;
@@ -731,6 +733,7 @@ class SimulatedTpu {
     std::memcpy(out_buf->slab.data, d.output.data(), d.output.size());
     for (const Instr& instr : device_->code()) {
       if (instr.tag != 0x040u) continue;
+      d.w8a16 = instr.op.activation_type == freetile::OperandType::FP16;
       d.core_mask |= instr.op.core_mask;
       d.scale = malibu_model::bits_to_float(instr.op.scale_bits);
     }
@@ -783,23 +786,28 @@ struct RuntimeContext {
   SimulatedTpu tpu;
   ob::DeviceTestHooks hooks{};
 
-  RuntimeContext(const char* target, const char* cores) {
-    ::setenv("FREETPU_TARGET", target, 1);
-    if (cores != nullptr) {
-      ::setenv("FREETPU_GEMM_CORES", cores, 1);
-    } else {
-      ::unsetenv("FREETPU_GEMM_CORES");
-    }
+  // nullptr leaves a variable unset. By default quantized batches use INT8 tiles.
+  RuntimeContext(const char* target, const char* cores, const char* w8a16 = "0") {
+    const auto set = [](const char* key, const char* value) {
+      if (value != nullptr) {
+        ::setenv(key, value, 1);
+      } else {
+        ::unsetenv(key);
+      }
+    };
+    set("FREETPU_TARGET", target);
+    set("FREETPU_GEMM_CORES", cores);
+    set("FREETPU_W8A16", w8a16);
     freetpu_config_t cfg = freetpu_config_default();
     cfg.mock_mode = 1;
     CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK && ctx != nullptr);
     ::unsetenv("FREETPU_TARGET");
     ::unsetenv("FREETPU_GEMM_CORES");
+    ::unsetenv("FREETPU_W8A16");
     ctx->builtin_dive_interp.assign(65536u, 0x13u);
     ctx->gemm_emitter = ob::builtin_gemm_emitter_cb;
     ctx->gemm_emitter_user_data = ctx;
     ctx->builtin_emitter_active = true;
-    ctx->w8a16_mode = 0u;  // quantized batches use INT8 tiles
     hooks = tpu.hooks();
     ctx->test_hooks = &hooks;
   }
@@ -934,7 +942,9 @@ void check_quant_batch(RuntimeContext* rt, uint32_t m, uint32_t k, const std::ve
   CHECK_MSG((stats.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) == 0u, label);
   CHECK_MSG(rt->ctx->weight_pack_count == packs, label + ": prepack missed a tile");
   CHECK_MSG(!rt->tpu.dispatches.empty(), label);
-  for (const Dispatch& d : rt->tpu.dispatches) CHECK_MSG(d.core_mask > 1u, label);
+  for (const Dispatch& d : rt->tpu.dispatches) {
+    CHECK_MSG(rt->ctx->gemm_cores > 1u ? d.core_mask > 1u : d.core_mask == 1u, label);
+  }
   bool rejected = false;
   for (const auto& kv : rt->ctx->weight_cache_map) rejected = rejected || kv.second->rejected_fusion;
   CHECK_MSG(rejected == sparse_last, label);
@@ -1015,6 +1025,82 @@ std::string test_runtime() {
   return "1..6 cores on a simulated device";
 }
 
+// Runs a Q8_0 batch (check_quant_batch) and counts its INT8 and W8A16 launches.
+void check_route(RuntimeContext* rt, uint32_t m, uint32_t k, const std::vector<uint32_t>& ns,
+                 uint32_t want_int8, uint32_t want_w8a16) {
+  check_quant_batch(rt, m, k, ns);
+  uint32_t w8a16 = 0u;
+  for (const Dispatch& d : rt->tpu.dispatches) w8a16 += d.w8a16 ? 1u : 0u;
+  const uint32_t int8 = static_cast<uint32_t>(rt->tpu.dispatches.size()) - w8a16;
+  CHECK_MSG(int8 == want_int8 && w8a16 == want_w8a16,
+            "Q8_0 " + std::to_string(m) + "x" + std::to_string(k) + "x" + std::to_string(ns[0]) + " cores=" +
+                std::to_string(rt->ctx->gemm_cores) + ": " + std::to_string(int8) + " INT8 and " +
+                std::to_string(w8a16) + " W8A16 launches");
+}
+
+std::string test_routing() {
+  {
+    // Neither variable set: W8A16, one row and one core at a time, any K and N.
+    RuntimeContext rt("malibu", nullptr, nullptr);
+    CHECK(rt.ctx->w8a16_mode == 1u && rt.ctx->gemm_cores == 1u);
+    check_route(&rt, 1u, 32u, {32u}, 0u, 1u);
+    check_route(&rt, 1u, 64u, {64u}, 0u, 1u);
+    check_route(&rt, 1u, 896u, {128u}, 0u, 1u);
+    check_route(&rt, 1u, 896u, {4864u}, 0u, 3u);
+    check_route(&rt, 1u, 2080u, {576u}, 0u, 2u);
+    check_route(&rt, 1u, 576u, {576u, 192u, 192u}, 0u, 1u);  // one fused tile
+    check_route(&rt, 4u, 576u, {600u}, 0u, 4u);
+    check_route(&rt, 4u, 576u, {576u, 192u, 192u}, 0u, 4u);
+    check_route(&rt, 5u, 64u, {90u}, 0u, 5u);
+    check_route(&rt, 64u, 512u, {512u}, 0u, 64u);  // a row batch with more cores
+    CHECK(rt.ctx->prof.cpu_fallbacks == 0u);
+    check_int8_runtime(&rt, 6u, 64u, 64u, 6u, 1u);
+    CHECK(rt.ctx->split_streams.load() == 0u);
+  }
+  for (uint32_t cores = 2u; cores <= 6u; ++cores) {
+    // Row batches go first. W8A16 takes the rows and shapes they leave.
+    RuntimeContext rt("malibu", std::to_string(cores).c_str(), nullptr);
+    CHECK(rt.ctx->w8a16_mode == 1u && rt.ctx->gemm_cores == cores);
+    check_route(&rt, 64u, 512u, {512u}, 1u, 0u);
+    CHECK(rt.tpu.dispatches[0].core_mask == (1u << cores) - 1u);
+    check_route(&rt, 64u, 896u, {896u}, 2u, 0u);  // one for each K tile
+    check_route(&rt, 67u, 512u, {512u}, 1u, 3u);         // the row limit is 64, so three rows are left
+    check_route(&rt, cores, 64u, {64u}, 1u, 0u);         // one row per core
+    check_route(&rt, 4u, 512u, {512u}, 0u, 4u);          // too few rows for a batch
+    check_route(&rt, 8u, 512u, {512u}, 0u, 8u);          // too little work for one
+    check_route(&rt, 64u, 512u, {512u, 128u}, 0u, 64u);  // N = 128 has no batch
+    check_route(&rt, 1u, 576u, {576u, 192u, 192u}, 0u, 1u);
+    CHECK(rt.ctx->prof.cpu_fallbacks == 0u);
+    // The INT8 API keeps its plan: too little work for a batch stays on the CPU.
+    check_int8_runtime(&rt, 8u, 512u, 512u, 0u, 0u);
+    check_int8_runtime(&rt, 1u, 512u, 512u, 1u, (1u << cores) - 1u);
+
+    RuntimeContext off("malibu", std::to_string(cores).c_str(), "0");
+    CHECK(off.ctx->w8a16_mode == 0u && off.ctx->gemm_cores == cores);
+    check_route(&off, 64u, 512u, {512u}, 1u, 0u);
+    check_route(&off, 64u, 896u, {896u}, 2u, 0u);
+    check_route(&off, 1u, 512u, {512u}, 1u, 0u);
+  }
+  {
+    // FREETPU_W8A16=0 on one core: M = 1 INT8 tiles, and the CPU for M > 1.
+    RuntimeContext rt("malibu", nullptr, "0");
+    CHECK(rt.ctx->w8a16_mode == 0u && rt.ctx->gemm_cores == 1u);
+    check_route(&rt, 1u, 128u, {128u}, 1u, 0u);
+    CHECK(rt.ctx->prof.cpu_fallbacks == 0u);
+    const std::vector<float> a = random_f32(64u * 512u, 1u);
+    const std::vector<freetpu_block_q8_0_t> b(512u * 512u / 32u);
+    std::vector<float> c(64u * 512u, -1.0f);
+    freetpu_invoke_stats_t stats{};
+    rt.tpu.dispatches.clear();
+    CHECK(freetpu_gemm_matmul_f32_q8_0(rt.ctx, a.data(), b.data(), c.data(), 64u, 512u, 512u, &stats) == FREETPU_OK);
+    CHECK((stats.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) != 0u);
+    CHECK(rt.tpu.dispatches.empty() && rt.ctx->prof.cpu_fallbacks > 0u);
+    CHECK(c == std::vector<float>(c.size(), 0.0f));
+    check_int8_runtime(&rt, 6u, 64u, 64u, 0u, 0u);
+  }
+  return "W8A16 rows by default, row batches with 2..6 cores, FREETPU_W8A16=0";
+}
+
 }  // namespace
 
 int main() {
@@ -1029,6 +1115,7 @@ int main() {
       {"test_split_rules", test_split_rules},
       {"test_model_rejects_broken_streams", test_model_rejects_broken_streams},
       {"test_runtime", test_runtime},
+      {"test_routing", test_routing},
   };
   for (const auto& suite : suites) {
     const int before = g_failures;
@@ -1039,6 +1126,6 @@ int main() {
     std::fprintf(stderr, "FREETPU MALIBU MULTICORE TESTS FAILED (%d failures)\n", g_failures);
     return 1;
   }
-  std::printf("ALL FREETPU MALIBU MULTICORE TESTS PASSED (6/6 suites)\n");
+  std::printf("ALL FREETPU MALIBU MULTICORE TESTS PASSED\n");
   return 0;
 }

@@ -217,6 +217,8 @@ By default a stream enables core 0 only, so it can use at most one sixth of the 
 | W8A16, `M = 1`, `K` and `N` in {512, 1024, 1536, 2048} | Channels split |
 | Everything else, and any GEMM with an on-device bias | Unchanged |
 
+Quantized GEMMs (`freetpu_gemm_matmul_f32_quant_batch`) use W8A16 by default on Tensor G6. Row batches and the `K = 64` row split go first. Rows and shapes they leave run as `M = 1` W8A16 tiles, not on the CPU. With `FREETPU_W8A16=0` only the INT8 rows of the table apply.
+
 The stages around the GEMM body are the single-core packets with these edits:
 
 | Stage | Change |
@@ -268,7 +270,7 @@ All runs compare every output with an exact reference: random dense weights and 
 
 | Call | One core | Six cores |
 |---|---|---|
-| Q8_0 `64x896x896`, wall time | 2,540 us (CPU, there is no single-core stream) | **403 us** |
+| Q8_0 `64x896x896`, wall time | 2,540 us (CPU, `FREETPU_W8A16=0`) | **403 us** |
 | W8A16 `1x2048x2048`, hardware time | **144 us** | 212 us |
 | INT8 `1x512x512`, hardware time | **36 us** | 37 us |
 | INT8 `6x64x64`, wall time | **2 us** (CPU) | 140 us |
