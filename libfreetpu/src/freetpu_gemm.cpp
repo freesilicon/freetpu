@@ -224,6 +224,43 @@ inline void hash128_update(WeightHash128* st, const void* data, size_t len) {
   st->bytes += static_cast<uint64_t>(len);
 }
 
+// Hashes `rows` rows of `len` bytes. Eight pairs of the two chains of hash128_update run side by side,
+// each over every eighth word, so the CPU does not wait for one multiplication before the next. Every
+// step is a bijection of its chain: a change in one word always changes the result.
+inline void hash128_update_rows(WeightHash128* st, const uint8_t* base, size_t stride, uint32_t rows,
+                                size_t len) {
+  constexpr size_t kLanes = 8u;
+  constexpr size_t kStripe = kLanes * 8u;
+  if (len < kStripe) {
+    for (uint32_t r = 0u; r < rows; ++r) hash128_update(st, base + r * stride, len);
+    return;
+  }
+  uint64_t a[kLanes];
+  uint64_t b[kLanes];
+  for (size_t l = 0u; l < kLanes; ++l) {
+    a[l] = st->h1 + l * 0x9e3779b97f4a7c15ULL;
+    b[l] = st->h2 ^ (l * 0xd6e8feb86659fd93ULL);
+  }
+  const size_t body = len / kStripe * kStripe;
+  for (uint32_t r = 0u; r < rows; ++r) {
+    const uint8_t* row = base + r * stride;
+    for (size_t i = 0u; i < body; i += kStripe) {
+      uint64_t w[kLanes];
+      std::memcpy(w, row + i, kStripe);
+      for (size_t l = 0u; l < kLanes; ++l) {
+        a[l] = (a[l] ^ w[l]) * 0xbf58476d1ce4e5b9ULL;
+        a[l] ^= a[l] >> 31;
+        b[l] = (b[l] ^ ((w[l] << 19) | (w[l] >> 45))) * 0x94d049bb133111ebULL;
+        b[l] ^= b[l] >> 29;
+      }
+    }
+    if (body < len) hash128_update(st, row + body, len - body);
+  }
+  hash128_update(st, a, sizeof(a));
+  hash128_update(st, b, sizeof(b));
+  st->bytes += static_cast<uint64_t>(rows) * body;
+}
+
 inline WeightTileKey finalize_weight_key(const WeightHash128& st) {
   WeightTileKey k;
   k.h1 = (st.h1 == 0ULL) ? 1ULL : st.h1;
@@ -244,9 +281,7 @@ void hash_weight_tile_fast(WeightHash128* st,
   if (tn == 0u || row_bytes == 0u) return;
   const size_t total_bytes = static_cast<size_t>(tn) * row_bytes;
   if (total_bytes <= 16384u || strict_hash) {
-    for (uint32_t ni = 0; ni < tn; ++ni) {
-      hash128_update(st, base + static_cast<size_t>(ni) * row_stride_bytes, row_bytes);
-    }
+    hash128_update_rows(st, base, row_stride_bytes, tn, row_bytes);
     return;
   }
 
