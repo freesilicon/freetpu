@@ -6,7 +6,8 @@
 // on hardware (test_buenos_parity).
 //
 // Experimental, opt-in with GemmStreamOptions::allow_unverified: M > 1 and up to every core in the
-// tile. HOST-VERIFIED ONLY. No multi-core MAC stream has run on Tensor G6 yet.
+// tile. The shapes that ran on Tensor G6 are listed in docs/isa-gemm/tensor_g6_gemm_packets.md.
+// Others are only checked on a host model.
 //
 //   M > 1: split rows. Every core receives every weight; 0x6c0 packets give each core its own
 //          activation and output base.

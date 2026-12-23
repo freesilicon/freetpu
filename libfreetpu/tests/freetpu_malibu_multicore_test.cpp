@@ -396,6 +396,72 @@ std::string test_core_splits() {
   return std::to_string(programs) + " programs, 2..6 cores";
 }
 
+// K = 512 with many rows. The device returns [16, m, N / 16] for each group of rows; `want` is [M, N].
+Bytes by_tile(const Call& c) {
+  Bytes out;
+  const uint32_t n = c.shape.n / 16u;
+  const uint32_t group = n == 32u ? 64u : (n == 64u ? 32u : (n == 96u ? 20u : 16u));
+  for (uint32_t first = 0u; first < c.shape.m; first += group) {
+    for (uint32_t t = 0u; t < 16u; ++t) {
+      for (uint32_t m = first; m < std::min(first + group, c.shape.m); ++m) {
+        const auto row = c.want.begin() + static_cast<std::ptrdiff_t>(m * c.shape.n + n * t);
+        out.insert(out.end(), row, row + n);
+      }
+    }
+  }
+  return out;
+}
+
+std::string test_row_batches() {
+  Device dev;
+  uint32_t programs = 0u;
+  for (uint32_t cores = 2u; cores <= 6u; ++cores) {
+    const uint32_t step = cores % 2u == 0u ? cores : 2u * cores;
+    for (uint32_t m : {step, 2u * step, 30u, 32u, 36u, 66u, 70u, 72u}) {  // 32 rows fill the ring
+      if (m % step != 0u) continue;
+      const Shape s{m, 512u, m < 2u * cores ? 512u : 512u * (1u + programs % 4u), false};
+      const std::string label = name(s, cores);
+      CHECK_MSG(ob::is_malibu_row_batch(cores, m, 512u, s.n), label);
+      for (uint32_t call = 0u; call < 6u; ++call) {
+        Call c;
+        Bytes got;
+        std::string err;
+        CHECK_MSG(make_call(s, cores, 40u + call, 0u, &c, &err), label + ": " + err);
+        CHECK_MSG(dev.run(c.program(), call, &got, &err), label + ": " + err);
+        CHECK_MSG(got == by_tile(c), label + ": wrong output");
+        CHECK_MSG(c.parts.split_cores == cores, label);
+        CHECK_MSG(c.parts.ext2_params == ob::pack_ext2_for_tile(s.n, 512u, c.w.data(), nullptr), label);
+      }
+      const Structure st = inspect(dev.code());
+      CHECK_MSG(st.core_mask == (1u << cores) - 1u && st.mac_tiles == 0xFFFFu, label);
+      CHECK_MSG(st.drain_tiles.size() == 16u * ((m + ob::malibu_burst_rows(s.n) - 1u) / ob::malibu_burst_rows(s.n)), label);
+      ++programs;
+    }
+  }
+  CHECK(!ob::is_malibu_row_batch(1u, 6u, 512u, 512u) && !ob::is_malibu_row_batch(6u, 1u, 512u, 512u));
+  CHECK(!ob::is_malibu_row_batch(6u, 8u, 512u, 512u) && !ob::is_malibu_row_batch(5u, 5u, 512u, 512u));
+  CHECK(!ob::is_malibu_row_batch(4u, 64u, 512u, 512u) && !ob::is_malibu_row_batch(2u, 64u, 512u, 1024u));
+  CHECK(!ob::is_malibu_row_batch(6u, 78u, 512u, 512u) && !ob::is_malibu_row_batch(6u, 12u, 512u, 768u));
+  CHECK(!ob::is_malibu_row_batch(6u, 6u, 512u, 1024u) && ob::is_malibu_row_batch(6u, 12u, 512u, 1024u));
+
+  // Tiles cannot take turns row by row: a burst waits for the scalar fence of the one before it.
+  Call c;
+  std::string err;
+  CHECK_MSG(make_call({12u, 512u, 512u, false}, 6u, 1u, 0u, &c, &err), err);
+  dev = Device();
+  dev.edit = [](std::vector<Instr>* code) {
+    for (Instr& in : *code) {
+      if (in.tag != 0x400u || in.transmit.target_mask != freetile::kRingSharedMemoryTarget) continue;
+      in.transmit.source.loops[0] = {32, 11u, true};
+      in.transmit.source.tail_bytes_m1 = in.transmit.source.beat_bytes_m1 = 31u;
+      in.transmit.watchers[0].loop = in.transmit.produce_b.loop = 0u;
+    }
+  };
+  Bytes got;
+  CHECK_MSG(!dev.run(c.program(), 0u, &got, &err) && err.find("stall") == 0u, err);
+  return std::to_string(programs) + " programs, up to 72 rows";
+}
+
 std::string test_split_rules() {
   const auto split = [](uint32_t cores, uint32_t m, uint32_t k, uint32_t n, bool w8a16) {
     return ob::malibu_split_cores(cores, m, k, n, w8a16);
@@ -409,6 +475,7 @@ std::string test_split_rules() {
   CHECK(split(6u, 6u, 64u, 64u, false) == 6u && split(4u, 4u, 64u, 64u, false) == 4u);
   CHECK(split(4u, 6u, 64u, 64u, false) == 1u);      // more rows than cores
   CHECK(split(6u, 6u, 128u, 128u, false) == 1u && split(6u, 6u, 64u, 128u, false) == 1u);
+  CHECK(split(6u, 6u, 512u, 512u, false) == 6u && split(4u, 6u, 512u, 512u, false) == 1u);
   CHECK(split(6u, 6u, 512u, 512u, true) == 1u && split(6u, 1u, 576u, 512u, true) == 1u);
   CHECK(split(7u, 1u, 512u, 512u, false) == 1u);
 
@@ -934,6 +1001,13 @@ std::string test_runtime() {
       check_quant_batch(&rt, 1u, 128u, {90u, 300u});
       check_quant_batch(&rt, 7u, 64u, {90u, 33u});
       CHECK(rt.ctx->prof.horiz_fusions > 0u);
+      // Row batches: padded rows, K and N, several K tiles, and a last row on its own.
+      check_quant_batch(&rt, 72u, 512u, {512u});
+      check_quant_batch(&rt, 17u, 512u, {300u, 512u});
+      check_quant_batch(&rt, 64u, 896u, {600u});
+      CHECK(rt.tpu.dispatches.size() == 2u);  // one for each K tile
+      check_int8_runtime(&rt, 8u, 512u, 512u, 0u, 0u);  // too little work for a launch
+      check_quant_batch(&rt, 73u, 512u, {512u, 2100u});
       check_quant_batch(&rt, 1u, 512u, {300u, 40u}, true);  // runs as two tiles instead
     }
   }
@@ -951,6 +1025,7 @@ int main() {
       {"test_executed_streams", test_executed_streams},
       {"test_changing_bias", test_changing_bias},
       {"test_core_splits", test_core_splits},
+      {"test_row_batches", test_row_batches},
       {"test_split_rules", test_split_rules},
       {"test_model_rejects_broken_streams", test_model_rejects_broken_streams},
       {"test_runtime", test_runtime},

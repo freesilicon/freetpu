@@ -2,6 +2,18 @@
 
 All notable changes to `freesilicon/freetpu` are documented here.
 
+## Unreleased
+
+### Added
+- **Tensor G6 row batches** (`FREETPU_GEMM_CORES=2..6`): INT8 GEMMs with 8 or more rows run up to `72 x 512 x 2048` in one launch on up to six cores. These GEMMs ran on the CPU before. Calls with too little work still do.
+
+### Fixed
+- Tensor G6 core splits hung with several output blocks on a tile, and with one core on the last tile.
+- Narrow-memory reservation of Tensor G6 W8A16 `1536x512` and `2048x512`.
+
+### Changed
+- The strict weight hash runs eight lanes side by side. It is 2.6 to 4.4 times faster on Tensor G6, which makes a W8A16 `1x2048x2048` call 3 times faster.
+
 ## [0.2.2] - 2026-12-08
 
 ### Changed

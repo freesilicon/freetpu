@@ -308,8 +308,9 @@ IDP is an optional prefetcher that walks a buffer in 4 KiB pages to warm IOMMU t
 | Item | Status |
 |---|---|
 | `0xa40`, `0x940` and `0x9c0` as emitted for `M = 1` GEMM (INT8 `64`, `128`, `512`; W8A16 `512..2048`) | **Observed**: the encoders match, bit for bit, the `libfreetpu` packets [executed on Tensor G6](../../proof/malibu-tensor-g6-phase2-bringup/PROOF.md) |
-| `0x940` with `M > 1`, a non-zero base or several activation passes; `0x9c0` with a partial last beat or more than one channel | **Derived** from the field widths, not yet run on Tensor G6 |
+| `0x940` with `M > 1` or several activation passes | **Observed**: up to 72 rows of 512 B |
+| `0x940` with a non-zero base; `0x9c0` with a partial last beat or more than one channel | **Derived** from the field widths, not yet run on Tensor G6 |
 | `0x640` on Tensor G6 | **Derived**, not yet run on Tensor G6 |
 | `0x040`, `0x200`, `0x240`, `0x980`, `0x5c0` and the other tile DMA packets in those streams | **Observed**: layouts in [Tensor G6 GEMM packets](../isa-gemm/tensor_g6_gemm_packets.md); decode and re-encode is bit-exact against `libfreetpu` |
 | `0x700` (`LoadTtu`) | **Derived**: layout known, not used by any GEMM stream |
-| More than one core per tile | **Derived**: streams are host-verified only, not yet run on Tensor G6 |
+| More than one core per tile | **Observed**: [results](../isa-gemm/tensor_g6_gemm_packets.md#results-on-tensor-g6) |

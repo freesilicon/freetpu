@@ -23,7 +23,7 @@
   - Encodes `0xa40` flexible DMA, `0x940` PopInput, `0x9c0` RingOutfeed and `0x640` spline packets for `buenos_a0` and `santafe_a0` from one hardware profile per target. `test_buenos_parity` checks them bit for bit against the packets `libfreetpu` emits for both targets. Layouts are in [`dma_ttu_bitfields.md`](../docs/isa-dma/dma_ttu_bitfields.md).
 - **Tensor G5 / G6 GEMM packets and streams (`include/freetile/edgetpu_gemm_packets.hpp`, `gemm_stream.hpp`):**
   - Encodes and decodes the TensorOp (full and delta), `0x980` ring infeed, tile DMA, `0x700` and `0x6c0` packets for both targets, packs weights and builds the GEMM body of a stream. The default single-core output is bit-identical to `libfreetpu`.
-  - **Experimental:** `GemmStreamOptions{num_cores, allow_unverified = true}` builds streams for up to 6 cores per tile. `libfreetpu` uses them only with `FREETPU_GEMM_CORES`. They are host-verified and have not run on Tensor G6. See [Tensor G6 GEMM packets](../docs/isa-gemm/tensor_g6_gemm_packets.md).
+  - **Experimental:** `GemmStreamOptions{num_cores, allow_unverified = true}` builds streams for up to 6 cores per tile. `libfreetpu` uses them only with `FREETPU_GEMM_CORES`. See [Tensor G6 GEMM packets](../docs/isa-gemm/tensor_g6_gemm_packets.md#results-on-tensor-g6) for the shapes that have run on Tensor G6.
 
 ## Build & Test
 

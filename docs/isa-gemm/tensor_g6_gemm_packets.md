@@ -8,7 +8,7 @@ Bit layouts of the TensorOp, ring infeed and tile DMA packets, with the Tensor G
 | `[INFERRED]` | Consistent with every known stream, not tested on its own |
 | `[OPEN]` | Not established |
 
-> **Status:** single-core streams match the packets [executed on Tensor G6](../../proof/malibu-tensor-g6-phase2-bringup/PROOF.md). Multi-core and `M > 1` streams are **host-verified only** and have not run on Tensor G6.
+> **Status:** single-core streams match the packets [executed on Tensor G6](../../proof/malibu-tensor-g6-phase2-bringup/PROOF.md). Multi-core and `M > 1` streams have also run on Tensor G6 with bit-exact results for the shapes in [section 6](#results-on-tensor-g6). They stay opt-in.
 
 ---
 
@@ -121,7 +121,7 @@ Bits `[2531:77]` act as 25-bit registers: register `r` is bits `[101 + 25r : 77 
 | `[95:84]` | 0 |
 | `96 + 32i` | Entry `i`: register `[6:0]`, value `[31:7]`, ascending |
 
-The base is the previous TensorOp on the same tiles.
+The base is the last TensorOp issued, **even if it went to other tiles** `[OBSERVED]`. A stream that issues one MAC for tiles 0-4 and another for tile 5 must encode the second against the first. On Tensor G6 a delta against the last TensorOp of tile 5 itself inherits the core mask and the receive count of the first MAC and hangs.
 
 ---
 
@@ -164,6 +164,9 @@ A weight stream starts at byte `off` and holds `rows = bytes / 64`. The ring has
 | `0x700` LoadTtu | 596 (594) | Short pass `[560:535]`, `[563:561]`, `[589:564]`; core mask `[595:590]` (`[593:590]`) |
 | `0x6c0` TileLoadStore | 126 (124) | Tile mask `[27:12]`; sequence ID `[47:28]`; address `[66:49]`; register `[78:73]`; write `[79]`; data `[111:80]`; core mask `[125:120]` (`[123:120]`) |
 
+- **`0x400` to shared memory** `[OBSERVED]`: a burst starts only after the scalar core has passed the `0x900` drain fence of the burst before it. Tiles cannot take turns without a fence, so a burst that loops over rows and waits for its turn on each row hangs.
+- A tile can hold **two** such bursts that wait. A third blocks the packets behind it, and if the fences are among them the program hangs. Fence the oldest burst before queuing a third.
+- One burst can carry at most **2,048 B**. Longer ones hang.
 - `0x5c0` occupies **17 flits (272 B)** on Tensor G6 although its fields fill 15. Keep the two zero flits `[OPEN: reason]`.
 - With "to wide memory" set, `0x440` addresses count 128 B rows, one row across 32 cells.
 - `0x6c0` registers: 0 activation base, 2 output base. Known streams set the packet base to 0, so it is not established whether the register replaces the base or adds to it. Keep it 0.
@@ -194,7 +197,7 @@ By default a stream enables core 0 only, so it can use at most one sixth of the 
 | MAC core mask | `(1 << num_cores) - 1` | Same; a last tile with fewer blocks gets its own MAC packet |
 | MAC weight wait | One receive per pass | One receive per core and pass |
 | Weight order | Section 5 | Same block placement; the cores of a tile are interleaved pass by pass |
-| Basis | Tensor G5 `M = 64` streams already run four cores this way | Derived from the packet semantics only |
+| Rows per core | 1 to 39 (accumulators). With more than one block per core, at least 2: a single row returned wrong values on Tensor G6 | 1 |
 
 **Why decode interleaves the weights.** Wide memory holds two passes per core and the cores run in lockstep. If a tile received all weights of core 0 first, core 0 would fill its two passes and stall, and the MAC would never start because core 1 has no weights yet. For the same reason the MAC is issued before the receives, and each tile's receives follow its own `0x980`. Only the first receive of a tile comes earlier, with the MAC: every `0x980` that has run found a receive already queued on its tile.
 
@@ -210,6 +213,7 @@ By default a stream enables core 0 only, so it can use at most one sixth of the 
 |---|---|
 | INT8, `M = 1`, `K` = 64, 128 or 512 | Channels split. `N` is padded to a multiple of 64, so every 64 B output row is full |
 | INT8, `K = N = 64`, `M <= cores` | One row per core. Larger `M` runs in slices of `cores` rows |
+| INT8, `M >= 8`, `K` and `N` from 192 | **Row batch**: up to 72 rows with `K = 512` and `N` = 512 to 2,048 in one launch, the same number on each core. Smaller tiles are padded. Used when the call has at least 2 M multiply-adds for each launch plus 2 M; less work stays on the CPU |
 | W8A16, `M = 1`, `K` and `N` in {512, 1024, 1536, 2048} | Channels split |
 | Everything else, and any GEMM with an on-device bias | Unchanged |
 
@@ -221,6 +225,8 @@ The stages around the GEMM body are the single-core packets with these edits:
 | Output conversion | One loop over the 32 B rows of a full tile |
 | Output drain | INT8 keeps one 32 B burst per 32-channel block, in output order. W8A16 sends one burst per tile |
 | Executable field 14 | Reserves the larger outputs of a tile |
+| Row batch: activations | Every tile receives all rows (`M * 512` B, wrapping in the 16 KiB ring), copies its own 32 B column out of each, converts it and broadcasts it, as `K = 64` does with two tiles |
+| Row batch: output drain | One burst of up to 2 KiB for each tile. The output is `[16, m, N / 16]` for each group of `m` rows, and the runtime puts the rows in order |
 | DIVE scratch | 175,360 B plus the size of the DIVE module, the rule of the large `M = 1` Tensor G5 streams |
 
 ### Host checks
@@ -231,27 +237,50 @@ The stages around the GEMM body are the single-core packets with these edits:
 | [`freetpu_malibu_multicore_test.cpp`](../../libfreetpu/tests/freetpu_malibu_multicore_test.cpp) | Whole programs, all seven chunks, with random interleavings of the tile engines. The model accepts the single-core streams that ran on hardware, computes exact results for every split and rejects broken streams. A simulated device behind the runtime covers weight packing, registration and submission |
 | [`test_buenos_parity.cpp`](../../freetile/tests/test_buenos_parity.cpp) | Packets against `libfreetpu` and against the Tensor G5 row loops |
 
-The models encode the sync rules in this document. They cannot show that the hardware follows them.
+The models encode the sync rules in this document. They only know what a run on hardware has shown: the drain and delta rules above came from streams that an earlier version of the model accepted.
 
-### Before enabling on hardware
+### Results on Tensor G6
 
-```sh
-FREETPU_GEMM_CORES=6 ./freetpu_selftest --emit-gemm 6 64 64 --dive-interp "$DIVE" --iters 100
-FREETPU_GEMM_CORES=6 ./freetpu_selftest --emit-gemm 1 64 192 --dive-interp "$DIVE" --iters 100
-for c in 1 2 3 4 5 6; do
-  FREETPU_GEMM_CORES=$c ./freetpu_selftest --emit-gemm 1 512 512 --dive-interp "$DIVE" --iters 100
-done
-```
+All runs compare every output with an exact reference: random dense weights and activations, new activations on every call. INT8 rows also use new weights on every call. 0 mismatches and no TPU faults in the kernel log for each row below.
 
-With more than one core a run must also print `core_split: ok=1`, which means a multi-core stream was emitted.
+| GEMM | Shapes | Cores | Calls per shape |
+|---|---|---|---:|
+| INT8 row split, one row per core | `2..6 x 64 x 64` | 2-6 | 100 |
+| INT8 channel split | `1x64x{96,192}`, `1x128x128`, `1x512x{128,384,448,512,1024,2048}` | 2-6 (`64x192` from 3) | 100 |
+| INT8 row batch | `60x512x{512,1024,1536,2048}` and 17 more from `4x512x1024` to `72x512x2048` | 2-6 | 100 |
+| W8A16 channel split | `K` and `N` in {512, 1024, 1536, 2048}, all 16 | 2 and 6, some also 3-5 | 30 |
+| INT8 on-device bias (`0x500`), new bias on every call | `1x64x64`, `1x128x128`, `1x512x512` | 1 | 200 |
 
-| Item | Check |
+- The full form of `0x040` and DIVE modules of up to 808 KB run.
+- A bias move that waits for 3 receives, as before the fix, returned wrong values for 97 % of the outputs at `K` = 128 and 512.
+
+**Hardware time, `60 x 512 x N`, microseconds**
+
+| Cores | `N` = 512 | 1024 | 1536 | 2048 |
+|---:|---:|---:|---:|---:|
+| 2 | 82 | 137 | 192 | 246 |
+| 3 | 67 | 105 | 143 | 180 |
+| 4 | 60 | 89 | 118 | 147 |
+| 5 | 56 | 80 | 104 | 128 |
+| 6 | **52** | **74** | **94** | **114** |
+
+**When to use it.** More cores help only when many rows share one weight stream. A launch costs about 30 us of hardware time and 100 us of round trip, whatever it computes.
+
+| Call | One core | Six cores |
+|---|---|---|
+| Q8_0 `64x896x896`, wall time | 2,540 us (CPU, there is no single-core stream) | **403 us** |
+| W8A16 `1x2048x2048`, hardware time | **144 us** | 212 us |
+| INT8 `1x512x512`, hardware time | **36 us** | 37 us |
+| INT8 `6x64x64`, wall time | **2 us** (CPU) | 140 us |
+
+With `M = 1` every weight is used once, so the weight stream sets the time, and the one-hot receives add packets. Leave `FREETPU_GEMM_CORES` unset for decode.
+
+### Open items
+
+| Item | Status |
 |---|---|
-| Multi-core MAC on Tensor G6 | `6 64 64` above: core mask `0x3f`, every row is compared |
-| One-hot receives | `1 64 192` above: one tile, six cores |
-| Full-form `0x040` on Tensor G6 | Single core with `previous_tensor_op` unset |
-| On-device bias (`0x500`) | Has never run on Tensor G6, because `libfreetpu` adds the bias on the host. Test `K` = 64, 128 and 512 with a bias that changes on every call |
-| Field 14 of single-core W8A16 `1536x512` and `2048x512` | Reserves 3,220 B and 4,244 B per tile, but the FP16 activations end at 3,264 B and 4,352 B. Neither shape has run on Tensor G6 |
-| Module size | The one-hot receives make the DIVE module grow with the weights: at most 44 KB for the runs above, but 215 KB for W8A16 `1024x1024` and 810 KB for `2048x2048`. The largest Tensor G5 INT8 module is 108 KB. Go up in steps |
+| One row per core with `N > 512` | Wrong values on Tensor G6, cause unknown. The planner does not build it |
+| Time per row | About 1.5 us for each row of `512 x 512` on a core, some 15 times the peak MAC rate. Cause unknown |
+| Row batches with `K` other than 512, or for W8A16 | Not built |
 | Fence bit 718 before `0x980` | Not known whether it waits for the previous infeed. The model passes with both readings |
 | Unknown TensorOp fields | `[2226:2200]`, `[2235:2233]`, `[2298:2280]`, `[2369:2356]`: values copied from working streams |

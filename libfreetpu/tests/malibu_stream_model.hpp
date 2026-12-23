@@ -317,7 +317,7 @@ class Device {
   enum Engine : uint32_t {
     kCopy, kMesh, kToWide, kReceive, kToNarrow, kTransmit, kTensor, kFence, kEngines
   };
-  static constexpr size_t kNarrowBytes = 32u * 1024u;
+  static constexpr size_t kNarrowBytes = 64u * 1024u;
 
   struct Item {
     size_t instr = 0u;
@@ -411,7 +411,12 @@ class Device {
     const Instr& in = code_[pc_];
     if (in.tag == 0x900u) {
       if (!fence_open(in)) return false;
-      if (is_drain_fence(in)) fenced_ = std::max(fenced_, drain_events(in));
+      if (is_drain_fence(in)) {
+        // Only a passed fence lets the next output burst start: it moves the ring token on every tile.
+        for (; 2u * fenced_ < drain_events(in); ++fenced_) {
+          for (Tile& t : tiles_) ++t.flags[17][0];
+        }
+      }
     } else if (in.tag == 0x980u) {
       if (!infeed(in)) return false;
     } else if (in.tag == 0xA40u) {
@@ -437,7 +442,7 @@ class Device {
       if (in.tag == 0x400u && in.transmit.target_mask == freetile::kRingSharedMemoryTarget) {
         drains_.push_back(in.tile_mask);
         uint32_t unfenced = 0u;
-        for (size_t i = (fenced_ + 1u) / 2u; i < drains_.size(); ++i) {
+        for (size_t i = fenced_; i < drains_.size(); ++i) {
           unfenced += (drains_[i] & in.tile_mask) != 0u ? 1u : 0u;
         }
         if (unfenced > kMaxUnfencedDrains) return fail("too many output bursts queued on one tile");
@@ -759,7 +764,7 @@ class Device {
   bool transmit(Tile* tile, const Instr& in, Item* item) {
     const freetile::RingTransmitDesc& d = in.transmit;
     if (!ready(*tile, d.watchers, item->step)) return false;
-    if (item->a.empty()) item->a = walk(d.source, 1u);
+    if (item->a.empty()) item->a = walk(d.source, d.produce_b.loop);
     Bytes burst(d.source.beat_bytes_m1 + 1u);
     const bool to_memory = (d.target_mask & freetile::kRingSharedMemoryTarget) != 0u;
     for (int64_t a : item->a[item->step]) {
@@ -777,9 +782,9 @@ class Device {
         push(burst, d.target_mask, channel(d.channel_mask), -1);
       }
     }
-    // Ring tokens count on the tiles that receive, or on every tile for shared memory.
+    // Ring tokens count on the tiles that receive. For shared memory the scalar core counts them.
     for (uint32_t t = 0u; t < kTiles; ++t) {
-      if (to_memory || ((d.target_mask >> t) & 1u) != 0u) ++tiles_[t].flags[17][0];
+      if (((d.target_mask >> t) & 1u) != 0u) ++tiles_[t].flags[17][0];
     }
     arrivals_ += to_memory ? 1u : 0u;
     return finish(item, item->a.size());
@@ -986,7 +991,7 @@ class Device {
   size_t output_bytes_ = 0u;
   size_t arrivals_ = 0u;
   std::vector<uint32_t> drains_;  // tile masks of the output bursts issued
-  uint64_t fenced_ = 0u;          // drain events the scalar core has waited for
+  size_t fenced_ = 0u;            // output bursts the scalar core has waited for
   bool input_dma_ = false;
   bool param_dma_ = false;
   bool strict_infeed_fence_ = false;
