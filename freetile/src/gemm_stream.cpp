@@ -85,7 +85,11 @@ class StreamBuilder {
 public:
     StreamBuilder(const EdgeTpuPacketProfile& profile, const GemmStreamDesc& desc,
                   const GemmStreamPlan& plan, std::string* err)
-        : p_(profile), d_(desc), plan_(plan), err_(err) {}
+        : p_(profile), d_(desc), plan_(plan), err_(err) {
+        if (d_.previous_tensor_op != nullptr) {
+            issued_ = *d_.previous_tensor_op;
+        }
+    }
 
     bool build(GemmStream* out) {
         uint32_t seq = d_.compute_seq;
@@ -164,6 +168,7 @@ private:
         section->push_back(std::move(pkt));
     }
 
+    // A delta changes the last TensorOp issued, even if that one went to other tiles.
     void emit_mac(std::vector<GemmPacket>* section, const TensorOpDesc& op) {
         GemmPacket full;
         GemmPacket delta;
@@ -172,8 +177,7 @@ private:
             return;
         }
         if (d_.previous_tensor_op != nullptr) {
-            if (!encode_tensor_op_delta(p_, *d_.previous_tensor_op, op, &delta.bytes, nullptr,
-                                        err_)) {
+            if (!encode_tensor_op_delta(p_, issued_, op, &delta.bytes, nullptr, err_)) {
                 ok_ = false;
                 return;
             }
@@ -181,6 +185,7 @@ private:
                 full = std::move(delta);
             }
         }
+        issued_ = op;
         push(section, std::move(full));
     }
 
@@ -526,6 +531,7 @@ private:
     const EdgeTpuPacketProfile& p_;
     const GemmStreamDesc& d_;
     const GemmStreamPlan& plan_;
+    TensorOpDesc issued_;
     std::string* err_;
     bool ok_ = true;
 };

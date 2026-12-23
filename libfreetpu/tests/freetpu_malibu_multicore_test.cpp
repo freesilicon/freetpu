@@ -10,6 +10,7 @@
 #include "freetpu_internal.h"
 #include "malibu_stream_model.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -224,6 +225,9 @@ std::string test_executed_streams() {
     hex += buf;
   }
   CHECK_MSG(hex == "5d0bf01ee31ed0d52deca2f556d1728123d9c95bd2c2e732f0a517c1f860cf90", hex);
+  // K > 2 N: the FP16 activations end after the outputs, and the reservation has to cover them.
+  run_calls(&dev, {1u, 1536u, 512u, true}, 1u, 4u);
+  run_calls(&dev, {1u, 2048u, 512u, true}, 1u, 4u);
   return std::to_string(executed_shapes().size()) + " shapes bit-identical and accepted by the model";
 }
 
@@ -335,6 +339,7 @@ std::string test_core_splits() {
     std::vector<Shape> shapes = {
         {cores, 64u, 64u, false}, {1u, 64u, 64u, false},    {1u, 64u, 64u * cores, false},
         {1u, 64u, 96u, false},    // the last 64 B output row is half full
+        {1u, 512u, 384u, false},  // with 3 cores, four full tiles
         {1u, 128u, 128u, false},  {1u, 512u, 512u, false},  {1u, 512u, 128u, false},
         {1u, 512u, 2048u, false}, {1u, 512u, 512u, true},   {1u, 512u, 2048u, true},
         {1u, 2048u, 512u, true},  {1u, 1536u, 1024u, true},
@@ -493,6 +498,15 @@ std::string test_model_rejects_broken_streams() {
     }
   });
   CHECK_MSG(err == "infeed without a queued receive on tile 0", err);
+  // All output bursts before the first scalar fence, as in the single-core streams.
+  err = break_program(decode, [](std::vector<Instr>* code) {
+    const auto is_burst = [](const Instr& in) {
+      return in.tag == 0x400u && in.transmit.target_mask == freetile::kRingSharedMemoryTarget;
+    };
+    const auto first = std::find_if(code->begin(), code->end(), is_burst);
+    std::stable_partition(first, code->end(), is_burst);
+  });
+  CHECK_MSG(err == "too many output bursts queued on one tile", err);
   // Weights in the single-core order.
   decode.parts.ext2_params = ob::pack_ext2_for_tile(192u, 64u, decode.w.data(), nullptr);
   err = break_program(decode, nullptr);
@@ -501,7 +515,7 @@ std::string test_model_rejects_broken_streams() {
   prefill.parts.exec_field_14 -= 1024u;
   err = break_program(prefill, nullptr);
   CHECK_MSG(err.find("narrow access outside the reservation") == 0u, err);
-  return "8 negative controls";
+  return "9 negative controls";
 }
 
 // ---------------------------------------------------------------------------------------------

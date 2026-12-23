@@ -85,8 +85,8 @@ struct GemmStreamDesc {
     uint32_t compute_seq = 0u;    // sequence ID of the first packet in GemmStream::compute
     uint32_t infeed_seq = 0u;     // sequence ID of the first packet in GemmStream::infeed
 
-    // Last TensorOp on the same tiles. When set, the MAC uses the delta form unless it is
-    // longer than the full form.
+    // Last TensorOp issued before this stream, on any tile. When set, the MAC uses the delta form
+    // unless it is longer than the full form.
     const TensorOpDesc* previous_tensor_op = nullptr;
 };
 

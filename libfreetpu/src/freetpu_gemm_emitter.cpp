@@ -5009,7 +5009,25 @@ std::vector<uint8_t> santafe_build_c6(uint32_t c6_pid0, uint32_t out_bytes,
       {((static_cast<uint64_t>(out_bytes) / 2ULL) << 16) | 0x4100ULL, 0ULL},
   });
   const uint64_t f4l_out = 0x0000000100000000ULL | (0x80ULL * static_cast<uint64_t>(n_groups));
+  // Bursts wait for the scalar fences of the bursts before them. Two can wait on a tile. A third holds
+  // up every packet behind it, so the scalar core may never reach the fences and the program hangs.
+  constexpr uint32_t kMaxUnfencedDrains = 2u;
+  std::array<uint32_t, 16> unfenced{};
+  uint32_t fenced = 0u;
+  const auto fence_next_drain = [&]() {
+    ps.emit({
+        {0x0000000000000900ULL, 0ULL},
+        {0ULL, 0ULL},
+        {(1ULL + 2ULL * static_cast<uint64_t>(fenced)) << 13, 0ULL},
+        {0ULL, 0ULL},
+        {0ULL, 0ULL},
+        {0x0800000000000000ULL, 0x00100000ULL},
+    });
+    --unfenced[drains[fenced++].tile];
+  };
   for (uint32_t g = 0u; g < n_groups; ++g) {
+    while (unfenced[drains[g].tile] == kMaxUnfencedDrains) fence_next_drain();
+    ++unfenced[drains[g].tile];
     const uint64_t tok = static_cast<uint64_t>(tok_base + g);
     const uint64_t ch_hi = ((4ULL * tok + 1ULL) << 12) | 0x44CULL;
     const uint64_t b_enc_out = static_cast<uint64_t>(drains[g].bytes - 1u) * 2ULL;
@@ -5025,16 +5043,7 @@ std::vector<uint8_t> santafe_build_c6(uint32_t c6_pid0, uint32_t out_bytes,
         {0ULL, 0x0010000040000000ULL},
     });
   }
-  for (uint32_t k = 0u; k < n_groups; ++k) {
-    ps.emit({
-        {0x0000000000000900ULL, 0ULL},
-        {0ULL, 0ULL},
-        {(1ULL + 2ULL * static_cast<uint64_t>(k)) << 13, 0ULL},
-        {0ULL, 0ULL},
-        {0ULL, 0ULL},
-        {0x0800000000000000ULL, 0x00100000ULL},
-    });
-  }
+  while (fenced < n_groups) fence_next_drain();
   ps.emit(pkt_680_3f9_sf());
   ps.emit({
       {0x0200FFFF00000900ULL, 0ULL},
@@ -5745,10 +5754,9 @@ freetpu_status_t synthesize_santafe_w8a16_pt_1x_parts(uint32_t K, uint32_t N, fl
       c4_pid + 1u + ps5.n_pkts, 4u * N, santafe_drains(1u, N, true, sram_base, split), 16u);
   out->ext0_dive = build_dive_ext0_clean(out->chunks, 1u, K, N, 7u);
   out->split_cores = split.cores;
-  // A multi-core tile holds more outputs, after the FP16 activations it converted in the same place.
-  out->exec_field_14 = single_core
-      ? 320u + 32u * K + 4u * N
-      : 320u + 16u * (sram_base + std::max(K / 8u, 128u * split.row_blocks));
+  // Each tile holds its FP32 outputs after the FP16 activations it converted in the same place.
+  const uint32_t tile_blocks = single_core ? n_iters : split.row_blocks;
+  out->exec_field_14 = 320u + 16u * (sram_base + std::max(K / 8u, 128u * tile_blocks));
   out->dive_scratch_size = 192512u + static_cast<uint32_t>(align_up_u64(4ULL * (K + N), 4096ULL));
   if (!single_core) {
     out->dive_scratch_size =
