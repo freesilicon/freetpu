@@ -544,9 +544,19 @@ struct GemmSynthResult {
   uint32_t split_cores = 1;  // cores on a full tile of a Tensor G6 core split
 };
 
-// Opt-in core split of Tensor G6 GEMMs (FREETPU_GEMM_CORES, not run on hardware yet). `gemm_cores` is
-// the requested cores per tile. Returns the cores a full tile uses, or 1 when the shape keeps the
+// Opt-in core split of Tensor G6 GEMMs (FREETPU_GEMM_CORES). `gemm_cores` is the requested cores per
+// tile. Returns the cores a full tile uses, or 1 when the shape keeps the
 // single-core stream. With M = 1 a split also changes the weight order (pack_malibu_split_into).
+//
+// A row batch is the split with K = 512, N = 512 to 2048 and up to kMalibuBatchMaxRows rows, the same
+// number on each core and an even number in all. The output comes back by tile: [16, m, N / 16] for each
+// group of malibu_burst_rows(N) rows. With more than one block for each core and tile
+// (N > 512), a core needs at least two rows.
+// M = 64 is left out: it selects the Tensor G5 tiles and their weight layout.
+constexpr uint32_t kMalibuBatchMaxRows = 72u;
+// Rows in the longest output burst of a tile: up to 2 KiB, in whole 64 B units.
+constexpr uint32_t malibu_burst_rows(uint32_t N) { return 2048u / (N / 16u) / 2u * 2u; }
+bool is_malibu_row_batch(uint32_t gemm_cores, uint32_t M, uint32_t K, uint32_t N);
 uint32_t malibu_split_cores(uint32_t gemm_cores, uint32_t M, uint32_t K, uint32_t N, bool w8a16);
 bool pack_malibu_split_into(uint8_t* dst, uint32_t N, uint32_t K, const int8_t* weights_nk,
                             bool w8a16, uint32_t gemm_cores);

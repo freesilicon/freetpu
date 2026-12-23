@@ -167,11 +167,11 @@ bool roundtrip_packet(const freetile::EdgeTpuPacketProfile& prof, const std::vec
 }
 
 // Splits chunks 3, 5 and 6 into packets and checks that every GEMM packet survives a decode /
-// encode round trip. TensorOp deltas are resolved against the last TensorOp on the same tiles.
+// encode round trip. TensorOp deltas are resolved against the last TensorOp issued.
 bool roundtrip_chunks(const freetile::EdgeTpuPacketProfile& prof, const ob::GemmSynthResult& parts,
                       std::vector<GemmPacketRef>* packets, GemmParityStats* stats, std::string* err) {
     const bool g6 = prof.cores_per_tile == 6u;
-    std::array<freetile::TensorOpDesc, 16> state;
+    freetile::TensorOpDesc issued;
     for (uint32_t c : {3u, 5u, 6u}) {
         const std::vector<uint8_t>& chunk = parts.chunks[c];
         for (size_t off = 0u; off < chunk.size();) {
@@ -217,16 +217,11 @@ bool roundtrip_chunks(const freetile::EdgeTpuPacketProfile& prof, const ob::Gemm
             bool ok = true;
             bool counted = true;
             if (tensor) {
-                const uint32_t mask = packet_seq(ref.bytes, 0u) & 0xFFFFu;  // bits [27:12]
-                uint32_t first = 0u;
-                while (first < 15u && ((mask >> first) & 1u) == 0u) {
-                    ++first;
-                }
                 std::vector<uint8_t> again;
                 if (delta) {
-                    ok = freetile::decode_tensor_op_delta(prof, state[first], ref.bytes.data(),
+                    ok = freetile::decode_tensor_op_delta(prof, issued, ref.bytes.data(),
                                                           ref.bytes.size(), &ref.tensor, err) &&
-                         freetile::encode_tensor_op_delta(prof, state[first], ref.tensor, &again,
+                         freetile::encode_tensor_op_delta(prof, issued, ref.tensor, &again,
                                                           nullptr, err) &&
                          again == ref.bytes;
                 } else {
@@ -235,11 +230,7 @@ bool roundtrip_chunks(const freetile::EdgeTpuPacketProfile& prof, const ob::Gemm
                          freetile::encode_gemm_packet(prof, ref.tensor, &again, nullptr, err) &&
                          again == ref.bytes;
                 }
-                for (uint32_t t = 0u; t < 16u; ++t) {
-                    if (((mask >> t) & 1u) != 0u) {
-                        state[t] = ref.tensor;
-                    }
-                }
+                issued = ref.tensor;
             } else if (ref.tag == 0x980u) {
                 ok = roundtrip_packet<freetile::RingInfeedDesc>(prof, ref.bytes, err);
             } else if (ref.tag == 0x5C0u) {

@@ -230,6 +230,8 @@ int run_emit_gemm(uint32_t M, uint32_t K, uint32_t N,
   const bool blt_enabled = lt_enabled && !(blt_dis && blt_dis[0] == '1');
   const bool use_lt1 = lt_enabled && K >= 192u && N >= 192u && (K >= 512u || N >= 512u);
   const bool use_lt64 = blt_enabled && M >= 2u && K >= 256u && N >= 128u;
+  // Tensor G6 row batches take K in tiles of 512.
+  const bool row_batch = ctx->detected_target == FREETPU_TARGET_MALIBU && ctx->gemm_cores > 1u;
 
   // Construct deterministic non-trivial B[N, K] where every 8-element K-block
   // has one +1 and one -1 at distinct row- and block-dependent positions.
@@ -261,6 +263,10 @@ int run_emit_gemm(uint32_t M, uint32_t K, uint32_t N,
       if (tm_cur >= 2u && use_lt64) {
         static constexpr uint32_t kSteps[4] = {1536u, 1024u, 576u, 512u};
         uint32_t off = 0u;
+        while (row_batch && off < K) {
+          ks.push_back({off, std::min(512u, K - off)});
+          off += 512u;
+        }
         while (off < K) {
           uint32_t rem = K - off;
           if (rem <= 1536u) {

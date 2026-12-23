@@ -315,7 +315,7 @@ FREETILE_DECLARE_GEMM_PACKET(TileLoadStoreDesc);
 #undef FREETILE_DECLARE_GEMM_PACKET
 
 // Delta form (bit 76 = 1): the header plus only the 25-bit slices of bits [77:] that differ from
-// `previous`, the last TensorOp issued to the same tiles.
+// `previous`. The hardware applies them to the last TensorOp issued, whatever tiles it went to.
 bool encode_tensor_op_delta(const EdgeTpuPacketProfile& profile,
                             const TensorOpDesc& previous,
                             const TensorOpDesc& desc,

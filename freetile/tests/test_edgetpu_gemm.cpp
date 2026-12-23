@@ -1482,6 +1482,49 @@ bool test_changing_bias() {
     return true;
 }
 
+// A delta changes the last TensorOp issued, not the last one on its tiles. Tensor G6 hangs if the MAC
+// of a last tile with one core leaves out the registers in which it differs from the MAC before it.
+bool test_uneven_split_deltas() {
+    std::string err;
+    for (uint32_t c = 2u; c <= 6u; ++c) {
+        for (uint32_t blocks = c + 1u; blocks < 2u * c; ++blocks) {
+            GemmStreamDesc d = shape(1u, 512u, 32u * blocks);
+            GemmStream want;
+            CHECK_TRUE(build_gemm_stream(g6(), d, cores(c), &want, &err), err.c_str());
+            TensorOpDesc issued = minimal<TensorOpDesc>();
+            issued.watchers[0].increment = 1u;
+            d.previous_tensor_op = &issued;
+            GemmStream got;
+            CHECK_TRUE(build_gemm_stream(g6(), d, cores(c), &got, &err), err.c_str());
+            CHECK_TRUE(got.compute.size() == want.compute.size(), "same packets");
+            TensorOpDesc state = issued;
+            uint32_t macs = 0u;
+            for (size_t i = 0u; i < got.compute.size(); ++i) {
+                const Bytes& b = got.compute[i].bytes;
+                if (got.compute[i].tag != 0x040u) {
+                    continue;
+                }
+                TensorOpDesc full;
+                Bytes a;
+                Bytes e;
+                CHECK_TRUE(decode_gemm_packet(g6(), want.compute[i].bytes.data(),
+                                              want.compute[i].bytes.size(), &full, &err) &&
+                               decode_tensor_op_delta(g6(), state, b.data(), b.size(), &state, &err),
+                           err.c_str());
+                CHECK_TRUE(encode_gemm_packet(g6(), full, &e) && encode_gemm_packet(g6(), state, &a) &&
+                               a == e,
+                           "delta chain gives the full MAC");
+                ++macs;
+            }
+            CHECK_TRUE(macs == 2u, "one MAC for full tiles, one for the last");
+            CHECK_TRUE(state.core_mask == (1u << (blocks - c)) - 1u &&
+                           state.watchers[0].increment == blocks - c,
+                       "cores of the last tile");
+        }
+    }
+    return true;
+}
+
 // The model must notice the mistakes it exists to catch.
 bool test_model_controls() {
     std::vector<int64_t> want;
@@ -1550,7 +1593,8 @@ bool test_model_controls() {
 int main() {
     if (!test_packet_sizes() || !test_reference_packets() || !test_field_positions() ||
         !test_round_trips() || !test_delta_form() || !test_rejections() || !test_weight_packing() ||
-        !test_planner() || !test_streams() || !test_changing_bias() || !test_model_controls()) {
+        !test_planner() || !test_streams() || !test_changing_bias() || !test_uneven_split_deltas() ||
+        !test_model_controls()) {
         return 1;
     }
     std::printf("PASS: EdgeTPU GEMM packets, weight packing and streams (%d checks)\n", g_checks);
