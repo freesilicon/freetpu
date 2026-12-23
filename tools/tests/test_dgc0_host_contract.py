@@ -424,9 +424,35 @@ class TestDmaHeaderDecoder(unittest.TestCase):
             self.assertEqual(dec["hw_seq_id"], 17)
             self.assertEqual(dec["dma_channel_tag"], "0x22")
 
+    def test_dram_base_occupies_bits_100_to_37(self) -> None:
+        chunk = ms.build_dma_a40_chunk(pid=9, n_bytes=4096, f0_hi_word=0x01)
+        at_rest = verify_dma_decoder.decode_0xa40(verify_dma_decoder.read_u64_words(chunk))
+        self.assertEqual(at_rest["addr_slot_64"], 0)
+
+        base = 0x123456789ABCDEF0
+        patched = int.from_bytes(chunk, "little") | (base << 37)
+        dec = verify_dma_decoder.decode_0xa40(
+            verify_dma_decoder.read_u64_words(patched.to_bytes(len(chunk), "little"))
+        )
+        self.assertEqual(dec["addr_slot_64"], base)
+        for key in ("w2", "w3", "w4", "w5_lo40", "prod_bytes", "cons_bytes"):
+            self.assertEqual(dec[key], at_rest[key], key)
+
     def test_non_dma_or_short_chunk_returns_none(self) -> None:
         self.assertIsNone(dgc0_dump.decode_buenos_dma_header(b"\x40\x0a" + b"\x00" * 61))
         self.assertIsNone(dgc0_dump.decode_buenos_dma_header(b"\x00" * 64))
+
+
+class TestDiveOpTables(unittest.TestCase):
+    """Verify DIVE op names cover all 76 indices without gaps or shifts."""
+
+    def test_names_align_with_type_map(self) -> None:
+        self.assertEqual(sorted(dgc0_dump.DIVE_OP_TYPE_MAP), list(range(76)))
+        self.assertEqual(dict(enumerate(dgc0_dump.DIVE_OP_NAMES)), dgc0_dump.DIVE_OP_TYPE_MAP)
+        self.assertEqual(len(set(dgc0_dump.DIVE_OP_NAMES)), 76)
+        for idx, name in ((16, "Sub"), (17, "Equal"), (18, "Greater"), (24, "NotEqual"),
+                          (25, "Copy"), (47, "DispatchHardwareInstruction"), (75, "Fill")):
+            self.assertEqual(dgc0_dump.DIVE_OP_NAMES[idx], name)
 
 
 class TestFBReaderAndContainerBounds(unittest.TestCase):

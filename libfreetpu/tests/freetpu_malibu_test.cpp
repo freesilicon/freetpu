@@ -595,8 +595,8 @@ void test_q8_0_w8a16_quant_batch_via_hooks() {
   freetpu_context_t* ctx = nullptr;
   CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK);
   ctx->test_hooks = &hooks;
-  ctx->detected_target = FREETPU_TARGET_MALIBU;
-  ctx->w8a16_mode = 1u;
+  CHECK(ctx->detected_target == FREETPU_TARGET_MALIBU);
+  CHECK(ctx->w8a16_mode == 1u);
   ctx->builtin_emitter_active = true;
   ctx->builtin_dive_interp.assign(1024u, 0x13u);
   ctx->gemm_emitter = reinterpret_cast<freetpu_gemm_emitter_fn>(1);
@@ -658,6 +658,7 @@ void test_q8_0_w8a16_quant_batch_via_hooks() {
     CHECK((st.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) == 0u);
     CHECK((st.flags & FREETPU_STAT_FLAG_EMITTER_USED) != 0u);
     CHECK(st.tiles_dispatched > 0u);
+    CHECK(st.cache_hits == st.tiles_dispatched);  // prepack also built the graphs
     CHECK(st.hw_execution_us > 0u);
     check_rel(c, ref);
   }

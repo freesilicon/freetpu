@@ -176,7 +176,9 @@ void test_flash_attn(ft_twin_session_t* s) {
         ft_twin_result_t res{};
         CHECK_TRUE(ft_twin_session_eval(s, &req, &res) == FT_TWIN_OK, "FlashAttn decode ok");
         CHECK_TRUE(res.pass == 1, res.fault_reason);
-        CHECK_TRUE(res.sram_bytes <= 786432u, "FlashAttn decode <= 768 KiB");
+        const uint64_t narrow_limit = (tgt == FT_TWIN_TARGET_MALIBU) ? 655360u : 786432u;
+        CHECK_TRUE(res.sram_limit_bytes == narrow_limit, "FlashAttn per-target narrow SRAM limit");
+        CHECK_TRUE(res.sram_bytes <= narrow_limit, "FlashAttn decode fits narrow SRAM");
         CHECK_TRUE(res.has_nmse && res.nmse < 1e-5, "FlashAttn online softmax NMSE < 1e-5");
         CHECK_TRUE(res.check_spline_0x640_ok == 1, "FlashAttn 0x640 exp+recip ok");
         check_common_schema_fields(res, serialize_json(res));
@@ -266,7 +268,7 @@ void test_quant_kernels(ft_twin_session_t* s) {
         }
     }
 
-    // Negative: explicit oversized tile overflows Malibu 768 KiB SRAM while fitting buenos-a0 16 MiB
+    // Negative: explicit oversized tile overflows Malibu 640 KiB SRAM while fitting buenos-a0 16 MiB
     {
         ft_twin_request_t req = ft_twin_request_default();
         req.workload = FT_TWIN_WORKLOAD_QUANT_Q4_K;
@@ -281,7 +283,7 @@ void test_quant_kernels(ft_twin_session_t* s) {
         req.target = FT_TWIN_TARGET_MALIBU;
         ft_twin_result_t res_m{};
         CHECK_TRUE(ft_twin_session_eval(s, &req, &res_m) == FT_TWIN_OK, "malibu large tile eval");
-        CHECK_TRUE(res_m.pass == 0, "1024x1024 Q4_K tile exceeds malibu 768 KiB narrow SRAM");
+        CHECK_TRUE(res_m.pass == 0, "1024x1024 Q4_K tile exceeds malibu 640 KiB narrow SRAM");
         CHECK_TRUE(std::strstr(res_m.fault_reason, "SRAM_OVERFLOW") != nullptr, "malibu SRAM_OVERFLOW");
         check_common_schema_fields(res_m, serialize_json(res_m));
     }
@@ -422,7 +424,8 @@ void test_dgc0_wire_integrity() {
     // 8. Invalid workload enum fails cleanly with valid bounded reward
     {
         ft_twin_request_t bad_req = ft_twin_request_default();
-        bad_req.workload = static_cast<ft_twin_workload_t>(99);
+        // 15 is the largest value this enum can hold in C++. Casting a larger one is undefined.
+        bad_req.workload = static_cast<ft_twin_workload_t>(15);
         ft_twin_result_t res{};
         CHECK_TRUE(ft_twin_eval(&bad_req, &res) == FT_TWIN_OK, "invalid workload eval returns OK status");
         CHECK_TRUE(res.pass == 0 && res.has_fault &&
@@ -445,7 +448,7 @@ void test_dgc0_wire_integrity() {
         ft_twin_result_t res{};
         CHECK_TRUE(ft_twin_eval(&db_req, &res) == FT_TWIN_OK, "double_buffered GEMM eval ok");
         CHECK_TRUE(res.pass == 1 && res.sram_bytes <= res.sram_limit_bytes,
-                   "explicit double_buffered=1 auto-tiles within 768 KiB SRAM");
+                   "explicit double_buffered=1 auto-tiles within 640 KiB SRAM");
         check_common_schema_fields(res, serialize_json(res));
     }
 

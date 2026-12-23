@@ -6,6 +6,7 @@
 #include "freetile/mosaic_emitter.hpp"
 #include "freetile/tile_ir.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -25,7 +26,8 @@ int main() {
     const TargetProfile mp = target_profile(ChipTarget::MALIBU_A0);
     CHECK_TRUE(mp.target == ChipTarget::MALIBU_A0, "MALIBU_A0 enum identity");
     CHECK_TRUE(std::strcmp(mp.name, "malibu_a0") == 0, "MALIBU_A0 name");
-    CHECK_TRUE(mp.mxu_m == 64 && mp.mxu_n == 64 && mp.lane_align == 64, "MALIBU_A0 geometry");
+    CHECK_TRUE(mp.mxu_m == 96 && mp.mxu_n == 128 && mp.lane_align == 64, "MALIBU_A0 geometry");
+    CHECK_TRUE(mp.smem_bytes == 512ULL * 1024ULL, "MALIBU_A0 512 KiB shared memory");
     CHECK_TRUE(!mp.supports_mosaic && !mp.supports_s4_native && mp.supports_bf16,
                "MALIBU_A0 day-1 safe flags");
     CHECK_TRUE(mp.vmem_bytes == 4ULL * 1024ULL * 1024ULL, "MALIBU_A0 4 MiB SRAM residency knee");
@@ -37,9 +39,31 @@ int main() {
 
     const TargetProfile narrow = malibu_a0_target_profile();
     CHECK_TRUE(narrow.target == ChipTarget::MALIBU_A0, "malibu_a0_target_profile target");
-    CHECK_TRUE(narrow.vmem_bytes == 786432u, "conservative 768 KiB narrow floor preserved");
+    CHECK_TRUE(narrow.vmem_bytes == 655360u, "640 KiB per-tile narrow SRAM ceiling");
+    CHECK_TRUE(narrow.mxu_m == mp.mxu_m && narrow.mxu_n == mp.mxu_n &&
+                   narrow.smem_bytes == mp.smem_bytes,
+               "both MALIBU_A0 target profiles agree");
 
     const MalibuHardwareProfile& hw = malibu_hardware_profile();
+    CHECK_TRUE(malibu_tile_count(hw.tpu) == 16u && hw.tpu.cores_per_tile == 6u &&
+                   hw.tpu.cells_per_core == 32u && hw.tpu.int8_macs_per_cell == 4u,
+               "16 tiles x 6 cores x 32 cells x 4 MACs");
+    CHECK_TRUE(malibu_int8_macs_per_cycle(hw.tpu) == 12288u, "12,288 INT8 MACs/cycle");
+    CHECK_TRUE(mp.mxu_m * mp.mxu_n == 12288, "TargetProfile MXU area matches the MAC count");
+    CHECK_TRUE(std::fabs(malibu_peak_int8_tops(hw.tpu, 1.0) * 1000.0 - 24.576) < 1e-9,
+               "24.576 GOPS/MHz peak");
+    CHECK_TRUE(std::fabs(malibu_peak_int8_tops(hw.tpu, hw.tpu.nominal_clock_mhz) -
+                         static_cast<double>(hw.tpu.estimated_tops)) < 0.05,
+               "27.5 TOPS at 1,120 MHz");
+    CHECK_TRUE(std::fabs(malibu_peak_int8_tops(hw.tpu, static_cast<double>(hw.tpu.peak_clock_mhz)) -
+                         31.6) < 0.05,
+               "31.6 TOPS at 1,286.4 MHz");
+    CHECK_TRUE(malibu_shared_memory_bytes(hw.tpu) == 524288u, "512 KiB shared memory");
+    CHECK_TRUE(malibu_tile_count(hw.tpu) * hw.tpu.core_narrow_sram_bytes == 10485760u,
+               "10 MiB total narrow SRAM");
+    CHECK_TRUE(hw.tpu.elementwise_bytes_per_cycle == 16u && hw.tpu.int16x8_mac_rate_divisor == 2u &&
+                   hw.tpu.half_float_mac_rate_divisor == 2u,
+               "elementwise and reduced MAC rates");
     CHECK_TRUE(hw.tpu.sram_residency_knee_bytes == 4ULL * 1024ULL * 1024ULL,
                "4 MiB SRAM residency knee");
     CHECK_TRUE(hw.tpu.sustained_sweetspot_mhz == 1114u, "1114 MHz sustained sweetspot");

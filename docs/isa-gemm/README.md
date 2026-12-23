@@ -2,6 +2,8 @@
 
 This directory documents both **Phase 3** (single-tile `1x16xN` parameterized GEMM proof) and **Phase 4** (full **81/81 closed-form multi-tile `(M, K, N)` ISA synthesis**, dynamic `DGC0/DWS0/DIVE` container builder, and **7/7 live dual-runner silicon proof** including zero-Google-`.so` `tpu_baremetal_runner`).
 
+Tensor G6 packet layouts, weight packing and the experimental multi-core builder are in [`tensor_g6_gemm_packets.md`](tensor_g6_gemm_packets.md).
+
 ---
 
 ## Phase 4: Full Multi-Tile Closed-Form Synthesis & Dual-Runner Live Proof

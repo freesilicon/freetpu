@@ -37,7 +37,7 @@ See [litebuf_vii_protocol.md](baremetal-vii/litebuf_vii_protocol.md) and [litebu
 ## 3. Arithmetic & VLIW ISA Summary
 
 - **VLIW Packet Encoding**: `16 B` flit-aligned (`64-bit` little-endian LSB-first sub-words).
-- **Shadow-CSR Bank**: `98 x 25-bit` registers (`0x00..0x61`) packed into `HDR_DATA` (`0x200`) starting at bit `77`, updated incrementally by `VICA_CSR` and `CSR_040` (`0x040`).
+- **Shadow-CSR Bank**: `98 x 25-bit` slices (`0x00..0x61`) of the [TensorOp packet](isa-gemm/tensor_g6_gemm_packets.md#22-delta-form), packed into `HDR_DATA` (`0x200`) starting at bit `77`, updated incrementally by `VICA_CSR` and `CSR_040` (`0x040`).
 - **Rounding Mode**: **IEEE-754 `float32` Round-Half-to-Even (RNE)** (`std::nearbyint` / `np.rint`) with post-round `zp_out` addition (`stream125` registers `0x5b..0x5f`), **not** fixed-point `(m, shift)` RHU.
 - **Activation & Splines (`0x640`)**: `208 B` (`1664-bit`) `LoadCoefficientTables` encoding 8 piecewise degree-4 Horner polynomials + 7 breakpoints, supporting zero-overhead fused `GEMM + SiLU/GELU` in `chunk[5]`.
 - **INT4 (`W4A8`)**: Verified on-device with `w_i4 + 8` (`CSR 0x56 = 0x0010000`) and `w_i4 + 128` (`0x0100000`), plus native `UINT4 -> BF16` nibble-pack pipeline (`CSR 0x56 = 0x0000026`, `50%` weight bandwidth savings).

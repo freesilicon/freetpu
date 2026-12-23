@@ -318,7 +318,7 @@ freetile::MalibuQuantKind freetpu_quant_to_malibu(freetpu_quant_type_t q) {
 
 uint64_t target_default_sram_limit(ft_twin_target_t target, bool narrow_core_only) {
     if (target == FT_TWIN_TARGET_MALIBU) {
-        // Day-1 conservative narrow SRAM floor from malibu_a0_target_profile().
+        // 640 KiB per-tile narrow SRAM ceiling from malibu_a0_target_profile().
         return static_cast<uint64_t>(freetile::malibu_a0_target_profile().vmem_bytes);
     }
     if (narrow_core_only) {

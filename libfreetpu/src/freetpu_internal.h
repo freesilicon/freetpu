@@ -542,12 +542,31 @@ struct GemmSynthResult {
   std::vector<uint8_t> ext2_params;
   uint32_t exec_field_14 = 0;
   uint32_t dive_scratch_size = 0;
+  uint32_t split_cores = 1;  // cores on a full tile of a Tensor G6 core split
 };
+
+// Opt-in core split of Tensor G6 GEMMs (FREETPU_GEMM_CORES). `gemm_cores` is the requested cores per
+// tile. Returns the cores a full tile uses, or 1 when the shape keeps the
+// single-core stream. With M = 1 a split also changes the weight order (pack_malibu_split_into).
+//
+// A row batch is the split with K = 512, N = 512 to 2048 and up to kMalibuBatchMaxRows rows, the same
+// number on each core and an even number in all. The output comes back by tile: [16, m, N / 16] for each
+// group of malibu_burst_rows(N) rows. With more than one block for each core and tile
+// (N > 512), a core needs at least two rows.
+// M = 64 is left out: it selects the Tensor G5 tiles and their weight layout.
+constexpr uint32_t kMalibuBatchMaxRows = 72u;
+// Rows in the longest output burst of a tile: up to 2 KiB, in whole 64 B units.
+constexpr uint32_t malibu_burst_rows(uint32_t N) { return 2048u / (N / 16u) / 2u * 2u; }
+bool is_malibu_row_batch(uint32_t gemm_cores, uint32_t M, uint32_t K, uint32_t N);
+uint32_t malibu_split_cores(uint32_t gemm_cores, uint32_t M, uint32_t K, uint32_t N, bool w8a16);
+bool pack_malibu_split_into(uint8_t* dst, uint32_t N, uint32_t K, const int8_t* weights_nk,
+                            bool w8a16, uint32_t gemm_cores);
 
 freetpu_status_t synthesize_gemm_parts(const freetpu_gemm_desc_t& desc,
                                   GemmSynthResult* out,
                                   std::string* err,
-                                  freetpu_target_t target = FREETPU_TARGET_UNKNOWN);
+                                  freetpu_target_t target = FREETPU_TARGET_UNKNOWN,
+                                  uint32_t gemm_cores = 1u);
 
 freetpu_status_t build_dgc0_from_parts(const freetpu_gemm_desc_t& desc,
                                   const GemmSynthResult& parts,
@@ -624,14 +643,16 @@ std::vector<uint8_t> pack_w8a16_ext2(uint32_t N, uint32_t K, const int8_t* weigh
 freetpu_status_t synthesize_w8a16_pt_1x_parts(uint32_t K, uint32_t N, float pt_scale,
                                          const int8_t* weights_nk,
                                          GemmSynthResult* out, std::string* err,
-                                         freetpu_target_t target = FREETPU_TARGET_UNKNOWN);
+                                         freetpu_target_t target = FREETPU_TARGET_UNKNOWN,
+                                         uint32_t gemm_cores = 1u);
 freetpu_status_t build_dgc0_w8a16_pt_1x(uint32_t K, uint32_t N, float pt_scale,
                                    const int8_t* weights_nk,
                                    const uint8_t* dive_interp,
                                    size_t dive_interp_size,
                                    std::vector<uint8_t>* out_dgc0,
                                    std::string* err,
-                                   freetpu_target_t target = FREETPU_TARGET_UNKNOWN);
+                                   freetpu_target_t target = FREETPU_TARGET_UNKNOWN,
+                                   uint32_t gemm_cores = 1u);
 void w8a16_pt_epilogue_f32(float* c_row,
                            const float* y_raw,
                            const float* sb_ptr,
@@ -810,8 +831,10 @@ struct freetpu_context {
   uint32_t spin_us = 450u; // Adaptive spin window (us) before poll(resp_efd) when ema_hw_us < 600
   uint32_t num_threads = ob::kDefaultWorkerThreads; // FREETPU_THREADS (default 1, opt-in >1)
   bool async_dequant_enabled = true; // FREETPU_ASYNC_DEQUANT (default 1, opt-out 0)
-  uint32_t w8a16_mode = 0u; // FREETPU_W8A16: 0=off, 1=opt-in supported M=1
+  uint32_t w8a16_mode = 0u; // FREETPU_W8A16: 0=off, 1=supported M=1 shapes (default on Tensor G6)
   bool freetile_enabled = false; // FREETPU_FREETILE: opt-in or build-defaultable FreeTile emitter
+  uint32_t gemm_cores = 1u; // FREETPU_GEMM_CORES: 1..6 cores per tile, above 1 is opt-in and Tensor G6 only
+  std::atomic<uint64_t> split_streams{0u}; // multi-core Tensor G6 streams emitted
   bool last_emit_was_freetile = false;
   std::atomic<uint64_t> freetile_emits{0u};
   std::atomic<uint64_t> freetile_fallbacks{0u};

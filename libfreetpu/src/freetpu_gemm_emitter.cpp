@@ -27,6 +27,11 @@
 #include <arm_neon.h>
 #endif
 
+#if defined(FREETPU_WITH_FREETILE) && FREETPU_WITH_FREETILE
+#include "freetile/edgetpu_packets.hpp"
+#include "freetile/gemm_stream.hpp"
+#endif
+
 namespace ob {
 
 namespace {
@@ -204,12 +209,14 @@ inline uint64_t stamp_pid(uint64_t lo, uint32_t pid) {
 struct PacketStream {
   uint32_t pid = 0;
   uint32_t n_pkts = 0;
+  bool complete = true;  // false once an empty packet was emitted
   std::vector<Flit> flits;
 
   explicit PacketStream(uint32_t start_pid) : pid(start_pid) {}
 
   uint32_t emit(const Pkt& pkt, bool stamp = true) {
     uint32_t cur_pid = pid;
+    complete = complete && !pkt.empty();
     if (!pkt.empty()) {
       if (stamp) {
         flits.push_back(Flit{stamp_pid(pkt[0].lo, cur_pid), pkt[0].hi});
@@ -692,6 +699,12 @@ uint32_t compute_exec_field14(uint32_t M, uint32_t K, uint32_t N) {
 uint32_t compute_dive_scratch_size(uint32_t M, uint32_t N) {
   uint32_t n4 = pad4(N);
   return (M * n4 >= 1024u) ? 196608u : 192512u;
+}
+
+// DIVE scratch for streams with many packets: a fixed part plus the module.
+uint32_t compute_dive_scratch_for_module(size_t ext0_bytes) {
+  return static_cast<uint32_t>(
+      std::max<uint64_t>(192512ULL, align_up_u64(175360ULL + ext0_bytes, 4096ULL)));
 }
 
 Flit dma_2d_rewind_f1(uint32_t step) {
@@ -4609,8 +4622,196 @@ bool is_santafe_i8_shape(uint32_t m, uint32_t k, uint32_t n) {
           (k == 512u && n == 512u));
 }
 
-bool validate_santafe_gemm_desc(const freetpu_gemm_desc_t& d, std::string* err) {
-  if (!is_santafe_i8_shape(d.m_dim, d.k_dim, d.n_dim)) {
+// Opt-in core split of a Tensor G6 GEMM (FREETPU_GEMM_CORES). The default is the single-core stream,
+// the only one that has run on hardware.
+struct SantafeSplit {
+  uint32_t cores = 1u;       // cores in use on a full tile
+  uint32_t tiles = 0u;       // tiles that run the MAC, 0 without a split
+  uint32_t row_blocks = 1u;  // 32-channel blocks a full tile adds to one output row
+  std::vector<Pkt> compute;  // replaces the weight receives and the MAC of chunk[3]
+  std::vector<Pkt> infeed;   // replaces the parameter infeeds of chunk[5]
+};
+
+// One output burst (0x400) to shared memory, listed in output order.
+struct SantafeDrain {
+  uint32_t tile;
+  uint32_t sram;
+  uint32_t bytes;
+};
+
+// Row batch of a core split: K = 512 and N = 512 to 2048 with several rows on each core. Every tile
+// gets all rows of the input. Its narrow memory holds a converted 32 B column of each row, the lookup
+// scratch, then the rows themselves. The outputs, N / 16 B for each row, replace the columns.
+constexpr bool is_santafe_batch(uint32_t m, uint32_t k, uint32_t n) {
+  return m > 1u && k == 512u && n % 512u == 0u && n >= 512u && n <= 2048u;
+}
+
+constexpr uint32_t santafe_batch_rows_base(uint32_t m, uint32_t n) {
+  return (n / 16u * m + 64u + 255u) / 256u * 256u;
+}
+
+#if defined(FREETPU_WITH_FREETILE) && FREETPU_WITH_FREETILE
+
+// Placement of the GEMM inside the stream stages this file emits. Every K tile broadcasts its
+// activations to the tiles that run the MAC.
+freetile::GemmStreamDesc santafe_stream_desc(uint32_t M, uint32_t K, uint32_t N, bool w8a16) {
+  freetile::GemmStreamDesc d;
+  d.m = M;
+  d.k = K;
+  d.n = N;
+  d.precision = w8a16 ? freetile::GemmPrecision::W8A16 : freetile::GemmPrecision::INT8;
+  d.activation_base = (w8a16 || K >= 512u) ? 0u : 256u;
+  d.output_base = w8a16 ? 2u * K : ((K >= 512u) ? K : 0u);
+  if (!w8a16 && is_santafe_batch(M, K, N)) {
+    d.activation_base = santafe_batch_rows_base(M, N);
+    d.output_base = 0u;
+  }
+  d.activation_receives = w8a16 ? 16u : K / 32u;
+  return d;
+}
+
+// M = 1 splits the output channels, for every K with a single-core stream. M > 1 splits the rows: one
+// for each core with K = N = 64, or a row batch.
+bool plan_santafe_split(uint32_t M, uint32_t K, uint32_t N, bool w8a16, uint32_t gemm_cores,
+                        freetile::GemmStreamPlan* plan) {
+  const bool channels = M == 1u && (w8a16 ? (is_santafe_w8a16_dim(K) && is_santafe_w8a16_dim(N))
+                                          : (K == 64u || K == 128u || K == 512u));
+  const bool batch = !w8a16 && is_malibu_row_batch(gemm_cores, M, K, N);
+  const bool rows = !w8a16 && M > 1u && M <= gemm_cores && K == 64u && N == 64u;
+  if (gemm_cores <= 1u || !(channels || rows || batch)) return false;
+  const freetile::GemmStreamDesc desc = santafe_stream_desc(M, K, N, w8a16);
+  freetile::GemmStreamOptions options;
+  options.num_cores = rows ? M : gemm_cores;
+  options.allow_unverified = true;
+  return freetile::plan_gemm_stream(freetile::santafe_a0_packet_profile(), desc, options, plan) &&
+         plan->tiles <= desc.activation_receives;
+}
+
+// `previous_op` is the TensorOp the MAC delta is based on. Sequence IDs are stamped by the caller.
+bool build_santafe_split(uint32_t M, uint32_t K, uint32_t N, bool w8a16, float scale,
+                         const freetile::GemmStreamPlan& plan, const Pkt& previous_op,
+                         SantafeSplit* split, std::string* err) {
+  const freetile::EdgeTpuPacketProfile& profile = freetile::santafe_a0_packet_profile();
+  const std::vector<uint8_t> raw = flits_to_bytes(previous_op);
+  freetile::TensorOpDesc previous;
+  freetile::GemmStreamDesc desc = santafe_stream_desc(M, K, N, w8a16);
+  desc.scale = scale;
+  desc.previous_tensor_op = &previous;
+  freetile::GemmStreamOptions options;
+  options.num_cores = plan.num_cores;
+  options.allow_unverified = true;
+  freetile::GemmStream stream;
+  if (!freetile::decode_gemm_packet(profile, raw.data(), raw.size(), &previous, err) ||
+      !freetile::build_gemm_stream(profile, desc, options, &stream, err)) {
+    return false;
+  }
+  split->cores = plan.num_cores;
+  split->tiles = plan.tiles;
+  split->row_blocks =
+      plan.blocks_per_core * (plan.split == freetile::GemmSplit::CHANNELS ? plan.num_cores : 1u);
+  for (const freetile::GemmPacket& pkt : stream.compute) split->compute.push_back(bytes_to_flits(pkt.bytes));
+  for (const freetile::GemmPacket& pkt : stream.infeed) split->infeed.push_back(bytes_to_flits(pkt.bytes));
+  return true;
+}
+
+// Decodes a packet of the single-core stream, lets `edit` change its descriptor and encodes it again.
+// Returns an empty packet if the result does not encode.
+template <typename Desc, typename Edit>
+Pkt edit_santafe_pkt(const Pkt& pkt, Edit edit) {
+  const freetile::EdgeTpuPacketProfile& profile = freetile::santafe_a0_packet_profile();
+  const std::vector<uint8_t> raw = flits_to_bytes(pkt);
+  std::vector<uint8_t> out;
+  Desc desc;
+  if (!freetile::decode_gemm_packet(profile, raw.data(), raw.size(), &desc)) return {};
+  edit(&desc);
+  return freetile::encode_gemm_packet(profile, desc, &out) ? bytes_to_flits(out) : Pkt{};
+}
+
+// 0x200 conversion of `rows` rows of 32 B. The row loop is the one of the Tensor G5 M > 1 streams.
+Pkt santafe_convert_rows(const Pkt& pkt, uint32_t rows) {
+  if (rows == 1u) return pkt;
+  return edit_santafe_pkt<freetile::TensorOpDesc>(pkt, [rows](freetile::TensorOpDesc* d) {
+    d->trips[0] = rows - 1u;
+    d->trips[1] = 1u;
+    for (freetile::Traversal* t : {&d->activation, &d->output}) {
+      t->loops[0] = {32, rows - 1u, true};
+      t->loops[1] = {16, 1u, true};
+      t->tail_mask = 2u;
+    }
+    for (freetile::Traversal* t : {&d->weight, &d->accumulator}) {
+      t->loops[0].trip = rows - 1u;
+      t->loops[1].trip = 1u;
+    }
+    d->produce_output.loop = 1u;
+    d->produce_weight.loop = 1u;
+    d->watchers[0].loop = 2u;
+    d->gemm_loop_depth = 1u;
+  });
+}
+
+// Activation stages for `rows` rows of `k` bytes, staged at `base`. Each 32 B or 64 B beat stays a ring
+// beat of its own.
+Pkt santafe_copy_rows(const Pkt& pkt, uint32_t rows, uint32_t k, uint32_t base, uint32_t k_tile) {
+  if (rows == 1u) return pkt;
+  return edit_santafe_pkt<freetile::NarrowCopyDesc>(pkt, [=](freetile::NarrowCopyDesc* d) {
+    d->source.base = base + 32u * k_tile;
+    d->source.loops[0] = {k, rows - 1u, true};
+    d->destination.loops[0] = {32, rows - 1u, true};
+  });
+}
+
+Pkt santafe_stage_rows(const Pkt& pkt, uint32_t rows, uint32_t k, uint32_t base) {
+  if (rows == 1u) return pkt;
+  return edit_santafe_pkt<freetile::RingReceiveDesc>(pkt, [=](freetile::RingReceiveDesc* d) {
+    d->destination.base = base;
+    d->destination.loops[0] = {64, rows * k / 64u - 1u, true};
+  });
+}
+
+Pkt santafe_infeed_rows(const Pkt& pkt, uint32_t rows, uint32_t k) {
+  if (rows == 1u) return pkt;
+  return edit_santafe_pkt<freetile::RingInfeedDesc>(pkt, [=](freetile::RingInfeedDesc* d) {
+    freetile::Traversal& t = d->shared_memory;
+    const uint32_t beats = rows * k / 64u;
+    const uint32_t last = beats % t.ring_size;
+    t.loops[0] = {1, t.ring_size - 1u, true};
+    t.loops[1] = {0, (beats + t.ring_size - 1u) / t.ring_size - 1u, false};
+    t.last_trip = (last != 0u) ? last - 1u : 0u;
+    t.last_loop = (last != 0u) ? 1u : 0u;
+    t.last_skip = (last != 0u) ? t.ring_size - last : 0u;
+  });
+}
+
+Pkt santafe_gather_rows(const Pkt& pkt, uint32_t rows, uint32_t k_tiles, uint32_t base) {
+  if (rows == 1u) return pkt;
+  return edit_santafe_pkt<freetile::RingReceiveDesc>(pkt, [=](freetile::RingReceiveDesc* d) {
+    d->destination.base = base;
+    d->destination.loops[0] = {32 * static_cast<int64_t>(k_tiles), rows - 1u, true};
+    d->destination.loops[1] = {32, k_tiles - 1u, true};
+    d->produce.loop = 1u;
+  });
+}
+
+Pkt santafe_broadcast_rows(const Pkt& pkt, uint32_t rows) {
+  if (rows == 1u) return pkt;
+  return edit_santafe_pkt<freetile::RingTransmitDesc>(pkt, [rows](freetile::RingTransmitDesc* d) {
+    d->source.loops[0] = {32, rows - 1u, true};
+  });
+}
+
+#else
+
+Pkt santafe_convert_rows(const Pkt& pkt, uint32_t) { return pkt; }
+Pkt santafe_copy_rows(const Pkt& pkt, uint32_t, uint32_t, uint32_t, uint32_t) { return pkt; }
+Pkt santafe_stage_rows(const Pkt& pkt, uint32_t, uint32_t, uint32_t) { return pkt; }
+Pkt santafe_infeed_rows(const Pkt& pkt, uint32_t, uint32_t) { return pkt; }
+Pkt santafe_gather_rows(const Pkt& pkt, uint32_t, uint32_t, uint32_t) { return pkt; }
+Pkt santafe_broadcast_rows(const Pkt& pkt, uint32_t) { return pkt; }
+
+#endif
+
+bool validate_santafe_gemm_desc(const freetpu_gemm_desc_t& d, bool has_split, std::string* err) {
+  if (!has_split && !is_santafe_i8_shape(d.m_dim, d.k_dim, d.n_dim)) {
     if (err) {
       *err = "santafe_a0 INT8 GEMM currently supports M=1 with (K,N) in {(64,64), (128,128), (512,512)}";
     }
@@ -4647,6 +4848,14 @@ Pkt pkt_900_bar_all_sf(uint64_t hi5 = 0x000EC000ULL) {
   };
 }
 
+// Waits for the notifying 0x680 packets of the tiles in `mask`.
+Pkt pkt_900_tiles_sf(uint64_t mask) {
+  return {
+      {(mask << 32) | 0x900ULL, (mask << 60) | 0x800000000ULL},
+      {mask >> 4, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0x80008000ULL},
+  };
+}
+
 std::vector<uint8_t> santafe_chunk0() {
   static constexpr Flit kChunk0[22] = {
       {0x000000000000F680ULL, 0x0040030000000100ULL},
@@ -4675,23 +4884,37 @@ std::vector<uint8_t> santafe_chunk0() {
   return flits_to_bytes(Pkt(std::begin(kChunk0), std::end(kChunk0)));
 }
 
-std::vector<uint8_t> santafe_chunk1(uint32_t in_bytes) {
+std::vector<uint8_t> santafe_chunk1(uint32_t in_bytes, uint32_t m = 1u) {
+  const uint64_t sync_m = 0xE000210000000020ULL | (static_cast<uint64_t>(4u * m) << 52);
   if (in_bytes <= 64u) {
     return flits_to_bytes({
         {0x000000007FFFF680ULL, 0x0FFFFF8000003F00ULL},
         {0ULL, 0ULL},
         {0x0000400100008940ULL, 0ULL},
-        {0x0420000000000000ULL, 0xE040210000000020ULL},
+        {0x0420000000000000ULL, sync_m},
         {0x0000004000003FFFULL, 0ULL},
     });
   }
+#if defined(FREETPU_WITH_FREETILE) && FREETPU_WITH_FREETILE
+  if (in_bytes > freetile::kPopInputActivationRingBytes) {
+    // The stream wraps in the ring, like the parameter streams.
+    freetile::PopInputDesc pop;
+    pop.seq = 8u;
+    pop.bytes = in_bytes;
+    std::vector<uint8_t> out = flits_to_bytes({{0x000000007FFFF680ULL, 0x0FFFFF8000003F00ULL}, {0ULL, 0ULL}});
+    std::vector<uint8_t> pkt;
+    if (!freetile::encode_pop_input(freetile::santafe_a0_packet_profile(), pop, &pkt)) return {};
+    out.insert(out.end(), pkt.begin(), pkt.end());
+    return out;
+  }
+#endif
   const uint64_t c_in = static_cast<uint64_t>((in_bytes / 64u - 1u) * 8u);
   const uint64_t top_in = (0x7F9ULL - c_in) & 0x7FFULL;
   return flits_to_bytes({
       {0x000000007FFFF680ULL, 0x0FFFFF8000003F00ULL},
       {0ULL, 0ULL},
       {0xF000400100008940ULL, 0x8003F010007E020FULL},
-      {0x042000FC04001F80ULL, 0xE040210000000020ULL | (top_in << 24) | (c_in << 8)},
+      {0x042000FC04001F80ULL, sync_m | (top_in << 24) | (c_in << 8)},
       {0x0000004000003FFFULL, 0ULL},
   });
 }
@@ -4711,7 +4934,8 @@ std::vector<uint8_t> santafe_a40_chunk(uint32_t pid, uint32_t total_bytes, uint3
   return flits_to_bytes(ps.flits);
 }
 
-void santafe_emit_c5_dma(PacketStream* ps, uint32_t ext2_bytes, uint32_t n_groups, bool w8a16_mode) {
+void santafe_emit_c5_dma(PacketStream* ps, uint32_t ext2_bytes, uint32_t n_groups, bool w8a16_mode,
+                         const SantafeSplit& split) {
   const uint32_t grp_bytes = ext2_bytes / n_groups;
   const uint32_t rem_128k = ext2_bytes % 0x20000u;
   const uint64_t d1_e = (rem_128k != 0u)
@@ -4748,7 +4972,8 @@ void santafe_emit_c5_dma(PacketStream* ps, uint32_t ext2_bytes, uint32_t n_group
             ((static_cast<uint64_t>(rem_g / 64u) - 1ULL) << 12);
   }
   const uint64_t f3h_base = w8a16_mode ? 0x0404000000008000ULL : 0x8000ULL;
-  for (uint32_t g = 0u; g < n_groups; ++g) {
+  for (const Pkt& pkt : split.infeed) ps->emit(pkt);
+  for (uint32_t g = 0u; split.infeed.empty() && g < n_groups; ++g) {
     const uint32_t byte_off = g * grp_bytes;
     const uint64_t sram_off16 = static_cast<uint64_t>((byte_off % 0x40000u) / 16u);
     const uint64_t abs64 = static_cast<uint64_t>(byte_off / 64u);
@@ -4777,9 +5002,37 @@ void santafe_emit_c5_dma(PacketStream* ps, uint32_t ext2_bytes, uint32_t n_group
   ps->emit(pkt_900_bar_all_sf(0x000EC000ULL));
 }
 
+// One burst for each 32-channel block of the output, or for each tile with FP32 output, whose bursts
+// are whole 64 B rows. A row batch sends many rows of a tile at once, see kMalibuBatchMaxRows.
+std::vector<SantafeDrain> santafe_drains(uint32_t M, uint32_t N, bool w8a16, uint32_t sram_base,
+                                         const SantafeSplit& split, bool batch = false) {
+  if (batch) {
+    std::vector<SantafeDrain> tiles;
+    const uint32_t row_bytes = N / 16u;
+    for (uint32_t m = 0u; m < M; m += malibu_burst_rows(N)) {
+      const uint32_t rows = std::min(malibu_burst_rows(N), M - m);
+      for (uint32_t t = 0u; t < 16u; ++t) tiles.push_back({t, sram_base + m * row_bytes, rows * row_bytes});
+    }
+    return tiles;
+  }
+  const uint32_t block_bytes = w8a16 ? 128u : 32u;
+  const uint32_t tile_blocks = (split.tiles != 0u) ? split.row_blocks : (w8a16 ? N / 512u : 1u);
+  std::vector<SantafeDrain> drains;
+  for (uint32_t m = 0u; m < M; ++m) {
+    for (uint32_t b = 0u; b < N / 32u;) {
+      const uint32_t in_tile = b % tile_blocks;
+      const uint32_t n = w8a16 ? std::min(tile_blocks, N / 32u - b) : 1u;
+      drains.push_back({b / tile_blocks, sram_base + (m * tile_blocks + in_tile) * block_bytes,
+                        n * block_bytes});
+      b += n;
+    }
+  }
+  return drains;
+}
+
 std::vector<uint8_t> santafe_build_c6(uint32_t c6_pid0, uint32_t out_bytes,
-                                      uint32_t n_groups, uint32_t tok_base,
-                                      uint64_t b_enc_out, uint64_t sram_base) {
+                                      const std::vector<SantafeDrain>& drains, uint32_t tok_base) {
+  const uint32_t n_groups = static_cast<uint32_t>(drains.size());
   PacketStream ps(c6_pid0);
   const uint64_t dma_out = static_cast<uint64_t>(out_bytes - 1u) * 8ULL;
   ps.emit({
@@ -4796,7 +5049,9 @@ std::vector<uint8_t> santafe_build_c6(uint32_t c6_pid0, uint32_t out_bytes,
   });
   const uint32_t n64_out = (out_bytes + 63u) / 64u;
   const uint64_t f0l_9c0 = ((n64_out == 1u) ? 0x0004000000000000ULL : 0ULL) | 0x9C0ULL;
-  const uint64_t f2l_9c0 = 0x3FFC000000000000ULL | ((n64_out > 1u) ? (1ULL << 45) : 0ULL);
+  const uint64_t f2l_9c0 = (static_cast<uint64_t>(std::min(out_bytes, 64u) - 1u) << 56) |
+                           (static_cast<uint64_t>((out_bytes - 1u) % 64u) << 50) |
+                           ((n64_out > 1u) ? (1ULL << 45) : 0ULL);
   ps.emit({
       {f0l_9c0, static_cast<uint64_t>(n64_out - 1u) * 0x20ULL},
       {0ULL, 0ULL},
@@ -4804,12 +5059,31 @@ std::vector<uint8_t> santafe_build_c6(uint32_t c6_pid0, uint32_t out_bytes,
       {((static_cast<uint64_t>(out_bytes) / 2ULL) << 16) | 0x4100ULL, 0ULL},
   });
   const uint64_t f4l_out = 0x0000000100000000ULL | (0x80ULL * static_cast<uint64_t>(n_groups));
+  // Bursts wait for the scalar fences of the bursts before them. Two can wait on a tile. A third holds
+  // up every packet behind it, so the scalar core may never reach the fences and the program hangs.
+  constexpr uint32_t kMaxUnfencedDrains = 2u;
+  std::array<uint32_t, 16> unfenced{};
+  uint32_t fenced = 0u;
+  const auto fence_next_drain = [&]() {
+    ps.emit({
+        {0x0000000000000900ULL, 0ULL},
+        {0ULL, 0ULL},
+        {(1ULL + 2ULL * static_cast<uint64_t>(fenced)) << 13, 0ULL},
+        {0ULL, 0ULL},
+        {0ULL, 0ULL},
+        {0x0800000000000000ULL, 0x00100000ULL},
+    });
+    --unfenced[drains[fenced++].tile];
+  };
   for (uint32_t g = 0u; g < n_groups; ++g) {
+    while (unfenced[drains[g].tile] == kMaxUnfencedDrains) fence_next_drain();
+    ++unfenced[drains[g].tile];
     const uint64_t tok = static_cast<uint64_t>(tok_base + g);
     const uint64_t ch_hi = ((4ULL * tok + 1ULL) << 12) | 0x44CULL;
+    const uint64_t b_enc_out = static_cast<uint64_t>(drains[g].bytes - 1u) * 2ULL;
     ps.emit({
-        {(static_cast<uint64_t>(1u << g) << 12) | 0x400ULL,
-         0x0000000200000000ULL | (sram_base << 13)},
+        {(static_cast<uint64_t>(1u << drains[g].tile) << 12) | 0x400ULL,
+         0x0000000200000000ULL | (static_cast<uint64_t>(drains[g].sram) << 13)},
         {0ULL, 0ULL},
         {0ULL, 0ULL},
         {b_enc_out << 52, (ch_hi << 32) | (b_enc_out << 8)},
@@ -4819,16 +5093,7 @@ std::vector<uint8_t> santafe_build_c6(uint32_t c6_pid0, uint32_t out_bytes,
         {0ULL, 0x0010000040000000ULL},
     });
   }
-  for (uint32_t k = 0u; k < n_groups; ++k) {
-    ps.emit({
-        {0x0000000000000900ULL, 0ULL},
-        {0ULL, 0ULL},
-        {(1ULL + 2ULL * static_cast<uint64_t>(k)) << 13, 0ULL},
-        {0ULL, 0ULL},
-        {0ULL, 0ULL},
-        {0x0800000000000000ULL, 0x00100000ULL},
-    });
-  }
+  while (fenced < n_groups) fence_next_drain();
   ps.emit(pkt_680_3f9_sf());
   ps.emit({
       {0x0200FFFF00000900ULL, 0ULL},
@@ -4850,10 +5115,10 @@ std::vector<uint8_t> santafe_build_c6(uint32_t c6_pid0, uint32_t out_bytes,
   return flits_to_bytes(ps.flits);
 }
 
-Pkt build_op5c0_sf_i8(bool zero_f0) {
+Pkt build_op5c0_sf_i8(uint32_t scratch) {
   return {
       {0x000FFFF5C0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
-      {zero_f0 ? 0x0200000000000000ULL : 0x0200010000000000ULL, 0x001FFFC40000F000ULL},
+      {0x0200000000000000ULL | (static_cast<uint64_t>(scratch) << 35), 0x001FFFC40000F000ULL},
       {0xFF1000003FFF8800ULL, 0x0000FFFE2000007FULL},
       {0x10ULL, 0xC000006000060000ULL},
       {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
@@ -4862,9 +5127,9 @@ Pkt build_op5c0_sf_i8(bool zero_f0) {
   };
 }
 
-Pkt build_op4c0_sf_i8(bool zero_f0) {
+Pkt build_op4c0_sf_i8(uint32_t scratch) {
   return {
-      {0x000FFFF4C0ULL, zero_f0 ? 0x200000000ULL : 0x200040000ULL},
+      {0x000FFFF4C0ULL, 0x200000000ULL | (static_cast<uint64_t>(scratch) << 13)},
       {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
       {0x000000FC000FC000ULL, 4ULL}, {0ULL, 0ULL},
       {0x000024533F7E0000ULL, 0x80000000ULL},
@@ -4873,8 +5138,7 @@ Pkt build_op4c0_sf_i8(bool zero_f0) {
   };
 }
 
-Pkt build_op640_sf_i8(uint32_t N, float scale, bool is_c3, bool has_bias) {
-  const uint32_t n_mask = (1u << ((N + 31u) / 32u)) - 1u;
+Pkt build_op640_sf_i8(uint32_t mask, float scale, bool is_c3, bool has_bias) {
   const uint32_t inv_s = fp32_bits_f(1.0f / scale);
   std::array<uint8_t, 13u * 16u> raw{};
   auto put_flit = [&](size_t idx, uint64_t a, uint64_t b) {
@@ -4883,7 +5147,7 @@ Pkt build_op640_sf_i8(uint32_t N, float scale, bool is_c3, bool has_bias) {
   };
   const uint64_t f0h = 0x0000043000000000ULL |
       ((is_c3 && !has_bias) ? 0x0000800000000000ULL : 0ULL);
-  put_flit(0u, (static_cast<uint64_t>(n_mask) << 12) | 0x640ULL, f0h);
+  put_flit(0u, (static_cast<uint64_t>(mask) << 12) | 0x640ULL, f0h);
   put_flit(11u, 0x000007F8000007F8ULL, 0x000007F8000007F8ULL);
   put_flit(12u, 0x1F8017F8000007F8ULL, 0ULL);
   for (uint32_t l = 0u; l < 8u; ++l) {
@@ -4990,65 +5254,72 @@ void santafe_pack_mac_loops(CsrBank& bank, uint32_t k_unit, uint32_t k_passes,
   pack_stream_b(bank, 0x800u, sb_arr);
 }
 
+// M > 1 only with a multi-core split, which spreads the rows over the cores.
 freetpu_status_t synthesize_santafe_i8_parts(const freetpu_gemm_desc_t& desc,
                                              bool include_bias,
-                                             GemmSynthResult* out) {
+                                             uint32_t gemm_cores,
+                                             GemmSynthResult* out,
+                                             std::string* err) {
+  const uint32_t M = desc.m_dim;
   const uint32_t K = desc.k_dim;
   const uint32_t N = desc.n_dim;
-  const uint32_t n_groups = (N + 31u) / 32u;
-  const uint32_t n_mask = (1u << n_groups) - 1u;
   const uint32_t k_tiles = K / 32u;
   const uint32_t k_mask = (1u << k_tiles) - 1u;
-  const uint32_t sw_unit = (K >= 512u) ? (K / 128u) : 0u;
+  const bool batch = is_santafe_batch(M, K, N);
+  // K = 512 with one row converts in place, after the activations. Everything else converts at 0.
+  const bool in_place = K >= 512u && !batch;
+  const uint32_t sw_unit = in_place ? (K / 128u) : 0u;
+  const uint32_t rows_base = batch ? santafe_batch_rows_base(M, N) : 256u;
   const uint32_t ext2_bytes = static_cast<uint32_t>(out->ext2_params.size());
 
   out->chunks[0] = santafe_chunk0();
-  out->chunks[1] = santafe_chunk1(K);
-  out->chunks[2] = santafe_a40_chunk(9u, K, 1u);
+  out->chunks[1] = santafe_chunk1(M * K, M);
+  out->chunks[2] = santafe_a40_chunk(9u, M * K, 1u);
 
   PacketStream ps(10u);
-  const uint64_t f0h_3c0_a = (K == 64u) ? 0x4000080000ULL : ((K == 128u) ? 0x200080000ULL : 0x200000000ULL);
-  const uint64_t f0h_3c0_b = (K == 64u) ? 0x40000C0000ULL : ((K == 128u) ? 0x2000C0000ULL : 0x200040000ULL);
-  const uint64_t f2l_3c0 = (K == 64u) ? 0x20ULL : 0x40200ULL;
-  const uint64_t f2h_3c0 = 0x0000007C0007C000ULL | ((K == 512u) ? 0x8000000000000000ULL : 0ULL);
-  const uint64_t f5l_3c0 = (K == 64u) ? 0x00014E000000F800ULL : 0x00014E030000F800ULL;
-  for (uint32_t p = 0u; p < 2u; ++p) {
-    const uint64_t m3 = (p == 0u) ? (k_mask & 0x5555u) : (k_mask & 0xAAAAu);
-    const uint64_t h3 = (p == 0u) ? f0h_3c0_a : f0h_3c0_b;
-    ps.emit({
+  const bool staged = K == 64u || batch;
+  const uint64_t f0h_3c0_a = staged ? 0x4000080000ULL : ((K == 128u) ? 0x200080000ULL : 0x200000000ULL);
+  const uint64_t f0h_3c0_b = staged ? 0x40000C0000ULL : ((K == 128u) ? 0x2000C0000ULL : 0x200040000ULL);
+  const uint64_t f2l_3c0 = staged ? 0x20ULL : 0x40200ULL;
+  const uint64_t f2h_3c0 = 0x0000007C0007C000ULL | ((K == 512u && !batch) ? 0x8000000000000000ULL : 0ULL);
+  const uint64_t f5l_3c0 = staged ? 0x00014E000000F800ULL : 0x00014E030000F800ULL;
+  // Each K tile copies its own 32 B column out of the staged rows.
+  for (uint32_t p = 0u; p < (batch ? k_tiles : 2u); ++p) {
+    const uint64_t m3 = batch ? (1u << p) : (k_mask & ((p == 0u) ? 0x5555u : 0xAAAAu));
+    const uint64_t h3 = (p == 0u || batch) ? f0h_3c0_a : f0h_3c0_b;
+    ps.emit(santafe_copy_rows({
         {(m3 << 12) | 0x3C0ULL, h3}, {0ULL, 0ULL}, {f2l_3c0, f2h_3c0}, {0x8000ULL, 0ULL},
         {0x0000400000000000ULL, 0x0F80000000000000ULL}, {f5l_3c0, 0x0000000400000200ULL},
         {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
         {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
         {0ULL, 0ULL}, {1ULL, 0ULL},
-    });
+    }, M, K, rows_base, p));
   }
 
-  if (K == 64u) {
+  const uint64_t km = static_cast<uint64_t>(k_mask);
+  if (staged) {
     ps.emit(pkt_680(0x000Fu, 0x0040030000000100ULL, 0x421000000ULL));
     ps.emit(pkt_680(0x00F0u, 0x0040030000000100ULL, 0x441000000ULL));
     ps.emit(pkt_680(0x0F00u, 0x0040030000000100ULL, 0x481000000ULL));
     ps.emit(pkt_680(0xF000u, 0x0040030000000100ULL, 0x501000000ULL));
     ps.emit(pkt_900_bar_all_sf(0x80008000ULL));
-    ps.emit(pkt_680(3u, 0x0040030000000100ULL, 0x621000000ULL));
-    ps.emit({
-        {0x000300000900ULL, 0x3000000800000000ULL},
-        {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0x80008000ULL},
-    });
-    ps.emit({
-        {0x0000000000003440ULL, 0x200080000ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
+    ps.emit(pkt_680(k_mask, 0x0040030000000100ULL, 0x621000000ULL));
+    ps.emit(pkt_900_tiles_sf(km));
+    ps.emit(santafe_stage_rows({
+        {(km << 12) | 0x440ULL, 0x200080000ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
         {0x07E0000000000000ULL, 0x00000000C0007E00ULL},
         {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
         {0ULL, 0x80000000ULL}, {0x0002000000000000ULL, 0ULL},
-    });
+    }, M, K, rows_base));
     ps.emit({
         {0x900ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
         {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0x4000ULL},
     });
-    ps.emit({
+    ps.emit(santafe_infeed_rows({
         {0x0000800100000980ULL, 0ULL}, {0x0840000000000000ULL, 0x40ULL},
-        {0x10FFF18000000000ULL, 0x0400000200000100ULL}, {0x0040000000000000ULL, 0x700000ULL},
-    });
+        {0x10FFF18000000000ULL, 0x0400000200000100ULL},
+        {0x0040000000000000ULL, (km << 21) | 0x100000ULL},
+    }, M, K));
   } else {
     const uint32_t n_pre_grp = k_tiles / 4u;
     for (uint32_t grp = 0u; grp < n_pre_grp; ++grp) {
@@ -5085,26 +5356,25 @@ freetpu_status_t synthesize_santafe_i8_parts(const freetpu_gemm_desc_t& desc,
 
   ps.emit(pkt_680_3f9_sf());
   ps.emit(pkt_680_3f9_sf());
-  ps.emit(build_op5c0_sf_i8(K >= 512u));
-  ps.emit(build_op4c0_sf_i8(K >= 512u));
+  // The conversion scratch follows the data it must not touch.
+  const uint32_t scratch_in = in_place ? 0u : 32u * M;
+  ps.emit(build_op5c0_sf_i8(scratch_in));
+  ps.emit(build_op4c0_sf_i8(scratch_in));
   ps.emit(pkt_680(0xFFFFu, 0x0FC0008000003F20ULL, 0ULL, 7ULL));
-  ps.emit(build_op640_sf_i8(N, desc.s_in, true, include_bias));
-  const Pkt hdr3 = build_hdr_sf_i8(n_mask, sw_unit, desc.s_in,
-                                   127.0f * desc.s_in, -128.0f * desc.s_in);
+  ps.emit(build_op640_sf_i8(k_mask, desc.s_in, true, include_bias));
+  const Pkt hdr3 = santafe_convert_rows(
+      build_hdr_sf_i8(k_mask, sw_unit, desc.s_in, 127.0f * desc.s_in, -128.0f * desc.s_in), M);
   ps.emit(hdr3);
   const CsrBank63 h3_csrs = unpack_hdr63_sf(hdr3);
 
   ps.emit(pkt_680_3f9_sf());
   ps.emit(pkt_680_3f9_sf());
   if (K == 64u) {
-    const uint64_t km = static_cast<uint64_t>(k_mask);
     ps.emit(pkt_680(k_mask, 0x0040030000000100ULL, 0x421000000ULL));
-    ps.emit({{(km << 32) | 0x900ULL, (km << 60) | 0x800000000ULL},
-             {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0x80008000ULL}});
+    ps.emit(pkt_900_tiles_sf(km));
     ps.emit(pkt_680(k_mask, 0x0040030000000100ULL, 0x621000000ULL));
-    ps.emit({{(km << 32) | 0x900ULL, (km << 60) | 0x800000000ULL},
-             {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0x80008000ULL}});
-  } else if (K == 128u) {
+    ps.emit(pkt_900_tiles_sf(km));
+  } else if (K == 128u || batch) {
     static constexpr uint64_t kSyncVals[4] = {
         0x421000000ULL, 0x441000000ULL, 0x481000000ULL, 0x501000000ULL};
     for (uint32_t gi = 0u; gi < 4u; ++gi) {
@@ -5112,9 +5382,7 @@ freetpu_status_t synthesize_santafe_i8_parts(const freetpu_gemm_desc_t& desc,
     }
     ps.emit(pkt_900_bar_all_sf(0x80008000ULL));
     ps.emit(pkt_680(k_mask, 0x0040030000000100ULL, 0x621000000ULL));
-    const uint64_t km = static_cast<uint64_t>(k_mask);
-    ps.emit({{(km << 32) | 0x900ULL, (km << 60) | 0x800000000ULL},
-             {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0x80008000ULL}});
+    ps.emit(pkt_900_tiles_sf(km));
   }
 
   const uint32_t ym1 = k_tiles - 1u;
@@ -5123,28 +5391,44 @@ freetpu_status_t synthesize_santafe_i8_parts(const freetpu_gemm_desc_t& desc,
   const uint64_t f1l_bc = (mask_s(-0x100LL * static_cast<int64_t>(ym1), 16u) << 48) |
                           ((0x80000000ULL - 0x8000ULL * ym1) & 0xFFFFFFFFULL);
   const uint64_t f1h_bc = (static_cast<uint64_t>(0x20000u - 2u * ym1) << 32) | 0xFFULL;
-  ps.emit({
+  ps.emit(santafe_gather_rows({
       {(static_cast<uint64_t>(k_mask) << 12) | 0x440ULL, f0h_bc},
       {f1l_bc, f1h_bc},
       {0x20ULL, 0ULL},
       {0x03E0000000000000ULL, 0x0000000040003E00ULL},
       {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL},
       {0ULL, 0x80000000ULL}, {0x0002000000000000ULL, 0ULL},
-  });
+  }, M, k_tiles, rows_base));
 
   const uint64_t sram_base = static_cast<uint64_t>(sw_unit) * 128ULL;
-  const uint64_t f4l_bc = 0x100000000ULL | (0x80ULL * static_cast<uint64_t>(n_groups));
+  const uint64_t f4l_bc = 0x100000000ULL | (0x80ULL * static_cast<uint64_t>(k_tiles));
   const uint64_t f7h_bc = ((1ULL << (k_tiles + 1u)) - 1ULL) << 35;
   for (uint32_t kt = 0u; kt < k_tiles; ++kt) {
     const uint64_t ch_hi = ((4ULL * kt + 1ULL) << 12) | 0x44CULL;
-    ps.emit({
+    ps.emit(santafe_broadcast_rows({
         {(static_cast<uint64_t>(1u << kt) << 12) | 0x400ULL, 0x200000000ULL | (sram_base << 13)},
         {0ULL, 0ULL}, {0ULL, 0ULL},
         {0x03E0000000000000ULL, (ch_hi << 32) | 0x3E00ULL},
         {f4l_bc, 0ULL}, {0ULL, 0ULL}, {0ULL, 0ULL}, {0ULL, f7h_bc},
-    });
+    }, M));
   }
   ps.emit(pkt_680_3c0_sf(0ULL));
+
+  SantafeSplit split;
+#if defined(FREETPU_WITH_FREETILE) && FREETPU_WITH_FREETILE
+  freetile::GemmStreamPlan plan;
+  if (!include_bias && plan_santafe_split(M, K, N, false, gemm_cores, &plan) &&
+      !build_santafe_split(M, K, N, false, desc.s_in * desc.s_w / desc.s_out, plan, hdr3, &split, err)) {
+    return FREETPU_ERR_UNSUPPORTED;
+  }
+#else
+  (void)gemm_cores;
+  (void)err;
+#endif
+  const bool single_core = split.compute.empty();
+  const uint32_t n_groups = single_core ? (N + 31u) / 32u : split.tiles;
+  const uint32_t n_mask = (1u << n_groups) - 1u;
+  for (const Pkt& pkt : split.compute) ps.emit(pkt);
 
   const uint32_t k_unit = K / 4u;
   const uint32_t k_passes = (k_unit + 11u) / 12u;
@@ -5157,7 +5441,7 @@ freetpu_status_t synthesize_santafe_i8_parts(const freetpu_gemm_desc_t& desc,
       : 0x6220ULL;
   const uint64_t p440_f2h = include_bias ? 0x0320000000031400ULL : 0ULL;
   const uint64_t p440_f3l = include_bias ? 0x0FE2000FE0000200ULL : 0x0FE2000000000000ULL;
-  for (uint32_t g = 0u; g < n_groups; ++g) {
+  for (uint32_t g = 0u; single_core && g < n_groups; ++g) {
     ps.emit({
         {(static_cast<uint64_t>(1u << g) << 12) | 0x440ULL, 0x02C0000200000000ULL},
         {f1l_p, 0x0001FFFF500000FFULL},
@@ -5168,6 +5452,10 @@ freetpu_status_t synthesize_santafe_i8_parts(const freetpu_gemm_desc_t& desc,
     });
   }
 
+  // Receives each tile counts before its first weight pass (with the bias row) is in wide memory:
+  // one per K tile for the broadcast activations, plus the pass. The bias move must not start
+  // earlier than the MAC, or it reads the bias row of the previous call.
+  const uint64_t tok_wait = static_cast<uint64_t>(k_tiles) + 1ULL;
   if (include_bias) {
     ps.emit({
         {(static_cast<uint64_t>(n_mask) << 12) | 0x500ULL, 0x80030000ULL},
@@ -5175,7 +5463,8 @@ freetpu_status_t synthesize_santafe_i8_parts(const freetpu_gemm_desc_t& desc,
         {0x0020000000000000ULL, 0x00000A0001800010ULL},
         {0xFFE80001FFFF4000ULL, 0xA00007FFFD00003FULL},
         {0x0000220C0000FFFFULL, 0ULL},
-        {0x9394000000000000ULL, 0xA802000000000000ULL | (static_cast<uint64_t>(k_passes) << 24) | 1ULL},
+        {0x1394000000000000ULL | ((tok_wait & 1ULL) << 63),
+         0xA802000000000000ULL | (static_cast<uint64_t>(k_passes) << 24) | (tok_wait >> 1)},
         {0x0022000001FFFFFFULL, 0ULL},
         {0ULL, 0ULL}, {0ULL, 0ULL},
         {0x4240000000000000ULL, 0ULL},
@@ -5216,7 +5505,7 @@ freetpu_status_t synthesize_santafe_i8_parts(const freetpu_gemm_desc_t& desc,
   tgt[0x3B] = 11u << 12;
   tgt[0x3C] = (k_passes - 1u) << 12;
   tgt[0x45] = 0xE00063u;
-  tgt[0x46] = ((k_tiles + 1u) << 4) | 0x2u;
+  tgt[0x46] = (static_cast<uint32_t>(tok_wait) << 4) | 0x2u;
   tgt[0x47] = 0x10u;
   tgt[0x48] = include_bias ? 0x2AC10u : 0x10u;
   if (include_bias) {
@@ -5248,40 +5537,54 @@ freetpu_status_t synthesize_santafe_i8_parts(const freetpu_gemm_desc_t& desc,
   for (uint32_t r = 0u; r < 0x63u; ++r) {
     if (tgt[r] != h3_csrs[r]) diff0.push_back({r, tgt[r]});
   }
-  ps.emit(pack_csr_packet(0x040u, n_mask, diff0, false));
+  if (single_core) ps.emit(pack_csr_packet(0x040u, n_mask, diff0, false));
   out->chunks[3] = flits_to_bytes(ps.flits);
 
   const uint32_t c4_pid = 10u + ps.n_pkts;
   out->chunks[4] = santafe_a40_chunk(c4_pid, ext2_bytes, 2u);
 
+  // Every tile converts as many 32 B output rows as a full one holds.
+  const uint32_t out_rows = M * split.row_blocks;
+  const uint32_t scratch_out = in_place ? 0u : 32u * out_rows;
   PacketStream ps5(c4_pid + 1u);
-  santafe_emit_c5_dma(&ps5, ext2_bytes, n_groups, false);
+  santafe_emit_c5_dma(&ps5, ext2_bytes, n_groups, false, split);
   ps5.emit(pkt_680_3f9_sf());
-  ps5.emit(build_op5c0_sf_i8(K >= 512u));
-  ps5.emit(build_op4c0_sf_i8(K >= 512u));
+  ps5.emit(build_op5c0_sf_i8(scratch_out));
+  ps5.emit(build_op4c0_sf_i8(scratch_out));
   ps5.emit(pkt_680(0xFFFFu, 0x0FC0008000003F20ULL, 0ULL, 7ULL));
-  ps5.emit(build_op640_sf_i8(N, desc.s_out, false, include_bias));
-  ps5.emit(build_hdr_sf_i8(n_mask, sw_unit, desc.s_out,
-                           127.0f * desc.s_out, -128.0f * desc.s_out));
+  ps5.emit(build_op640_sf_i8(n_mask, desc.s_out, false, include_bias));
+  ps5.emit(santafe_convert_rows(
+      build_hdr_sf_i8(n_mask, sw_unit, desc.s_out, 127.0f * desc.s_out, -128.0f * desc.s_out), out_rows));
   ps5.emit(pkt_680_3f9_sf());
   ps5.emit(pkt_680_3c0_sf(0x01000000ULL));
   ps5.emit(pkt_900_bar_all_sf(0x000EC000ULL));
   out->chunks[5] = flits_to_bytes(ps5.flits);
 
   out->chunks[6] = santafe_build_c6(
-      c4_pid + 1u + ps5.n_pkts, N, n_groups, k_tiles, 0x3EULL, sram_base);
-  out->ext0_dive = build_dive_ext0_clean(out->chunks, 1u, K, N);
-  out->exec_field_14 = (K == 64u) ? 5376u : ((K == 128u) ? 6400u : 9024u);
-  out->dive_scratch_size = 192512u;
+      c4_pid + 1u + ps5.n_pkts, M * N,
+      santafe_drains(M, N, false, static_cast<uint32_t>(sram_base), split, batch), k_tiles);
+  if (!ps.complete || !ps5.complete) {
+    if (err) *err = "santafe_a0 multi-core stream has a field out of range";
+    return FREETPU_ERR_UNSUPPORTED;
+  }
+  out->ext0_dive = build_dive_ext0_clean(out->chunks, M, K, N);
+  out->split_cores = split.cores;
+  // Narrow memory reserved on the 16 tiles, up to the end of the activations or of the outputs.
+  out->exec_field_14 = in_place ? 16u * (K + 32u * out_rows) + 320u : 16u * (rows_base + M * K) + 256u;
+  out->dive_scratch_size = compute_dive_scratch_size(M, N);
+  if (!single_core) {
+    out->dive_scratch_size =
+        std::max(out->dive_scratch_size, compute_dive_scratch_for_module(out->ext0_dive.size()));
+  }
   return FREETPU_OK;
 }
 
 freetpu_status_t synthesize_santafe_w8a16_pt_1x_parts(uint32_t K, uint32_t N, float pt_scale,
-                                                      GemmSynthResult* out) {
+                                                      uint32_t gemm_cores, GemmSynthResult* out,
+                                                      std::string* err) {
   const uint32_t k_iters = K / 512u;
   const uint32_t n_iters = N / 512u;
   const uint32_t k_per_core = 32u * k_iters;
-  const uint32_t n_per_core = 32u * n_iters;
   const uint32_t sw_unit = (2u * K) / 128u;
   const uint32_t sram_base = sw_unit * 128u;
   const uint32_t ext2_bytes = K * N;
@@ -5399,6 +5702,20 @@ freetpu_status_t synthesize_santafe_w8a16_pt_1x_parts(uint32_t K, uint32_t N, fl
   }
   ps.emit(pkt_680_3c0_sf(0ULL));
 
+  SantafeSplit split;
+#if defined(FREETPU_WITH_FREETILE) && FREETPU_WITH_FREETILE
+  freetile::GemmStreamPlan plan;
+  if (plan_santafe_split(1u, K, N, true, gemm_cores, &plan) &&
+      !build_santafe_split(1u, K, N, true, pt_scale, plan, p240, &split, err)) {
+    return FREETPU_ERR_UNSUPPORTED;
+  }
+#else
+  (void)gemm_cores;
+  (void)err;
+#endif
+  const bool single_core = split.compute.empty();
+  for (const Pkt& pkt : split.compute) ps.emit(pkt);
+
   const uint32_t k_unit = K / 2u;
   const uint32_t k_passes = (k_unit + 11u) / 12u;
   const uint32_t k_rem12 = k_unit % 12u;
@@ -5409,7 +5726,7 @@ freetpu_status_t synthesize_santafe_w8a16_pt_1x_parts(uint32_t K, uint32_t N, fl
       ? ((static_cast<uint64_t>((12u - k_rem12) * 0x40u + 0x10u) << 48) |
          (static_cast<uint64_t>(k_rem12 - 1u) << 32) | 0x6220ULL)
       : 0x6220ULL;
-  for (uint32_t g = 0u; g < 16u; ++g) {
+  for (uint32_t g = 0u; single_core && g < 16u; ++g) {
     ps.emit({
         {(static_cast<uint64_t>(1u << g) << 12) | 0x440ULL, 0x02C0000200000000ULL},
         {f1l_p, f1h_p},
@@ -5471,24 +5788,30 @@ freetpu_status_t synthesize_santafe_w8a16_pt_1x_parts(uint32_t K, uint32_t N, fl
   for (uint32_t reg = 0u; reg < 0x62u; ++reg) {
     if (tgt[reg] != h3_csrs[reg]) diff0.push_back({reg, tgt[reg]});
   }
-  ps.emit(pack_csr_packet(0x040u, 0xFFFFu, diff0, false));
+  if (single_core) ps.emit(pack_csr_packet(0x040u, 0xFFFFu, diff0, false));
   out->chunks[3] = flits_to_bytes(ps.flits);
 
   const uint32_t c4_pid = 10u + ps.n_pkts;
   out->chunks[4] = santafe_a40_chunk(c4_pid, ext2_bytes, 2u);
 
   PacketStream ps5(c4_pid + 1u);
-  santafe_emit_c5_dma(&ps5, ext2_bytes, 16u, true);
+  santafe_emit_c5_dma(&ps5, ext2_bytes, 16u, true, split);
   ps5.emit(pkt_680_3c0_sf(0x01000000ULL));
   ps5.emit(pkt_900_bar_all_sf(0x000EC000ULL));
   out->chunks[5] = flits_to_bytes(ps5.flits);
 
-  const uint64_t b_enc_out = static_cast<uint64_t>(4u * n_per_core - 1u) * 2ULL;
   out->chunks[6] = santafe_build_c6(
-      c4_pid + 1u + ps5.n_pkts, 4u * N, 16u, 16u, b_enc_out, sram_base);
+      c4_pid + 1u + ps5.n_pkts, 4u * N, santafe_drains(1u, N, true, sram_base, split), 16u);
   out->ext0_dive = build_dive_ext0_clean(out->chunks, 1u, K, N, 7u);
-  out->exec_field_14 = 320u + 32u * K + 4u * N;
+  out->split_cores = split.cores;
+  // Each tile holds its FP32 outputs after the FP16 activations it converted in the same place.
+  const uint32_t tile_blocks = single_core ? n_iters : split.row_blocks;
+  out->exec_field_14 = 320u + 16u * (sram_base + std::max(K / 8u, 128u * tile_blocks));
   out->dive_scratch_size = 192512u + static_cast<uint32_t>(align_up_u64(4ULL * (K + N), 4096ULL));
+  if (!single_core) {
+    out->dive_scratch_size =
+        std::max(out->dive_scratch_size, compute_dive_scratch_for_module(out->ext0_dive.size()));
+  }
   return FREETPU_OK;
 }
 
@@ -5767,17 +6090,65 @@ freetpu_status_t simulate_c5_mode_a_fused(const std::vector<uint8_t>& chunk5,
   return FREETPU_OK;
 }
 
+bool is_malibu_row_batch(uint32_t gemm_cores, uint32_t M, uint32_t K, uint32_t N) {
+#if !defined(FREETPU_WITH_FREETILE) || !FREETPU_WITH_FREETILE
+  gemm_cores = 1u;  // the stream builder is not compiled in
+#endif
+  return gemm_cores > 1u && is_santafe_batch(M, K, N) && M <= kMalibuBatchMaxRows && M % 2u == 0u &&
+         M % gemm_cores == 0u && M != 64u && (N == 512u || M >= 2u * gemm_cores);
+}
+
+uint32_t malibu_split_cores(uint32_t gemm_cores, uint32_t M, uint32_t K, uint32_t N, bool w8a16) {
+#if defined(FREETPU_WITH_FREETILE) && FREETPU_WITH_FREETILE
+  freetile::GemmStreamPlan plan;
+  if (plan_santafe_split(M, K, N, w8a16, gemm_cores, &plan)) return plan.num_cores;
+#else
+  (void)gemm_cores;
+  (void)M;
+  (void)K;
+  (void)N;
+  (void)w8a16;
+#endif
+  return 1u;
+}
+
+bool pack_malibu_split_into(uint8_t* dst, uint32_t N, uint32_t K, const int8_t* weights_nk,
+                            bool w8a16, uint32_t gemm_cores) {
+#if defined(FREETPU_WITH_FREETILE) && FREETPU_WITH_FREETILE
+  freetile::GemmStreamPlan plan;
+  std::vector<uint8_t> packed;
+  if (!dst || !weights_nk || !plan_santafe_split(1u, K, N, w8a16, gemm_cores, &plan) ||
+      !freetile::pack_gemm_stream_weights(plan, weights_nk, nullptr, &packed)) {
+    return false;
+  }
+  std::memcpy(dst, packed.data(), packed.size());
+  return true;
+#else
+  (void)dst;
+  (void)N;
+  (void)K;
+  (void)weights_nk;
+  (void)w8a16;
+  (void)gemm_cores;
+  return false;
+#endif
+}
+
 freetpu_status_t synthesize_gemm_parts(const freetpu_gemm_desc_t& desc,
                                   GemmSynthResult* out,
                                   std::string* err,
-                                  freetpu_target_t target) {
+                                  freetpu_target_t target,
+                                  uint32_t gemm_cores) {
   if (!out) return FREETPU_ERR_INVALID_ARG;
   if (target == FREETPU_TARGET_MALIBU) {
-    if (!validate_santafe_gemm_desc(desc, err)) return FREETPU_ERR_UNSUPPORTED;
     const uint32_t K = desc.k_dim;
     const uint32_t N = desc.n_dim;
+    const bool prepacked = desc.weights_nk == nullptr && desc.packed_params != nullptr &&
+                           desc.packed_params_bytes > 0u;
     bool include_bias = false;
-    if (desc.bias_n != nullptr) {
+    if (prepacked) {
+      include_bias = (desc.packed_params_bytes > static_cast<size_t>(K) * N);
+    } else if (desc.bias_n != nullptr) {
       for (uint32_t i = 0u; i < N; ++i) {
         if (desc.bias_n[i] != 0) {
           include_bias = true;
@@ -5785,15 +6156,20 @@ freetpu_status_t synthesize_gemm_parts(const freetpu_gemm_desc_t& desc,
         }
       }
     }
-    if (desc.weights_nk != nullptr) {
-      out->ext2_params = pack_ext2(N, K, desc.weights_nk, desc.bias_n, include_bias);
-    } else if (desc.packed_params != nullptr && desc.packed_params_bytes > 0u) {
+    // The core split has no bias path, and with M = 1 it needs its own weight order.
+    if (include_bias || (prepacked && desc.m_dim == 1u)) gemm_cores = 1u;
+    const uint32_t split_cores = malibu_split_cores(gemm_cores, desc.m_dim, K, N, false);
+    if (!validate_santafe_gemm_desc(desc, split_cores > 1u, err)) return FREETPU_ERR_UNSUPPORTED;
+    if (prepacked) {
       out->ext2_params.assign(desc.packed_params, desc.packed_params + desc.packed_params_bytes);
-      include_bias = (desc.packed_params_bytes > static_cast<size_t>(K) * N);
     } else {
-      out->ext2_params = pack_ext2(N, K, nullptr, desc.bias_n, include_bias);
+      out->ext2_params = pack_ext2(N, K, desc.weights_nk, desc.bias_n, include_bias);
+      if (desc.weights_nk != nullptr && desc.m_dim == 1u && split_cores > 1u &&
+          !pack_malibu_split_into(out->ext2_params.data(), N, K, desc.weights_nk, false, gemm_cores)) {
+        return FREETPU_ERR_UNSUPPORTED;
+      }
     }
-    return synthesize_santafe_i8_parts(desc, include_bias, out);
+    return synthesize_santafe_i8_parts(desc, include_bias, gemm_cores, out, err);
   }
   if (!validate_gemm_shape(desc, err)) return FREETPU_ERR_UNSUPPORTED;
 
@@ -5885,8 +6261,7 @@ freetpu_status_t synthesize_gemm_parts(const freetpu_gemm_desc_t& desc,
   if (use_lt_64x) {
     out->dive_scratch_size = 192512u + 64u * (K + N);
   } else if (use_lt_1x) {
-    uint64_t raw_scr = align_up_u64(175360ULL + static_cast<uint64_t>(out->ext0_dive.size()), 4096ULL);
-    out->dive_scratch_size = static_cast<uint32_t>(std::max<uint64_t>(192512ULL, raw_scr));
+    out->dive_scratch_size = compute_dive_scratch_for_module(out->ext0_dive.size());
   } else {
     out->dive_scratch_size = compute_dive_scratch_size(M, N);
   }
@@ -6566,7 +6941,8 @@ freetpu_status_t builtin_gemm_emitter_cb(const freetpu_gemm_desc_t* desc,
   }
 
   GemmSynthResult parts{};
-  freetpu_status_t st = synthesize_gemm_parts(*desc, &parts, &err, ctx->detected_target);
+  freetpu_status_t st = synthesize_gemm_parts(*desc, &parts, &err, ctx->detected_target,
+                                         ctx->gemm_cores);
   if (st != FREETPU_OK) {
     if (!err.empty()) set_last_error(ctx, err);
     return st;
@@ -6585,6 +6961,7 @@ freetpu_status_t builtin_gemm_emitter_cb(const freetpu_gemm_desc_t* desc,
   if (!out_buf || out_cap < dgc0.size()) {
     return FREETPU_ERR_OVERFLOW;
   }
+  if (parts.split_cores > 1u) ctx->split_streams.fetch_add(1u, std::memory_order_relaxed);
   std::memcpy(out_buf, dgc0.data(), dgc0.size());
   return FREETPU_OK;
 }
@@ -8781,14 +9158,19 @@ Pkt build_w8a16_240_pkt(uint32_t K) {
 freetpu_status_t synthesize_w8a16_pt_1x_parts(uint32_t K, uint32_t N, float pt_scale,
                                          const int8_t* weights_nk,
                                          GemmSynthResult* out, std::string* err,
-                                         freetpu_target_t target) {
+                                         freetpu_target_t target,
+                                         uint32_t gemm_cores) {
   if (!out || !is_w8a16_pt_1x_shape(1u, K, N, target) || pt_scale <= 0.0f) {
     if (err) *err = "Unsupported W8A16 PT 1x shape or non-positive scale";
     return FREETPU_ERR_UNSUPPORTED;
   }
   if (target == FREETPU_TARGET_MALIBU) {
     out->ext2_params = pack_w8a16_ext2(N, K, weights_nk);
-    return synthesize_santafe_w8a16_pt_1x_parts(K, N, pt_scale, out);
+    if (weights_nk != nullptr && malibu_split_cores(gemm_cores, 1u, K, N, true) > 1u &&
+        !pack_malibu_split_into(out->ext2_params.data(), N, K, weights_nk, true, gemm_cores)) {
+      return FREETPU_ERR_UNSUPPORTED;
+    }
+    return synthesize_santafe_w8a16_pt_1x_parts(K, N, pt_scale, gemm_cores, out, err);
   }
 
   const uint32_t k_iters = K / 512u;
@@ -9135,14 +9517,15 @@ freetpu_status_t build_dgc0_w8a16_pt_1x(uint32_t K, uint32_t N, float pt_scale,
                                    size_t dive_interp_size,
                                    std::vector<uint8_t>* out_dgc0,
                                    std::string* err,
-                                   freetpu_target_t target) {
+                                   freetpu_target_t target,
+                                   uint32_t gemm_cores) {
   if (!dive_interp || dive_interp_size == 0u || !out_dgc0) {
     if (err) *err = "Missing external RV64 DIVE interpreter image (ext[1])";
     return FREETPU_ERR_INVALID_ARG;
   }
   GemmSynthResult parts{};
   freetpu_status_t st = synthesize_w8a16_pt_1x_parts(
-      K, N, pt_scale, weights_nk, &parts, err, target);
+      K, N, pt_scale, weights_nk, &parts, err, target, gemm_cores);
   if (st != FREETPU_OK) return st;
 
   std::vector<uint8_t> hash_in;

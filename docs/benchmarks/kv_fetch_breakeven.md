@@ -24,8 +24,9 @@ Full-prefix C++17 microbenchmark across prefix lengths `L in {128, 256, 512, 102
 # 1. Cross-compile clean-room static ARM64 Linux binary
 zig c++ -target aarch64-linux-musl -O2 -std=c++17 -fno-exceptions -fno-rtti \
   -DFREETPU_WITH_FREETILE=1 -DFREETPU_FREETILE_DEFAULT_ON_VAL=0 \
-  -Ilibfreetpu/include -Ilibfreetpu/src -Ifreetile/include -Idocs/baremetal-vii -Idocs/kernel-abi \
-  libfreetpu/src/*.cpp freetile/src/tile_ir.cpp freetile/src/buenos_emitter.cpp \
+  -Ilibfreetpu/include -Ilibfreetpu/include/freetpu -Ilibfreetpu/src -Ilibfreetpu/src/abi -Ifreetile/include \
+  libfreetpu/src/*.cpp freetile/src/tile_ir.cpp freetile/src/buenos_emitter.cpp freetile/src/buenos_splines.cpp \
+  freetile/src/edgetpu_packets.cpp freetile/src/edgetpu_gemm_packets.cpp freetile/src/gemm_stream.cpp \
   libfreetpu/tests/freetpu_kv_breakeven.cpp -lm -lpthread -o freetpu_kv_breakeven
 
 # 2. Run on rango and generate T0 freesilicon.bench-packet.v1 JSON

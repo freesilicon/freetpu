@@ -24,8 +24,9 @@ All environment variables read by `libfreetpu/src/` at context creation or runti
 | Variable | Default | Description |
 | --- | --- | --- |
 | `FREETPU_FREETILE` | build default (`0`) | Set to `1` to route supported GEMM/SwiGLU shapes through the FreeTile `BUENOS_A0` emitter (auto-falls back to legacy emitter for unsupported shapes). |
-| `FREETPU_W8A16` | `0` | Set to `1` to enable experimental `W8A16` (FP16 activation) execution path. |
-| `FREETPU_ASYNC_DEQUANT` | `1` | Enable/disable SPSC overlapped async NEON dequantization. |
+| `FREETPU_GEMM_CORES` | `1` | Tensor G6 only. `2`..`6` splits [supported GEMMs](isa-gemm/tensor_g6_gemm_packets.md#in-libfreetpu) over that many cores per tile. Meant for prefill: with many rows, INT8 GEMMs run in [row batches](isa-gemm/tensor_g6_gemm_packets.md#results-on-tensor-g6). `M = 1` GEMMs get slower. Any other value keeps one core, and so does a build with `FREETPU_ENABLE_FREETILE=OFF`. |
+| `FREETPU_W8A16` | `1` on Tensor G6, else `0` | `W8A16` (FP16 activation) execution of quantized GEMMs. On Tensor G6 it pads and slices any `K` and `N` to supported tiles and runs `M > 1` row by row, after the [row batches](isa-gemm/tensor_g6_gemm_packets.md#in-libfreetpu) of `FREETPU_GEMM_CORES`. Set to `0` to use INT8 tiles, and the CPU where there are none. |
+| `FREETPU_ASYNC_DEQUANT` | `1` | Enable/disable SPSC overlapped async NEON dequantization. Tensor G6 row batches never use it. |
 | `FREETPU_STRICT_WEIGHT_HASH` | `1` | Set to `0` to relax strict weight content hashing for mutable weight buffers. |
 | `FREETPU_MAX_OUTLIER_COLS` | *(built-in)* | Override maximum activation outlier columns peeled per matmul. |
 | `FREETPU_SPIN_US` | *(built-in)* | Adaptive busy-spin window (microseconds) before blocking on `eventfd` poll. |

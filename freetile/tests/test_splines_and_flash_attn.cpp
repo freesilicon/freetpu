@@ -604,8 +604,9 @@ int test_malibu_profile_and_router() {
                    prof.gpu.max_storage_buffer_range_bytes == (128ULL * 1024ULL * 1024ULL) &&
                    prof.gpu.supports_bda,
                "PowerVR CXTP-48-1536 MC1 wave128 + 128 MiB + BDA");
-    CHECK_TRUE(prof.tpu.dual_heavy_nano && prof.tpu.has_heavy_core && prof.tpu.has_nano_core,
-               "Dual Heavy+Nano TPU");
+    CHECK_TRUE(!prof.tpu.dual_heavy_nano && prof.tpu.has_heavy_core && !prof.tpu.has_nano_core,
+               "Single-cluster TPU without a Heavy+Nano split");
+    CHECK_TRUE(prof.tpu.async_queue_credits == 16u, "16 async queue credits");
     CHECK_TRUE(!prof.tpu.supports_s4_native && !prof.tpu.supports_hw_huffman &&
                    !prof.tpu.silicon_abi_verified,
                "Day-1 safe supports_s4_native=false & silicon_abi_verified=false");
@@ -614,7 +615,7 @@ int test_malibu_profile_and_router() {
     // TargetProfile skeleton
     const TargetProfile tp = malibu_a0_target_profile();
     CHECK_TRUE(std::strcmp(tp.name, "malibu_a0") == 0 && !tp.supports_mosaic &&
-                   !tp.supports_s4_native && tp.vmem_bytes == kBuenosCoreNarrowMemBytes,
+                   !tp.supports_s4_native && tp.vmem_bytes == 655360u,
                "malibu_a0 TargetProfile skeleton");
 
     // Thread cap guard against KleidiAI sme_thread_cap silent drop to NEON
@@ -697,13 +698,22 @@ int test_malibu_profile_and_router() {
                    "M=1 IQ4_NL routes to CPU_NEON");
     }
 
-    // 5) Vision embeddings -> Nano-TPU
+    // 5) Vision embeddings -> Heavy EdgeTPU by default, Nano-TPU only when the profile opts in
     {
         MalibuRouteRequest req;
         req.phase = MalibuWorkloadPhase::VISION_EMBEDDING;
         req.batch_m = 1u;
         CHECK_TRUE(route_malibu_workload(req, &dec, prof, &err), err.c_str());
-        CHECK_TRUE(dec.engine == MalibuComputeEngine::EDGETPU_NANO, "Vision -> Nano-TPU");
+        CHECK_TRUE(dec.engine == MalibuComputeEngine::EDGETPU_HEAVY &&
+                       dec.fallback_engine == MalibuComputeEngine::CPU_SME2,
+                   "Vision without Nano core -> EdgeTPU Heavy, SME2 fallback");
+
+        MalibuHardwareProfile with_nano = prof;
+        with_nano.tpu.has_nano_core = true;
+        CHECK_TRUE(route_malibu_workload(req, &dec, with_nano, &err), err.c_str());
+        CHECK_TRUE(dec.engine == MalibuComputeEngine::EDGETPU_NANO &&
+                       dec.fallback_engine == MalibuComputeEngine::EDGETPU_HEAVY,
+                   "Vision with Nano core -> Nano-TPU, Heavy fallback");
     }
 
     // 6) Sub-512 ATTENTION_LONG_CTX honors prof.cpu.has_sme2 (SME2 vs NEON fallback)

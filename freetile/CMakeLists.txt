@@ -13,6 +13,9 @@ add_library(freetile STATIC
     src/buenos_splines.cpp
     src/flash_attn_planner.cpp
     src/malibu_profile.cpp
+    src/edgetpu_packets.cpp
+    src/edgetpu_gemm_packets.cpp
+    src/gemm_stream.cpp
 )
 target_include_directories(freetile PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_options(freetile PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -46,6 +49,22 @@ add_executable(test_malibu_target
 target_link_libraries(test_malibu_target PRIVATE freetile)
 target_compile_options(test_malibu_target PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME freetile_malibu_target_tests COMMAND test_malibu_target)
+
+add_executable(test_edgetpu_packets
+    tests/test_edgetpu_packets.cpp
+)
+target_link_libraries(test_edgetpu_packets PRIVATE freetile)
+target_compile_options(test_edgetpu_packets PRIVATE
+    -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
+add_test(NAME freetile_edgetpu_packet_tests COMMAND test_edgetpu_packets)
+
+add_executable(test_edgetpu_gemm
+    tests/test_edgetpu_gemm.cpp
+)
+target_link_libraries(test_edgetpu_gemm PRIVATE freetile)
+target_compile_options(test_edgetpu_gemm PRIVATE
+    -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
+add_test(NAME freetile_edgetpu_gemm_tests COMMAND test_edgetpu_gemm)
 
 option(FREETILE_BUILD_BUENOS_PARITY_TEST "Build bit-exact parity test against sibling libfreetpu" ON)
 option(FREETILE_BUILD_DIGITAL_TWIN "Build freetile-twin digital twin library, CLI, and tests" ON)

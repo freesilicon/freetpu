@@ -224,6 +224,43 @@ inline void hash128_update(WeightHash128* st, const void* data, size_t len) {
   st->bytes += static_cast<uint64_t>(len);
 }
 
+// Hashes `rows` rows of `len` bytes. Eight pairs of the two chains of hash128_update run side by side,
+// each over every eighth word, so the CPU does not wait for one multiplication before the next. Every
+// step is a bijection of its chain: a change in one word always changes the result.
+inline void hash128_update_rows(WeightHash128* st, const uint8_t* base, size_t stride, uint32_t rows,
+                                size_t len) {
+  constexpr size_t kLanes = 8u;
+  constexpr size_t kStripe = kLanes * 8u;
+  if (len < kStripe) {
+    for (uint32_t r = 0u; r < rows; ++r) hash128_update(st, base + r * stride, len);
+    return;
+  }
+  uint64_t a[kLanes];
+  uint64_t b[kLanes];
+  for (size_t l = 0u; l < kLanes; ++l) {
+    a[l] = st->h1 + l * 0x9e3779b97f4a7c15ULL;
+    b[l] = st->h2 ^ (l * 0xd6e8feb86659fd93ULL);
+  }
+  const size_t body = len / kStripe * kStripe;
+  for (uint32_t r = 0u; r < rows; ++r) {
+    const uint8_t* row = base + r * stride;
+    for (size_t i = 0u; i < body; i += kStripe) {
+      uint64_t w[kLanes];
+      std::memcpy(w, row + i, kStripe);
+      for (size_t l = 0u; l < kLanes; ++l) {
+        a[l] = (a[l] ^ w[l]) * 0xbf58476d1ce4e5b9ULL;
+        a[l] ^= a[l] >> 31;
+        b[l] = (b[l] ^ ((w[l] << 19) | (w[l] >> 45))) * 0x94d049bb133111ebULL;
+        b[l] ^= b[l] >> 29;
+      }
+    }
+    if (body < len) hash128_update(st, row + body, len - body);
+  }
+  hash128_update(st, a, sizeof(a));
+  hash128_update(st, b, sizeof(b));
+  st->bytes += static_cast<uint64_t>(rows) * body;
+}
+
 inline WeightTileKey finalize_weight_key(const WeightHash128& st) {
   WeightTileKey k;
   k.h1 = (st.h1 == 0ULL) ? 1ULL : st.h1;
@@ -244,9 +281,7 @@ void hash_weight_tile_fast(WeightHash128* st,
   if (tn == 0u || row_bytes == 0u) return;
   const size_t total_bytes = static_cast<size_t>(tn) * row_bytes;
   if (total_bytes <= 16384u || strict_hash) {
-    for (uint32_t ni = 0; ni < tn; ++ni) {
-      hash128_update(st, base + static_cast<size_t>(ni) * row_stride_bytes, row_bytes);
-    }
+    hash128_update_rows(st, base, row_stride_bytes, tn, row_bytes);
     return;
   }
 
@@ -1210,7 +1245,10 @@ freetpu_status_t acquire_w8a16_pt_1x_entry(freetpu_context* ctx,
     st = build_dgc0_w8a16_pt_1x(
         hw_k, hw_n, pt_scale, nullptr,
         ctx->builtin_dive_interp.data(), ctx->builtin_dive_interp.size(),
-        &dgc0, &err, ctx->detected_target);
+        &dgc0, &err, ctx->detected_target, ctx->gemm_cores);
+    if (st == FREETPU_OK && malibu_split_cores(ctx->gemm_cores, 1u, hw_k, hw_n, true) > 1u) {
+      ctx->split_streams.fetch_add(1u, std::memory_order_relaxed);
+    }
   }
   if (st != FREETPU_OK) {
     if (!err.empty()) set_last_error(ctx, err);
@@ -1321,25 +1359,143 @@ inline void release_tile_entry(freetpu_context* ctx, CachedGraph* entry) {
   graph_entry_unref_locked(ctx, entry);
 }
 
+// Cores per tile for Tensor G6 tiling, 0 on other targets.
+inline uint32_t malibu_tile_cores(const freetpu_context* ctx) {
+  return ctx->detected_target == FREETPU_TARGET_MALIBU ? ctx->gemm_cores : 0u;
+}
+
+// Weight layout of a tile, part of its cache key: 0 standard, 1 M = 64, 2 W8A16. Bits 8 and up hold
+// the core count when a Tensor G6 core split interleaves the weights.
+inline uint32_t weight_pack_format(const freetpu_context* ctx, uint32_t hw_m, uint32_t hw_k,
+                                   uint32_t hw_n, bool w8a16) {
+  uint32_t fmt = w8a16 ? 2u : (is_lt_64x_shape(hw_m, hw_k, hw_n) ? 1u : 0u);
+  if (hw_m == 1u && malibu_tile_cores(ctx) > 1u) {
+    const uint32_t cores = malibu_split_cores(ctx->gemm_cores, 1u, hw_k, hw_n, w8a16);
+    if (cores > 1u) fmt |= cores << 8u;
+  }
+  return fmt;
+}
+
+// Packs row-major weights [hw_n, hw_k] in the layout `pack_fmt` names.
+freetpu_status_t pack_tile_weights_into(const freetpu_context* ctx, uint32_t pack_fmt, uint8_t* dst,
+                                        uint32_t hw_n, uint32_t hw_k, const int8_t* weights_nk,
+                                        WorkerPool* pool) {
+  if (pack_fmt > 0xFFu) {
+    return pack_malibu_split_into(dst, hw_n, hw_k, weights_nk, (pack_fmt & 0xFFu) == 2u, ctx->gemm_cores)
+               ? FREETPU_OK
+               : FREETPU_ERR_UNSUPPORTED;
+  }
+  if (pack_fmt == 2u) {
+    pack_w8a16_ext2_into(dst, hw_n, hw_k, weights_nk);
+  } else if (pack_fmt == 1u) {
+    pack_ext2_for_lt_64x_into(dst, hw_n, hw_k, weights_nk, nullptr, pool);
+  } else {
+    pack_ext2_for_tile_into(dst, hw_n, hw_k, weights_nk, nullptr, false, pool);
+  }
+  return FREETPU_OK;
+}
+
+// Row batches (is_malibu_row_batch) take K in tiles of 512 and N in multiples of 512 up to 2048, padded
+// with zeros. They replace the CPU, so they have to be worth it: measured on Tensor G6, a launch takes
+// as long as about 2 M multiply-adds on the CPU, and a call adds the latency of one more.
+constexpr uint32_t kMalibuBatchTile = 512u;
+constexpr uint32_t kMalibuBatchMaxN = 2048u;
+constexpr uint32_t kMalibuBatchMinRows = 8u;
+constexpr uint32_t kMalibuBatchMinDim = 192u;
+constexpr uint64_t kMalibuBatchLaunchMacs = 1ULL << 21;
+
+// Cores for row batches of GEMMs that share [m_dim, k_dim] activations, or 0 to leave them alone.
+// `n_dim(j)` is the N of GEMM j.
+template <typename NDim>
+uint32_t row_batch_cores(const freetpu_context* ctx, uint32_t m_dim, uint32_t k_dim, uint32_t count,
+                         NDim n_dim) {
+  const uint32_t cores = malibu_tile_cores(ctx);
+  if (cores <= 1u || !ctx->builtin_emitter_active || !ctx->batched_large_tiles_enabled ||
+      k_dim < kMalibuBatchMinDim || ctx->tile_max_k < kMalibuBatchTile || ctx->tile_max_n < kMalibuBatchTile) {
+    return 0u;
+  }
+  uint64_t channels = 0u;
+  uint64_t n_tiles = 0u;
+  for (uint32_t j = 0u; j < count; ++j) {
+    if (n_dim(j) < kMalibuBatchMinDim) return 0u;
+    channels += n_dim(j);
+    n_tiles += (n_dim(j) + kMalibuBatchMaxN - 1u) / kMalibuBatchMaxN;
+  }
+  const uint64_t launches = n_tiles * ((k_dim + kMalibuBatchTile - 1u) / kMalibuBatchTile) *
+                            ((m_dim + kMalibuBatchMaxRows - 1u) / kMalibuBatchMaxRows);
+  const uint64_t macs = channels * m_dim * k_dim;
+  return macs >= (launches + 1u) * kMalibuBatchLaunchMacs ? cores : 0u;
+}
+
+// Output rows of a tile as [hw_m, hw_n]. A row batch returns them by tile, so they are copied to
+// `scratch` in order. Other tiles are returned as they are.
+const int8_t* tile_output_rows(const freetpu_context* ctx, uint32_t hw_m, uint32_t hw_k, uint32_t hw_n,
+                               const int8_t* raw, std::vector<int8_t>* scratch) {
+  if (!ctx->builtin_emitter_active || !is_malibu_row_batch(malibu_tile_cores(ctx), hw_m, hw_k, hw_n)) {
+    return raw;
+  }
+  scratch->resize(static_cast<size_t>(hw_m) * hw_n);
+  const uint32_t tile_n = hw_n / 16u;
+  const uint32_t group = malibu_burst_rows(hw_n);
+  for (uint32_t m = 0u; m < hw_m; ++m) {
+    int8_t* row = scratch->data() + static_cast<size_t>(m) * hw_n;
+    const uint32_t first = m / group * group;
+    const uint32_t rows = std::min(group, hw_m - first);
+    const int8_t* src = raw + static_cast<size_t>(first) * hw_n + static_cast<size_t>(m - first) * tile_n;
+    for (uint32_t t = 0u; t < 16u; ++t) {
+      std::memcpy(row + tile_n * t, src + static_cast<size_t>(t) * rows * tile_n, tile_n);
+    }
+  }
+  return scratch->data();
+}
+
 struct MSlice {
   uint32_t m0;
   uint32_t tm;
   uint32_t hw_m;
 };
 
+// `split_rows` > 1: Tensor G6 core split, one row for each core and no padding rows.
+// `batch_cores` > 1: Tensor G6 row batches first, then the other rules for the rows that are left.
+// `single_rows`: M = 1 slices for the rows that no batch or core split takes.
 std::vector<MSlice> build_m_slices(uint32_t m_dim, uint32_t max_m,
                                    bool builtin_active, bool allow_m_pad,
                                    bool allow_lt_64x, bool batched_lt,
-                                   bool force_m1 = false) {
+                                   uint32_t split_rows = 1u,
+                                   uint32_t batch_cores = 0u,
+                                   bool single_rows = false) {
   std::vector<MSlice> out;
-  if (!builtin_active) {
-    for (uint32_t m0 = 0; m0 < m_dim; m0 += max_m) {
-      uint32_t tm = std::min(max_m, m_dim - m0);
+  if (batch_cores > 1u && allow_m_pad) {
+    const uint32_t step = (batch_cores % 2u == 0u) ? batch_cores : 2u * batch_cores;
+    // The tile limit counts rows of the caller. Padding may go past it.
+    const uint32_t cap = std::min(max_m, kMalibuBatchMaxRows / step * step);
+    uint32_t m0 = 0u;
+    while (cap >= kMalibuBatchMinRows && m_dim - m0 >= kMalibuBatchMinRows) {
+      const uint32_t tm = std::min(cap, m_dim - m0);
+      const uint32_t hw_m = std::max((tm + step - 1u) / step * step, 2u * batch_cores);
+      out.push_back({m0, tm, hw_m != 64u ? hw_m : 64u + step});
+      m0 += tm;
+    }
+    if (m0 != 0u) {
+      if (m0 < m_dim) {
+        for (MSlice rest : build_m_slices(m_dim - m0, max_m, builtin_active, allow_m_pad, allow_lt_64x,
+                                          batched_lt, split_rows, 0u, single_rows)) {
+          rest.m0 += m0;
+          out.push_back(rest);
+        }
+      }
+      return out;
+    }
+  }
+  if (!builtin_active || split_rows > 1u) {
+    const uint32_t step = builtin_active ? std::min(split_rows, max_m) : max_m;
+    for (uint32_t m0 = 0; m0 < m_dim; m0 += step) {
+      uint32_t tm = std::min(step, m_dim - m0);
       out.push_back({m0, tm, tm});
     }
     return out;
   }
-  if (force_m1) {
+  if (single_rows) {
     out.reserve(m_dim);
     for (uint32_t m0 = 0u; m0 < m_dim; ++m0) {
       out.push_back({m0, 1u, 1u});
@@ -1504,7 +1660,7 @@ void compute_builtin_hw_dims(uint32_t hw_m, uint32_t tk, uint32_t tn,
     hn = (hn > 32u) ? 64u : 32u;
     if (hk <= 16u) {
       hk = 16u;
-    } else if (hk <= 32u || hw_m < 8u) {
+    } else if (hk <= 32u) {
       hk = 32u;
     } else {
       hk = 64u;
@@ -1515,6 +1671,7 @@ void compute_builtin_hw_dims(uint32_t hw_m, uint32_t tk, uint32_t tn,
   *out_hw_n = hn;
 }
 
+// `malibu_cores` is 0 off Tensor G6 and the cores per tile (FREETPU_GEMM_CORES) on it.
 void append_small_tile_rects(uint32_t hw_m,
                              uint32_t k_start, uint32_t k_len,
                              uint32_t n_start, uint32_t n_len,
@@ -1522,8 +1679,21 @@ void append_small_tile_rects(uint32_t hw_m,
                              uint32_t k_align,
                              bool builtin_active,
                              std::vector<TileRect>* out,
-                             bool malibu_i8 = false) {
-  const uint32_t k_cap = (hw_m == 1u) ? 512u : ((hw_m >= 8u) ? 64u : 32u);
+                             uint32_t malibu_cores = 0u) {
+  if (builtin_active && max_n >= kMalibuBatchTile && k_start + k_len >= kMalibuBatchMinDim &&
+      is_malibu_row_batch(malibu_cores, hw_m, kMalibuBatchTile, kMalibuBatchTile)) {
+    const uint32_t n_step = std::min(max_n, kMalibuBatchMaxN) / kMalibuBatchTile * kMalibuBatchTile;
+    for (uint32_t dk = 0u; dk < k_len; dk += kMalibuBatchTile) {
+      for (uint32_t dn = 0u; dn < n_len; dn += n_step) {
+        const uint32_t tn = std::min(n_step, n_len - dn);
+        out->push_back({k_start + dk, std::min(kMalibuBatchTile, k_len - dk), n_start + dn, tn,
+                        kMalibuBatchTile, align_up_u32(tn, kMalibuBatchTile)});
+      }
+    }
+    return;
+  }
+  const uint32_t k_cap =
+      (hw_m == 1u) ? 512u : ((hw_m >= 8u || malibu_cores > 1u) ? 64u : 32u);
   uint32_t eff_max_k = builtin_active ? std::min<uint32_t>(max_k, k_cap) : max_k;
   if (k_align > 1u) {
     eff_max_k = std::max<uint32_t>(k_align, (eff_max_k / k_align) * k_align);
@@ -1531,14 +1701,19 @@ void append_small_tile_rects(uint32_t hw_m,
   for (uint32_t dk = 0u; dk < k_len; dk += eff_max_k) {
     const uint32_t k0 = k_start + dk;
     const uint32_t tk = std::min<uint32_t>(eff_max_k, k_len - dk);
-    const uint32_t n_cap = (hw_m == 1u && (tk == 512u || (malibu_i8 && tk == 128u))) ? 128u : 64u;
+    // A core split takes any N that fills whole 64 B output rows, up to a full tile per K tile.
+    const bool split = malibu_cores > 1u && (tk == 64u || (hw_m == 1u && (tk == 128u || tk == 512u)));
+    uint32_t n_cap = (hw_m == 1u && (tk == 512u || (malibu_cores != 0u && tk == 128u))) ? 128u : 64u;
+    if (split && hw_m == 1u && tk <= 128u) n_cap = malibu_cores * tk;
     const uint32_t eff_max_n = builtin_active ? std::min<uint32_t>(max_n, n_cap) : max_n;
     for (uint32_t dn = 0u; dn < n_len; dn += eff_max_n) {
       const uint32_t n0 = n_start + dn;
       const uint32_t tn = std::min<uint32_t>(eff_max_n, n_len - dn);
       uint32_t hk = tk;
       uint32_t hn = tn;
-      if (builtin_active) {
+      if (builtin_active && split) {
+        hn = align_up_u32(tn, 64u);
+      } else if (builtin_active) {
         compute_builtin_hw_dims(hw_m, tk, tn, &hk, &hn);
       }
       out->push_back({k0, tk, n0, tn, hk, hn});
@@ -1591,7 +1766,7 @@ std::vector<TileRect> build_tile_rects(uint32_t hw_m,
                                        bool allow_lt,
                                        bool lt_enabled,
                                        bool blt_enabled,
-                                       bool malibu_i8 = false,
+                                       uint32_t malibu_cores = 0u,
                                        bool w8a16_only = false) {
   std::vector<TileRect> out;
   if (builtin_active && allow_lt && blt_enabled &&
@@ -1625,14 +1800,14 @@ std::vector<TileRect> build_tile_rects(uint32_t hw_m,
           out.push_back({ks_i.off, ks_i.len, ns_j.off, ns_j.len, hk, hn});
         } else {
           append_small_tile_rects(hw_m, ks_i.off, ks_i.len, ns_j.off, ns_j.len,
-                                  max_k, max_n, k_align, builtin_active, &out, malibu_i8);
+                                  max_k, max_n, k_align, builtin_active, &out, malibu_cores);
         }
       }
     }
     return out;
   }
   append_small_tile_rects(hw_m, 0u, k_dim, 0u, n_dim, max_k, max_n,
-                          k_align, builtin_active, &out, malibu_i8);
+                          k_align, builtin_active, &out, malibu_cores);
   return out;
 }
 
@@ -1656,7 +1831,7 @@ void build_scheduled_groups(uint32_t hw_m,
                             bool blt_enabled,
                             bool horiz_fusion,
                             std::vector<ScheduledGroup>* out,
-                            bool malibu_i8 = false,
+                            uint32_t malibu_cores = 0u,
                             bool w8a16_only = false) {
   out->clear();
 
@@ -1664,7 +1839,7 @@ void build_scheduled_groups(uint32_t hw_m,
                                   uint32_t n0, uint32_t tn) {
     std::vector<TileRect> rects;
     append_small_tile_rects(hw_m, k0, tk, n0, tn, max_k, max_n, FREETPU_QK8_0,
-                            builtin_active, &rects, malibu_i8);
+                            builtin_active, &rects, malibu_cores);
     for (const TileRect& r : rects) {
       ScheduledGroup g {};
       g.k0 = r.k0;
@@ -1805,7 +1980,7 @@ void build_scheduled_groups(uint32_t hw_m,
   for (uint32_t j = 0u; j < num_jobs; ++j) {
     std::vector<TileRect> jtiles = build_tile_rects(
         hw_m, k_dim, jobs[j].n_dim, max_k, max_n, FREETPU_QK8_0,
-        builtin_active, true, lt_enabled, blt_enabled, malibu_i8, w8a16_only);
+        builtin_active, true, lt_enabled, blt_enabled, malibu_cores, w8a16_only);
     for (const TileRect& tr : jtiles) {
       ScheduledGroup g {};
       g.k0 = tr.k0;
@@ -2769,8 +2944,8 @@ static void split_scheduled_group_subs(const ScheduledGroup& grp,
                                 uint32_t max_k,
                                 uint32_t max_n,
                                 bool builtin_active,
+                                uint32_t gemm_cores,
                                 std::vector<ScheduledGroup>* out,
-                                bool malibu_i8 = false,
                                 bool w8a16_only = false) {
   out->clear();
   const uint32_t k0 = grp.k0;
@@ -2795,8 +2970,9 @@ static void split_scheduled_group_subs(const ScheduledGroup& grp,
       rects.push_back({k0, tk, sub.n0, sub.tn, sh_k, sh_n});
     }
     if (rects.empty()) {
+      // One core keeps the plan it always had here, without the Tensor G6 N cap.
       append_small_tile_rects(hw_m, k0, tk, sub.n0, sub.tn, max_k, max_n,
-                              FREETPU_QK8_0, builtin_active, &rects, malibu_i8);
+                              FREETPU_QK8_0, builtin_active, &rects, gemm_cores > 1u ? gemm_cores : 0u);
     }
     for (const TileRect& r : rects) {
       ScheduledGroup sg {};
@@ -2888,6 +3064,7 @@ freetpu_status_t pack_quant_group_tile_locked(freetpu_context* ctx,
                                          const ScheduledGroup& grp,
                                          bool tile_use_w8a16,
                                          bool is_lt64_tile,
+                                         uint32_t pack_fmt,
                                          bool grp_has_q4_k,
                                          const WeightTileKey& wh,
                                          bool abort_if_uncacheable,
@@ -3022,17 +3199,11 @@ freetpu_status_t pack_quant_group_tile_locked(freetpu_context* ctx,
   if (wst == FREETPU_OK) {
     wst = buffer_sync_begin_write(wbuf);
     if (wst == FREETPU_OK) {
-      uint8_t* dst_ext2 = static_cast<uint8_t*>(freetpu_buffer_data(wbuf));
-      if (tile_use_w8a16) {
-        pack_w8a16_ext2_into(dst_ext2, hw_n, hw_k, b_q_tile->data());
-      } else if (is_lt64_tile) {
-        pack_ext2_for_lt_64x_into(
-            dst_ext2, hw_n, hw_k, b_q_tile->data(), nullptr, pack_pool);
-      } else {
-        pack_ext2_for_tile_into(
-            dst_ext2, hw_n, hw_k, b_q_tile->data(), nullptr, false, pack_pool);
-      }
+      const freetpu_status_t fst = pack_tile_weights_into(
+          ctx, pack_fmt, static_cast<uint8_t*>(freetpu_buffer_data(wbuf)), hw_n, hw_k,
+          b_q_tile->data(), pack_pool);
       wst = buffer_sync_end_write(wbuf);
+      if (wst == FREETPU_OK) wst = fst;
     }
   }
   if (wst != FREETPU_OK) {
@@ -3077,6 +3248,14 @@ inline bool has_hw_transport(const freetpu_context* ctx) {
           (ctx->test_hooks != nullptr &&
            ctx->test_hooks->submit_cmd != nullptr &&
            ctx->test_hooks->pop_resp != nullptr));
+}
+
+// Quantized M = 1 tiles run as W8A16 on Tensor G6 unless FREETPU_W8A16=0. K and N are then padded and
+// sliced to W8A16 shapes, and rows that no row batch or core split takes run one by one. When this is
+// false, the INT8 plan applies unchanged.
+inline bool malibu_w8a16_active(const freetpu_context* ctx) {
+  return ctx->detected_target == FREETPU_TARGET_MALIBU && ctx->builtin_emitter_active &&
+         ctx->w8a16_mode == 1u && has_hw_transport(ctx);
 }
 
 }  // namespace ob
@@ -3284,9 +3463,10 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
     uint32_t in_slot = 0u;
     uint32_t m0 = 0u, tm = 0u, hw_m = 0u;
     uint32_t n0 = 0u, tn = 0u;
-    uint32_t hw_n = 0u;
+    uint32_t hw_k = 0u, hw_n = 0u;
     uint32_t scale_d = 1u;
   };
+  std::vector<int8_t> output_rows;
   std::array<PendingInt8Tile, FREETPU_MAX_CREDITS> ring{};
   std::array<uint32_t, FREETPU_MAX_CREDITS> in_refcnt{};
   uint32_t ring_head = 0u;
@@ -3303,8 +3483,9 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
         if (prof_on) ctx->prof.dma_sync_ns += (ob::monotonic_now_ns() - td0);
         if (rst == FREETPU_OK) {
           const uint64_t tq0 = prof_on ? ob::monotonic_now_ns() : 0u;
-          const int8_t* raw_out =
-              static_cast<const int8_t*>(freetpu_buffer_data(p.out_buf));
+          const int8_t* raw_out = ob::tile_output_rows(
+              ctx, p.hw_m, p.hw_k, p.hw_n,
+              static_cast<const int8_t*>(freetpu_buffer_data(p.out_buf)), &output_rows);
           const int32_t d_i32 = static_cast<int32_t>(p.scale_d);
           if (ctx->worker_pool.num_threads > 1u &&
               p.tm >= 8u && static_cast<size_t>(p.tm) * p.tn >= 16384u) {
@@ -3396,13 +3577,15 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
   std::vector<int8_t>& b_tile = ctx->gemm_bq_scratch;
   std::vector<uint8_t> packed_tile;
 
-  const bool is_malibu = (ctx->detected_target == FREETPU_TARGET_MALIBU);
+  // INT8 tiles of one core have one row. With a core split, rows outside its shapes stay on the CPU.
+  const bool single_rows = ob::malibu_w8a16_active(ctx) && ctx->gemm_cores <= 1u;
   const bool allow_m_pad = (zp_a == 0 && zp_b == 0);
-  const bool allow_lt_64x = !is_malibu && allow_m_pad && k_dim >= 256u && n_dim >= 128u &&
+  const bool allow_lt_64x = !single_rows && allow_m_pad && k_dim >= 256u && n_dim >= 128u &&
                             max_k >= 512u && max_n >= 128u;
   std::vector<ob::MSlice> m_slices = ob::build_m_slices(
       m_dim, max_m, builtin_active, allow_m_pad, allow_lt_64x, blt_enabled,
-      builtin_active && is_malibu);
+      (allow_m_pad && k_dim == 64u) ? ctx->gemm_cores : 1u,
+      ob::row_batch_cores(ctx, m_dim, k_dim, 1u, [&](uint32_t) { return n_dim; }), single_rows);
 
   for (const ob::MSlice& ms : m_slices) {
     const uint32_t m0 = ms.m0;
@@ -3410,7 +3593,7 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
     const uint32_t hw_m = ms.hw_m;
     std::vector<ob::TileRect> tiles = ob::build_tile_rects(
         hw_m, k_dim, n_dim, max_k, max_n, 1u, builtin_active, allow_m_pad,
-        lt_enabled, blt_enabled, ctx->detected_target == FREETPU_TARGET_MALIBU);
+        lt_enabled, blt_enabled, ob::malibu_tile_cores(ctx));
 
     uint32_t cached_k0 = 0xFFFFFFFFu;
     uint32_t cached_tk = 0u;
@@ -3451,7 +3634,7 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
           uint32_t scale_d = 1u;
           if (builtin_active) {
             const bool is_lt64_tile = ob::is_lt_64x_shape(hw_m, hw_k, hw_n);
-            const uint32_t pack_fmt = is_lt64_tile ? 1u : 0u;
+            const uint32_t pack_fmt = ob::weight_pack_format(ctx, hw_m, hw_k, hw_n, false);
             const uint64_t th0 = prof_on ? ob::monotonic_now_ns() : 0u;
             ob::WeightHash128 wh_st{};
             uint32_t whdr[6] = {tn, tk, hw_k, hw_n, static_cast<uint32_t>(zp_a), pack_fmt};
@@ -3489,15 +3672,11 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
               if (wst == FREETPU_OK) {
                 wst = ob::buffer_sync_begin_write(wbuf);
                 if (wst == FREETPU_OK) {
-                  uint8_t* dst_ext2 = static_cast<uint8_t*>(freetpu_buffer_data(wbuf));
-                  if (is_lt64_tile) {
-                    ob::pack_ext2_for_lt_64x_into(
-                        dst_ext2, hw_n, hw_k, b_tile.data(), nullptr, &ctx->worker_pool);
-                  } else {
-                    ob::pack_ext2_for_tile_into(
-                        dst_ext2, hw_n, hw_k, b_tile.data(), nullptr, false, &ctx->worker_pool);
-                  }
+                  const freetpu_status_t fst = ob::pack_tile_weights_into(
+                      ctx, pack_fmt, static_cast<uint8_t*>(freetpu_buffer_data(wbuf)), hw_n, hw_k,
+                      b_tile.data(), &ctx->worker_pool);
                   wst = ob::buffer_sync_end_write(wbuf);
+                  if (wst == FREETPU_OK) wst = fst;
                 }
               }
               if (prof_on) ctx->prof.weight_pack_ns += (ob::monotonic_now_ns() - tp0);
@@ -3667,6 +3846,7 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
             p.hw_m = hw_m;
             p.n0 = n0;
             p.tn = tn;
+            p.hw_k = hw_k;
             p.hw_n = hw_n;
             p.scale_d = scale_d;
             tiles_dispatched += 1u;
@@ -3776,8 +3956,11 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
       std::max<uint32_t>(1u, std::min<uint32_t>(ctx->credit_size, FREETPU_MAX_CREDITS));
   // Engage lock-free 1-helper SPSC async dequant ONLY for batched prefill (m_dim > 8);
   // keep M=1 decode 100% inline/lock-free with zero helper wakeups.
-  const bool use_async_dq =
-      ctx->async_dequant_enabled && hw_transport && (m_dim > 8u) && (ring_depth >= 2u);
+  // Row batches have few launches to overlap, and the spinning helper slows this thread down.
+  const uint32_t batch_cores =
+      ob::row_batch_cores(ctx, m_dim, k_dim, num_jobs, [&](uint32_t j) { return jobs[j].n_dim; });
+  const bool use_async_dq = ctx->async_dequant_enabled && hw_transport && (m_dim > 8u) &&
+                            (ring_depth >= 2u) && batch_cores == 0u;
 
   // Skip upfront full-output memset when HW path is active: first K-slice (k0==0) uses
   // store-first fused NEON dequant (halving output DRAM bandwidth on single-K projections!).
@@ -3842,6 +4025,7 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
     const freetpu_gemm_f32_quant_job_t* jobs_ptr = nullptr;
     const InputSlotMeta* im_ptr = nullptr;
     const void* raw_out = nullptr;
+    std::vector<int8_t> output_rows;
     uint32_t k_dim = 0u;
     float eff_scale_d = 1.0f;
     bool store_first = false;
@@ -4036,7 +4220,13 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
         if (prof_on) ctx->prof.dma_sync_ns += (ob::monotonic_now_ns() - td0);
 
         if (rst == FREETPU_OK) {
-          const void* raw_out_ptr = freetpu_buffer_data(p.out_buf);
+          const auto output_rows = [&]() -> const void* {
+            const void* raw = freetpu_buffer_data(p.out_buf);
+            if (p.is_w8a16) return raw;
+            return ob::tile_output_rows(ctx, p.hw_m, p.hw_k, p.hw_n, static_cast<const int8_t*>(raw),
+                                        &p.output_rows);
+          };
+          const void* raw_out_ptr = output_rows();
           bool read_active = true;
           p.sub_done.fill(false);
           const float* sa_ptr =
@@ -4168,7 +4358,7 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
               rst = ob::buffer_sync_begin_read(p.out_buf);
               if (prof_on) ctx->prof.dma_sync_ns += (ob::monotonic_now_ns() - tdr0);
               if (rst != FREETPU_OK) break;
-              raw_out_ptr = freetpu_buffer_data(p.out_buf);
+              raw_out_ptr = output_rows();
               raw_out = static_cast<const int8_t*>(raw_out_ptr);
               read_active = true;
             }
@@ -4420,15 +4610,14 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
   std::vector<uint8_t> packed_tile;
   std::vector<ob::ScheduledGroup> groups;
 
-  const bool is_malibu = (ctx->detected_target == FREETPU_TARGET_MALIBU);
-  const bool malibu_w8a16 = is_malibu && builtin_active && hw_transport && w8a16_mode == 1u;
-  const bool allow_lt_64x = !is_malibu && ob::compute_allow_lt_64x(
+  const bool malibu_w8a16 = ob::malibu_w8a16_active(ctx);
+  const bool allow_lt_64x = !malibu_w8a16 && ob::compute_allow_lt_64x(
       k_dim, jobs, num_jobs, max_k, max_n, builtin_active, lt_enabled, blt_enabled,
       horiz_fusion, &groups);
 
   std::vector<ob::MSlice> m_slices = ob::build_m_slices(
       m_dim, max_m, builtin_active, true, allow_lt_64x, blt_enabled,
-      builtin_active && is_malibu);
+      (k_dim == 64u) ? ctx->gemm_cores : 1u, batch_cores, malibu_w8a16);
 
   uint32_t last_hw_m = 0xFFFFFFFFu;
   for (const ob::MSlice& ms : m_slices) {
@@ -4439,7 +4628,7 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
     if (hw_m != last_hw_m) {
       ob::build_scheduled_groups(hw_m, k_dim, jobs, num_jobs, max_k, max_n,
                                  builtin_active, lt_enabled, blt_enabled,
-                                 horiz_fusion, &groups, is_malibu, malibu_w8a16);
+                                 horiz_fusion, &groups, ob::malibu_tile_cores(ctx), malibu_w8a16);
       last_hw_m = hw_m;
     }
 
@@ -4467,8 +4656,8 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
       // Helper to split a rejected multi-sub horizontal fusion cleanly into 1-sub groups.
       auto fallback_split_subs = [&]() -> freetpu_status_t {
         std::vector<ob::ScheduledGroup> split_groups;
-        ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active,
-                                       &split_groups, is_malibu, malibu_w8a16);
+        ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active, ctx->gemm_cores,
+                                       &split_groups, malibu_w8a16);
         for (const ob::ScheduledGroup& sg : split_groups) {
           freetpu_status_t sst = self_ref(sg, self_ref);
           if (sst != FREETPU_OK) return sst;
@@ -4478,7 +4667,7 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
 
       bool tile_handled_by_hw = false;
       if (emitter != nullptr) {
-        // Decide whether this tile uses opt-in native 7-chunk PT W8A16(FP16)
+        // Decide whether this tile uses native 7-chunk PT W8A16(FP16)
         // (full FP32 accumulator, zero activation quantization).
         const bool tile_use_w8a16 =
             builtin_active && hw_transport && w8a16_mode == 1u &&
@@ -4632,7 +4821,7 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
         }
         if (builtin_active) {
           const bool is_lt64_tile = (!tile_use_w8a16) && ob::is_lt_64x_shape(hw_m, hw_k, hw_n);
-          const uint32_t pack_fmt = tile_use_w8a16 ? 2u : (is_lt64_tile ? 1u : 0u);
+          const uint32_t pack_fmt = ob::weight_pack_format(ctx, hw_m, hw_k, hw_n, tile_use_w8a16);
           const uint64_t th0 = prof_on ? ob::monotonic_now_ns() : 0u;
           const ob::WeightTileKey wh = ob::compute_quant_group_weight_key(
               ctx, k_dim, jobs, grp, pack_fmt, strict_hash);
@@ -4648,7 +4837,7 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
             bool rejected_fusion = false;
             bool skipped_budget = false;
             freetpu_status_t pst = ob::pack_quant_group_tile_locked(
-                ctx, k_dim, jobs, grp, tile_use_w8a16, is_lt64_tile, grp_has_q4_k, wh,
+                ctx, k_dim, jobs, grp, tile_use_w8a16, is_lt64_tile, pack_fmt, grp_has_q4_k, wh,
                 false, &ctx->worker_pool, &b_q_tile, prepare_cache_space,
                 &rejected_fusion, &skipped_budget, &scale_d, &w_tile);
             if (prof_on) ctx->prof.weight_pack_ns += (ob::monotonic_now_ns() - tp0);
@@ -5032,14 +5221,15 @@ freetpu_status_t freetpu_gemm_prepack_quant_batch(freetpu_context_t*            
   std::vector<ob::ScheduledGroup> groups;
 
   const bool hw_transport = ob::has_hw_transport(ctx);
-  const bool is_malibu = (ctx->detected_target == FREETPU_TARGET_MALIBU);
-  const bool malibu_w8a16 = is_malibu && builtin_active && hw_transport && w8a16_mode == 1u;
-  const bool allow_lt_64x = !is_malibu && ob::compute_allow_lt_64x(
+  const bool malibu_w8a16 = ob::malibu_w8a16_active(ctx);
+  const bool allow_lt_64x = !malibu_w8a16 && ob::compute_allow_lt_64x(
       k_dim, jobs, num_jobs, max_k, max_n, builtin_active, lt_enabled, blt_enabled,
       horiz_fusion, &groups);
   std::vector<ob::MSlice> m_slices = ob::build_m_slices(
       m_hint, max_m, builtin_active, true, allow_lt_64x, blt_enabled,
-      builtin_active && is_malibu);
+      (k_dim == 64u) ? ctx->gemm_cores : 1u,
+      ob::row_batch_cores(ctx, m_hint, k_dim, num_jobs, [&](uint32_t j) { return jobs[j].n_dim; }),
+      malibu_w8a16);
 
   std::vector<uint32_t> seen_hw_m;
   seen_hw_m.reserve(m_slices.size());
@@ -5053,7 +5243,7 @@ freetpu_status_t freetpu_gemm_prepack_quant_batch(freetpu_context_t*            
 
     ob::build_scheduled_groups(hw_m, k_dim, jobs, num_jobs, max_k, max_n,
                                builtin_active, lt_enabled, blt_enabled,
-                               horiz_fusion, &groups, is_malibu, malibu_w8a16);
+                               horiz_fusion, &groups, ob::malibu_tile_cores(ctx), malibu_w8a16);
 
     auto prepack_group = [&](const ob::ScheduledGroup& grp, auto& self_ref) -> freetpu_status_t {
       const uint32_t hw_k = grp.hw_k;
@@ -5063,7 +5253,7 @@ freetpu_status_t freetpu_gemm_prepack_quant_batch(freetpu_context_t*            
           hw_transport && w8a16_mode == 1u &&
           hw_m == 1u && ob::is_w8a16_pt_1x_shape(1u, hw_k, hw_n, ctx->detected_target);
       const bool is_lt64_tile = (!tile_use_w8a16) && ob::is_lt_64x_shape(hw_m, hw_k, hw_n);
-      const uint32_t pack_fmt = tile_use_w8a16 ? 2u : (is_lt64_tile ? 1u : 0u);
+      const uint32_t pack_fmt = ob::weight_pack_format(ctx, hw_m, hw_k, hw_n, tile_use_w8a16);
 
       bool grp_has_q4_k = false;
       for (uint32_t si = 0u; si < num_subs; ++si) {
@@ -5081,8 +5271,8 @@ freetpu_status_t freetpu_gemm_prepack_quant_batch(freetpu_context_t*            
       ob::CachedWeightTile* w_tile = (it != ctx->weight_cache_map.end()) ? it->second : nullptr;
       if (w_tile && w_tile->rejected_fusion) {
         std::vector<ob::ScheduledGroup> split_groups;
-        ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active,
-                                       &split_groups, is_malibu, malibu_w8a16);
+        ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active, ctx->gemm_cores,
+                                       &split_groups, malibu_w8a16);
         for (const ob::ScheduledGroup& sg : split_groups) {
           freetpu_status_t sst = self_ref(sg, self_ref);
           if (sst != FREETPU_OK) return sst;
@@ -5101,7 +5291,7 @@ freetpu_status_t freetpu_gemm_prepack_quant_batch(freetpu_context_t*            
         bool rejected_fusion = false;
         bool skipped_budget = false;
         freetpu_status_t pst = ob::pack_quant_group_tile_locked(
-            ctx, k_dim, jobs, grp, tile_use_w8a16, is_lt64_tile, grp_has_q4_k, wh,
+            ctx, k_dim, jobs, grp, tile_use_w8a16, is_lt64_tile, pack_fmt, grp_has_q4_k, wh,
             true, pack_pool, &b_q_tile, check_budget_no_evict,
             &rejected_fusion, &skipped_budget, &scale_d, &w_tile);
         if (pst != FREETPU_OK) return pst;
@@ -5110,8 +5300,8 @@ freetpu_status_t freetpu_gemm_prepack_quant_batch(freetpu_context_t*            
         }
         if (rejected_fusion) {
           std::vector<ob::ScheduledGroup> split_groups;
-          ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active,
-                                         &split_groups, is_malibu, malibu_w8a16);
+          ob::split_scheduled_group_subs(grp, hw_m, max_k, max_n, builtin_active, ctx->gemm_cores,
+                                         &split_groups, malibu_w8a16);
           for (const ob::ScheduledGroup& sg : split_groups) {
             freetpu_status_t sst = self_ref(sg, self_ref);
             if (sst != FREETPU_OK) return sst;
@@ -6589,7 +6779,8 @@ static freetpu_status_t acquire_w8a16_pt_weight_tile_locked(freetpu_context* ctx
   *out_tile = nullptr;
   ob::WeightHash128 wh_st{};
   const uint64_t wh_tag = 0x57384131365F5431ULL;
-  uint32_t whdr[4] = {0x57384136u, k_dim, n_dim, 2u};
+  const uint32_t pack_fmt = ob::weight_pack_format(ctx, 1u, k_dim, n_dim, true);
+  uint32_t whdr[4] = {0x57384136u, k_dim, n_dim, pack_fmt};
   ob::hash128_update(&wh_st, &wh_tag, sizeof(wh_tag));
   ob::hash128_update(&wh_st, whdr, sizeof(whdr));
   ob::hash_weight_tile_for_ctx(ctx, &wh_st, reinterpret_cast<const uint8_t*>(w_nk),
@@ -6617,8 +6808,10 @@ static freetpu_status_t acquire_w8a16_pt_weight_tile_locked(freetpu_context* ctx
   if (st == FREETPU_OK) {
     st = ob::buffer_sync_begin_write(wbuf);
     if (st == FREETPU_OK) {
-      ob::pack_w8a16_ext2_into(static_cast<uint8_t*>(freetpu_buffer_data(wbuf)), n_dim, k_dim, w_nk);
+      const freetpu_status_t fst = ob::pack_tile_weights_into(
+          ctx, pack_fmt, static_cast<uint8_t*>(freetpu_buffer_data(wbuf)), n_dim, k_dim, w_nk, nullptr);
       st = ob::buffer_sync_end_write(wbuf);
+      if (st == FREETPU_OK) st = fst;
     }
   }
   if (st != FREETPU_OK) {

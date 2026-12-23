@@ -96,6 +96,8 @@ Each flit is 16 bytes (`<QQ` `lo, hi`, bit 0 at LSB of `lo`). Header opcode tags
    - Header flit (`0x1040` in `lo[15:0]`): `hdr_hi[23:12] = 3 + 2 * num_u32` (`44` u32s -> `0x05b`, `45` -> `0x05d`, `46` -> `0x05f`, `47` -> `0x061`).
    - Packed words: little-endian `u32 = (val25 << 7) | (csr_id & 0x7F)`, emitted in strictly ascending `csr_id` order (`0x04..0x61`), zero-padded to 16-byte flit boundary (`<= 12` data flits fits `g00`'s `8512 B` DIVE container slack, updating the chunk3 size word at `dive[chunk3_off - 4]` from `2464` to `2480`).
 
+   > **Correction:** these are not independent registers. ID `r` is bits `[101 + 25r : 77 + 25r]` of the 2,524-bit TensorOp packet, and the `0x040` stream is its delta form: only the 25-bit slices that changed since the last TensorOp on those tiles. One ID often holds parts of several fields. Field names and positions are in [Tensor G6 GEMM packets](tensor_g6_gemm_packets.md#2-tensorop-0x040-0x100-0x200-0x240).
+
    **Recovered `0x040` CSR Table (`25-bit val25`)**:
 
    | CSR ID | Parameter | Encoding & Evidence | Status |
@@ -106,8 +108,8 @@ Each flit is 16 bytes (`<QQ` `lo, hi`, bit 0 at LSB of `lo`). Header opcode tags
    | `0x2a..0x38` | 41-bit loop bounds | Concatenated 25-bit stream: 5x 41-bit `(bound=1023, step)` entries starting at stream bit `30`; low bits carry `3, 7, 11` for `K=16, 32, 64` (`entry 0`) and `M - 1` (`entry 1`: `0,1,2,3,7` for `M=1,2,3,4,8`) | `[OBSERVED]` |
    | `0x3b` | Inner `K` bound | `(3 << 12)` (`0x3000`) for `K=16`, `0x7000` (`K=32`), `0xb000` (`K=64`) | `[OBSERVED]` |
    | `0x3c, 0x3d` | Outer `M` loop | When `M > 1`: `0x3c = ((M - 1) << 12) \| 2`, `0x3d = (0x1000 - 2 * (M - 1)) & 0x1FFFFFF` (`g17 K=64` also writes `0x3c = 0x1000`) | `[OBSERVED]` |
-   | `0x58` | Output row/K accum? | `0x024000` (`M=1, K=16,32`), `0x028000` (`M>1, K=16`), `0x068000` (`M=1, K=64`) | `[OBSERVED]` |
-   | `0x59` | `N`-tile mask pair | Omitted when `N == 16`; otherwise `((N - 1) << 5) \| (N - 1)` (`N=8: 0xe7`, `N=20: 0x273`, `N=32: 0x3ff`) | `[OBSERVED]` `[CAUSALLY_PROVEN]` |
+   | `0x58` | Bits `[2301:2277]`: several small mode fields, including the loop depth `[2293:2291]` and the K-loop mask `[2301:2294]` | `0x024000` (`M=1, K=16,32`), `0x028000` (`M>1, K=16`), `0x068000` (`M=1, K=64`) | `[OBSERVED]` |
+   | `0x59` | Starts with the two active-cell counts, `[2306:2302]` and `[2311:2307]` | Omitted when `N == 16`; otherwise `((N - 1) << 5) \| (N - 1)` (`N=8: 0xe7`, `N=20: 0x273`, `N=32: 0x3ff`) | `[OBSERVED]` `[CAUSALLY_PROVEN]` |
    | `0x5b..0x61` | **Continuous 25b epilogue bank** | **`mul_f32`, `fclip_max_f32`, `fclip_min_f32`, `zp_out`** packed continuously LSB-first across 25-bit CSRs `stream125 = sum(val25(0x5b+i) << (25*i))` (jointly verified with `the Vector ALU ISA spec` `#48`): | `[CAUSALLY_PROVEN]` |
    | `0x5b` | `mul_f32[11:0]` | `(fp32(s_in_f * s_w_f / s_out_f) & 0xFFF) << 13` (`stream125[24:13]`) | `[CAUSALLY_PROVEN]` |
    | `0x5c[19:0]` | `mul_f32[31:12]` | `(fp32(s_in_f * s_w_f / s_out_f) >> 12) & 0xFFFFF` (`stream125[44:25]`) | `[CAUSALLY_PROVEN]` |

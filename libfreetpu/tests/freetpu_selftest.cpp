@@ -183,6 +183,16 @@ int run_mock_smoke() {
   return 0;
 }
 
+// A run that asks for more than one core only counts if it emitted a multi-core stream.
+bool report_core_split(const freetpu_context_t* ctx) {
+  const char* requested = std::getenv("FREETPU_GEMM_CORES");
+  if (requested == nullptr || requested[0] == '\0' || std::strcmp(requested, "1") == 0) return true;
+  const uint64_t streams = ctx->split_streams.load();
+  std::printf("core_split: ok=%d gemm_cores=%u streams=%llu\n", streams > 0u ? 1 : 0, ctx->gemm_cores,
+              static_cast<unsigned long long>(streams));
+  return streams > 0u;
+}
+
 int run_emit_gemm(uint32_t M, uint32_t K, uint32_t N,
                   int iters, int perf_mode, const char* dive_interp_path,
                   bool mock, bool profile) {
@@ -220,6 +230,8 @@ int run_emit_gemm(uint32_t M, uint32_t K, uint32_t N,
   const bool blt_enabled = lt_enabled && !(blt_dis && blt_dis[0] == '1');
   const bool use_lt1 = lt_enabled && K >= 192u && N >= 192u && (K >= 512u || N >= 512u);
   const bool use_lt64 = blt_enabled && M >= 2u && K >= 256u && N >= 128u;
+  // Tensor G6 row batches take K in tiles of 512.
+  const bool row_batch = ctx->detected_target == FREETPU_TARGET_MALIBU && ctx->gemm_cores > 1u;
 
   // Construct deterministic non-trivial B[N, K] where every 8-element K-block
   // has one +1 and one -1 at distinct row- and block-dependent positions.
@@ -251,6 +263,10 @@ int run_emit_gemm(uint32_t M, uint32_t K, uint32_t N,
       if (tm_cur >= 2u && use_lt64) {
         static constexpr uint32_t kSteps[4] = {1536u, 1024u, 576u, 512u};
         uint32_t off = 0u;
+        while (row_batch && off < K) {
+          ks.push_back({off, std::min(512u, K - off)});
+          off += 512u;
+        }
         while (off < K) {
           uint32_t rem = K - off;
           if (rem <= 1536u) {
@@ -488,6 +504,7 @@ int run_emit_gemm(uint32_t M, uint32_t K, uint32_t N,
     std::snprintf(tag, sizeof(tag), "emit_%ux%ux%u", M, K, N);
     print_profile_line(tag, ctx);
   }
+  if (!report_core_split(ctx)) ok = false;
 
   freetpu_context_destroy(ctx);
   return ok ? 0 : 1;
@@ -1796,6 +1813,7 @@ int run_test_w8a16(int iters, int perf_mode, const char* dive_interp_path, bool 
   }
 
   if (profile) print_profile_line("w8a16", ctx);
+  if (!mock && !report_core_split(ctx)) all_ok = false;
   freetpu_context_destroy(ctx);
   return all_ok ? 0 : 1;
 }

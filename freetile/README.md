@@ -19,6 +19,11 @@
   - Emits **11-chunk zero-DRAM in-SRAM chained SwiGLU** (`try_emit_buenos_swiglu` / `emit_buenos_swiglu`: `gate -> 0x640 SiLU * up [0x100 MUL] -> down`) with 100% bit-exact parity against `libfreetpu` across all 6 silicon-proven shapes (`M=1`: `(576,512,576)`, `(576,1536,576)`, `(1536,512,1536)`, `(1536,1024,1536)`; `M=64`: `(576,512,576)`, `(1536,512,1536)`), plus an exact IEEE-754 RNE Horner simulator (`buenos_simulate_swiglu_exact`).
   - Extends 7-chunk per-tensor `W8A16(FP16)` (`[N/32, K/2, 32, 2]` `w^0x80` layout, `FP32` accumulator, zero intermediate `FP16` overflow hazard) to `K=576`/`N=576` (`SmolLM2-135M`, `M=1`) and batched `M=64` prefill (`W8A16_PT_64X`, `K,N in {512,576,1024,1536}` within the `768 KiB` Core-0 narrow SRAM ceiling), tagged `silicon_verified = false` until live `rango` verification; includes `buenos_should_prefer_w8a16(...)` encoding the selective mixed-precision policy (`lm_head`, `down_proj`, Layer 0–1, `Q6_K`, outlier crest guard, `>32768` FP16 prescale advisory).
   - Pure C++17 standard library only (zero dependency on `libfreetpu`, LLVM, MLIR, or Python; `-fno-exceptions -fno-rtti` safe). Optional `test_buenos_parity` verifies bit-exact byte-for-byte parity against `libfreetpu` when the sibling directory is present.
+- **Tensor G5 / G6 packet encoders (`include/freetile/edgetpu_packets.hpp`):**
+  - Encodes `0xa40` flexible DMA, `0x940` PopInput, `0x9c0` RingOutfeed and `0x640` spline packets for `buenos_a0` and `santafe_a0` from one hardware profile per target. `test_buenos_parity` checks them bit for bit against the packets `libfreetpu` emits for both targets. Layouts are in [`dma_ttu_bitfields.md`](../docs/isa-dma/dma_ttu_bitfields.md).
+- **Tensor G5 / G6 GEMM packets and streams (`include/freetile/edgetpu_gemm_packets.hpp`, `gemm_stream.hpp`):**
+  - Encodes and decodes the TensorOp (full and delta), `0x980` ring infeed, tile DMA, `0x700` and `0x6c0` packets for both targets, packs weights and builds the GEMM body of a stream. The default single-core output is bit-identical to `libfreetpu`.
+  - **Experimental:** `GemmStreamOptions{num_cores, allow_unverified = true}` builds streams for up to 6 cores per tile. `libfreetpu` uses them only with `FREETPU_GEMM_CORES`. See [Tensor G6 GEMM packets](../docs/isa-gemm/tensor_g6_gemm_packets.md#results-on-tensor-g6) for the shapes that have run on Tensor G6.
 
 ## Build & Test
 
@@ -47,7 +52,7 @@ cmake -S freetile -B freetile/build -DCMAKE_BUILD_TYPE=Release -DFREETILE_BUILD_
 - **C11-compatible API:** `include/freetile/twin.h` (`extern "C"`, `-std=c11` and `-std=c++17` clean) backed by `src/twin.cpp` and `libfreetpu` `mock_mode=1`.
 - **CLI binary:** `build/freetile-twin` (built from `tools/freetile_twin_cli.cpp`).
 - **Supported workloads:** `gemm` (BF16/FP32/FP16/W8A8 + Mode-A SiLU/GELU), `swiglu` (11-chunk in-SRAM chained INT8 & quantized Q4_K/Q6_K/IQ4_NL/IQ4_XS/Q8_0/Q4_0), `flash_attn` (tile SRAM planner, KV DMA-BUF page policy, 0x640 online softmax), `w8a16`, `q4_k`, `q6_k`, `iq4_nl`, `iq4_xs`, `q8_0`, `q4_0`, `spline` (`0x640`), and raw `.dgc0` payloads (`--dgc0 <path>`).
-- **Target profiles:** Pixel 10 `buenos-a0` and Pixel 11 `malibu` (`malibu_profile.cpp` hybrid routing + 768 KiB narrow SRAM floor).
+- **Target profiles:** Pixel 10 `buenos-a0` and Pixel 11 `malibu` (`malibu_profile.cpp` hybrid routing + 640 KiB per-tile narrow SRAM ceiling).
 - **Verdict format:** Deterministic `freesilicon.twin.v1` JSON (single evaluation, `--batch-jsonl` stdin streaming, and `--bench [N]` throughput mode).
 
 ## Live `v5e-1` Silicon Verification (`MAPS_LIBPYTHON=0`, `LDD_LIBPYTHON=0`)
