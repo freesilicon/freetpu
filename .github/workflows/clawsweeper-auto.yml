@@ -3,7 +3,7 @@ name: Silicon ClawSweeper ready PR
 # Public-safe queue sender template for freesilicon/* repositories.
 # Install as .github/workflows/clawsweeper-auto.yml.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize, ready_for_review, edited, labeled]
   workflow_dispatch:
     inputs:
@@ -23,10 +23,12 @@ jobs:
   relay:
     if: >-
       vars.SILICON_CLAWSWEEPER_ENABLED == 'true' &&
-      (github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft) &&
-      (github.event_name != 'pull_request_target' || github.event.action != 'labeled' ||
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id &&
+        !github.event.pull_request.draft)) &&
+      (github.event_name != 'pull_request' || github.event.action != 'labeled' ||
        github.event.label.name == 'clawsweeper:review') &&
-      (github.event_name != 'pull_request_target' || github.event.action != 'edited' ||
+      (github.event_name != 'pull_request' || github.event.action != 'edited' ||
        github.event.changes.base != null)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -52,10 +54,10 @@ jobs:
                   out.write('requested=false\n')
               raise SystemExit(0)
           event_name = os.environ.get('GITHUB_EVENT_NAME')
-          if event_name not in ('pull_request_target', 'workflow_dispatch'): skip()
+          if event_name not in ('pull_request', 'workflow_dispatch'): skip()
           with open(os.environ['GITHUB_EVENT_PATH']) as event_file:
               event = json.load(event_file)
-          if event_name == 'pull_request_target' and event.get('action') == 'edited' and (event.get('changes') or {}).get('base') is None: skip()
+          if event_name == 'pull_request' and event.get('action') == 'edited' and (event.get('changes') or {}).get('base') is None: skip()
           target = os.environ['TARGET_REPO']
           if not target.startswith('freesilicon/'): skip()
           repo = get('repos/' + target)
@@ -73,7 +75,7 @@ jobs:
                   allowed_bases.add(extra)
           if pull['base']['repo']['id'] != repo['id'] or pull['base']['ref'] not in allowed_bases: skip()
           force_label_by = ''
-          if event_name == 'pull_request_target' and event.get('action') == 'labeled':
+          if event_name == 'pull_request' and event.get('action') == 'labeled':
               if (event.get('label') or {}).get('name') != 'clawsweeper:review': skip()
               sender = event.get('sender') or {}
               if sender.get('type') != 'User' or not sender.get('login'): skip()
@@ -82,7 +84,7 @@ jobs:
               except Exception: skip()
               if permission not in ('admin', 'maintain', 'write'): skip()
               force_label_by = sender['login']
-          elif event_name == 'pull_request_target':
+          elif event_name == 'pull_request':
               author = pull.get('user') or {}
               if author.get('type') == 'Bot': skip()
           base = pull['base']['sha']
