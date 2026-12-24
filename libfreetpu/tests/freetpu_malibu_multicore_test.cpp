@@ -5,13 +5,15 @@
 //   3. core splits (FREETPU_GEMM_CORES) compute the same products with the documented packets;
 //   4. the model rejects broken streams;
 //   5. the runtime registers, packs and submits every split to a simulated device;
-//   6. FREETPU_W8A16 and FREETPU_GEMM_CORES choose between W8A16 rows, INT8 row batches and the CPU.
+//   6. FREETPU_W8A16 and FREETPU_GEMM_CORES choose between W8A16 rows, INT8 row batches and the CPU;
+//   7. all rows of a call share one hash and one cache lookup of its weights.
 
 #include "freetpu.h"
 #include "freetpu_internal.h"
 #include "malibu_stream_model.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -20,6 +22,7 @@
 #include <deque>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1101,6 +1104,275 @@ std::string test_routing() {
   return "W8A16 rows by default, row batches with 2..6 cores, FREETPU_W8A16=0";
 }
 
+// ---------------------------------------------------------------------------------------------
+// Weight identity of a call
+// ---------------------------------------------------------------------------------------------
+
+using Q8Blocks = std::vector<freetpu_block_q8_0_t>;
+
+Q8Blocks random_q8(uint32_t k, uint32_t n, uint32_t seed) {
+  Rng rng(seed);
+  Q8Blocks b(static_cast<size_t>(n) * k / 32u);
+  for (freetpu_block_q8_0_t& block : b) {
+    block.d = 0x2C00u;
+    for (int8_t& v : block.qs) v = static_cast<int8_t>(static_cast<int32_t>((rng.next() >> 9u) % 255u) - 127);
+  }
+  return b;
+}
+
+freetpu_gemm_f32_quant_job_t q8_job(const freetpu_block_q8_0_t* b, uint32_t n, float* c) {
+  freetpu_gemm_f32_quant_job_t job{};
+  job.b_nk = b;
+  job.c_mn = c;
+  job.n_dim = n;
+  freetpu_gemm_f32_quant_job_set_type(&job, FREETPU_QUANT_Q8_0);
+  return job;
+}
+
+// Weight cache work since the last call of since().
+struct WeightWork {
+  uint64_t hashes = 0u;
+  uint64_t hashed_bytes = 0u;
+  uint64_t lookups = 0u;
+  uint64_t packs = 0u;
+  uint64_t evictions = 0u;
+
+  static WeightWork total(const freetpu_context_t* ctx) {
+    return {ctx->weight_hash_count, ctx->weight_hash_bytes, ctx->weight_cache_lookups, ctx->weight_pack_count,
+            ctx->weight_cache_evictions};
+  }
+  WeightWork since(const WeightWork& t) const {
+    return {hashes - t.hashes, hashed_bytes - t.hashed_bytes, lookups - t.lookups, packs - t.packs,
+            evictions - t.evictions};
+  }
+};
+
+// Runs one Q8_0 job and returns its output. `work` gets the weight cache work of the call.
+std::vector<float> run_q8(RuntimeContext* rt, const std::vector<float>& a, const Q8Blocks& b, uint32_t m,
+                          uint32_t k, uint32_t n, WeightWork* work = nullptr) {
+  std::vector<float> c(static_cast<size_t>(m) * n, -7.0f);
+  const freetpu_gemm_f32_quant_job_t job = q8_job(b.data(), n, c.data());
+  const WeightWork before = WeightWork::total(rt->ctx);
+  rt->tpu.dispatches.clear();
+  freetpu_invoke_stats_t stats{};
+  CHECK_MSG(freetpu_gemm_matmul_f32_quant_batch(rt->ctx, a.data(), m, k, &job, 1u, &stats) == FREETPU_OK,
+            rt->tpu.error);
+  CHECK((stats.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) == 0u);
+  if (work != nullptr) *work = WeightWork::total(rt->ctx).since(before);
+  return c;
+}
+
+// The same rows as one call each, on a context of their own.
+std::vector<float> run_q8_rows(const std::vector<float>& a, const Q8Blocks& b, uint32_t m, uint32_t k, uint32_t n) {
+  RuntimeContext rt("malibu", nullptr, nullptr);
+  std::vector<float> c;
+  for (uint32_t r = 0u; r < m; ++r) {
+    const auto row = a.begin() + static_cast<std::ptrdiff_t>(r) * k;
+    const std::vector<float> got = run_q8(&rt, std::vector<float>(row, row + k), b, 1u, k, n);
+    c.insert(c.end(), got.begin(), got.end());
+  }
+  return c;
+}
+
+std::string test_hash_once_per_call() {
+  constexpr uint32_t kM = 64u;
+  constexpr uint32_t kK = 128u;
+  constexpr uint32_t kN = 128u;
+  const std::vector<float> a = random_f32(static_cast<size_t>(kM) * kK, 11u);
+  WeightWork work;
+  {
+    // One tile: 64 launches from one hash, one lookup and one pack.
+    RuntimeContext rt("malibu", nullptr, nullptr);
+    const Q8Blocks b = random_q8(kK, kN, 12u);
+    const std::vector<float> want = run_q8_rows(a, b, kM, kK, kN);
+    for (uint32_t call = 0u; call < 2u; ++call) {
+      CHECK(run_q8(&rt, a, b, kM, kK, kN, &work) == want);
+      CHECK(rt.tpu.dispatches.size() == kM);
+      CHECK_MSG(work.hashes == 1u, std::to_string(work.hashes) + " hashes");
+      CHECK(work.hashed_bytes == b.size() * sizeof(b[0]));
+      CHECK_MSG(work.lookups == 1u, std::to_string(work.lookups) + " lookups");
+      CHECK(work.packs == (call == 0u ? 1u : 0u));
+    }
+    CHECK(rt.ctx->weight_cache_misses == 1u && rt.ctx->weight_cache_hits == 2u * kM - 1u);
+    // M = 1 shares the packed tile, and prepack leaves nothing to pack.
+    CHECK(run_q8(&rt, std::vector<float>(a.begin(), a.begin() + kK), b, 1u, kK, kN, &work) ==
+          std::vector<float>(want.begin(), want.begin() + kN));
+    CHECK(work.hashes == 1u && work.lookups == 1u && work.packs == 0u);
+    const Q8Blocks other = random_q8(kK, kN, 13u);
+    const freetpu_gemm_f32_quant_job_t job = q8_job(other.data(), kN, nullptr);
+    const WeightWork before = WeightWork::total(rt.ctx);
+    CHECK(freetpu_gemm_prepack_quant_batch(rt.ctx, kM, kK, &job, 1u, nullptr) == FREETPU_OK);
+    work = WeightWork::total(rt.ctx).since(before);
+    CHECK(work.hashes == 1u && work.packs == 1u);
+    run_q8(&rt, a, other, kM, kK, kN, &work);
+    CHECK(work.hashes == 1u && work.lookups == 1u && work.packs == 0u);
+  }
+  {
+    // Several tiles in K and N: one pass over the weights for all rows together.
+    RuntimeContext rt("malibu", nullptr, nullptr);
+    const uint32_t k = 2080u;
+    const uint32_t n = 2112u;
+    const Q8Blocks b = random_q8(k, n, 14u);
+    const std::vector<float> rows = random_f32(3u * k, 15u);
+    const std::vector<float> got = run_q8(&rt, rows, b, 3u, k, n, &work);
+    const size_t tiles = rt.tpu.dispatches.size() / 3u;
+    CHECK(tiles > 1u && rt.tpu.dispatches.size() == 3u * tiles);
+    CHECK(work.hashes == tiles && work.lookups == tiles && work.packs == tiles);
+    CHECK(work.hashed_bytes == b.size() * sizeof(b[0]));
+    CHECK(got == run_q8_rows(rows, b, 3u, k, n));
+  }
+  {
+    // Jobs that share a tile, and INT8 jobs with scales too far apart for that, which run as a tile each
+    // after all. Both hash each job once.
+    for (const bool sparse : {false, true}) {
+      RuntimeContext rt("malibu", sparse ? "2" : nullptr, sparse ? "0" : nullptr);
+      const uint32_t m = sparse ? 1u : 8u;
+      const Q8Blocks b0 = random_q8(512u, 320u, 16u);
+      Q8Blocks b1 = random_q8(512u, 64u, 17u);
+      if (sparse) {
+        for (freetpu_block_q8_0_t& block : b1) {
+          for (size_t i = 0u; i < 32u; ++i) block.qs[i] = i == 3u ? 1 : 0;
+        }
+      }
+      const std::vector<float> rows = random_f32(m * 512u, 18u);
+      std::vector<float> c0(m * 320u);
+      std::vector<float> c1(m * 64u);
+      const freetpu_gemm_f32_quant_job_t jobs[2] = {q8_job(b0.data(), 320u, c0.data()),
+                                                    q8_job(b1.data(), 64u, c1.data())};
+      const WeightWork before = WeightWork::total(rt.ctx);
+      rt.tpu.dispatches.clear();
+      CHECK(freetpu_gemm_matmul_f32_quant_batch(rt.ctx, rows.data(), m, 512u, jobs, 2u, nullptr) == FREETPU_OK);
+      work = WeightWork::total(rt.ctx).since(before);
+      CHECK_MSG(rt.tpu.dispatches.size() == (sparse ? 2u : m), std::to_string(rt.tpu.dispatches.size()));
+      CHECK_MSG(work.hashes == 2u, std::to_string(work.hashes) + " hashes");
+    }
+  }
+  {
+    // INT8 API
+    RuntimeContext rt("malibu", nullptr, nullptr);
+    const std::vector<int8_t> ai = random_i8(static_cast<size_t>(kM) * 64u, 19u);
+    const std::vector<int8_t> bi = random_i8(64u * 64u, 20u);
+    std::vector<int32_t> c(static_cast<size_t>(kM) * 64u);
+    for (uint32_t call = 0u; call < 2u; ++call) {
+      const WeightWork before = WeightWork::total(rt.ctx);
+      rt.tpu.dispatches.clear();
+      CHECK(freetpu_gemm_matmul_int8(rt.ctx, ai.data(), bi.data(), nullptr, c.data(), kM, 64u, 64u, 0, 0, nullptr) ==
+            FREETPU_OK);
+      work = WeightWork::total(rt.ctx).since(before);
+      CHECK(rt.tpu.dispatches.size() == kM);
+      CHECK(work.hashes == 1u && work.lookups == 1u && work.packs == (call == 0u ? 1u : 0u));
+    }
+  }
+  return "one hash and one lookup for 64 rows";
+}
+
+std::string test_weight_changes() {
+  constexpr uint32_t kM = 64u;
+  constexpr uint32_t kK = 128u;
+  constexpr uint32_t kN = 128u;
+  const std::vector<float> a = random_f32(static_cast<size_t>(kM) * kK, 21u);
+  RuntimeContext rt("malibu", nullptr, nullptr);
+  WeightWork work;
+
+  // Unregistered weights may change between two calls, in any byte.
+  Q8Blocks b = random_q8(kK, kN, 22u);
+  std::vector<float> last = run_q8(&rt, a, b, kM, kK, kN);
+  for (const size_t at : {size_t{0u}, b.size() / 2u, b.size() - 1u}) {
+    b[at].qs[31] = static_cast<int8_t>(b[at].qs[31] ^ 0x40);
+    const std::vector<float> got = run_q8(&rt, a, b, kM, kK, kN, &work);
+    CHECK(got != last);
+    CHECK(got == run_q8_rows(a, b, kM, kK, kN));
+    CHECK(work.hashes == 1u && work.packs == 1u);
+    last = got;
+  }
+
+  // Immutable weights are not read for their identity. A new version drops the packed tiles.
+  const size_t bytes = b.size() * sizeof(b[0]);
+  CHECK(freetpu_gemm_register_immutable_weights(rt.ctx, b.data(), bytes, 1u) == FREETPU_OK);
+  for (uint32_t call = 0u; call < 2u; ++call) {
+    CHECK(run_q8(&rt, a, b, kM, kK, kN, &work) == last);
+    CHECK(rt.tpu.dispatches.size() == kM);
+    CHECK_MSG(work.hashes == 0u && work.hashed_bytes == 0u, std::to_string(work.hashes) + " hashes");
+    CHECK(work.lookups == 1u && work.packs == (call == 0u ? 1u : 0u));
+  }
+  b[1].qs[0] = static_cast<int8_t>(b[1].qs[0] ^ 0x40);
+  CHECK(freetpu_gemm_register_immutable_weights(rt.ctx, b.data(), bytes, 2u) == FREETPU_OK);
+  const std::vector<float> want = run_q8_rows(a, b, kM, kK, kN);
+  CHECK(want != last);
+  CHECK(run_q8(&rt, a, b, kM, kK, kN, &work) == want);
+  CHECK(work.hashes == 0u && work.packs == 1u);
+  // Unregistered again, they are hashed again.
+  CHECK(freetpu_gemm_unregister_immutable_weights(rt.ctx, b.data(), bytes) == FREETPU_OK);
+  CHECK(run_q8(&rt, a, b, kM, kK, kN, &work) == want);
+  CHECK(work.hashes == 1u);
+  return "changed weights are read again, immutable ones never";
+}
+
+std::string test_weight_eviction() {
+  constexpr uint32_t kM = 8u;
+  constexpr uint32_t kK = 128u;
+  {
+    // With room for one entry, the tiles of a row evict each other. The next row packs them again, from
+    // the same identity.
+    const uint32_t n = 4224u;
+    const Q8Blocks b = random_q8(kK, n, 31u);
+    const std::vector<float> a = random_f32(static_cast<size_t>(kM) * kK, 32u);
+    RuntimeContext rt("malibu", nullptr, nullptr);
+    rt.ctx->weight_cache_max_entries = 1u;
+    WeightWork work;
+    const std::vector<float> got = run_q8(&rt, a, b, kM, kK, n, &work);
+    const size_t tiles = rt.tpu.dispatches.size() / kM;
+    CHECK(tiles > 1u);
+    CHECK(work.hashes == tiles && work.hashed_bytes == b.size() * sizeof(b[0]));
+    CHECK(work.packs == kM * tiles && work.evictions == work.packs - 1u);
+    CHECK(got == run_q8_rows(a, b, kM, kK, n));
+  }
+
+  // Threads on one context and a cache of two entries. All read the same weights, and each also has its
+  // own, which it changes between calls.
+  constexpr uint32_t kThreads = 4u;
+  constexpr uint32_t kCalls = 6u;
+  const std::vector<float> a = random_f32(static_cast<size_t>(kM) * kK, 33u);
+  const Q8Blocks shared = random_q8(kK, kK, 34u);
+  const std::vector<float> want_shared = run_q8_rows(a, shared, kM, kK, kK);
+  std::vector<std::vector<Q8Blocks>> own(kThreads);
+  std::vector<std::vector<std::vector<float>>> want(kThreads);
+  for (uint32_t t = 0u; t < kThreads; ++t) {
+    for (uint32_t i = 0u; i < kCalls; ++i) {
+      own[t].push_back(random_q8(kK, kK, 100u + t * kCalls + i));
+      want[t].push_back(run_q8_rows(a, own[t][i], kM, kK, kK));
+    }
+  }
+  RuntimeContext rt("malibu", nullptr, nullptr);
+  rt.ctx->weight_cache_max_entries = 2u;
+  std::atomic<uint32_t> wrong{0u};
+  std::vector<std::thread> threads;
+  for (uint32_t t = 0u; t < kThreads; ++t) {
+    threads.emplace_back([&, t]() {
+      Q8Blocks b(shared.size());
+      std::vector<float> c(static_cast<size_t>(kM) * kK);
+      const auto run = [&](const Q8Blocks& weights, const std::vector<float>& expected) {
+        const freetpu_gemm_f32_quant_job_t job = q8_job(weights.data(), kK, c.data());
+        if (freetpu_gemm_matmul_f32_quant_batch(rt.ctx, a.data(), kM, kK, &job, 1u, nullptr) != FREETPU_OK ||
+            c != expected) {
+          wrong.fetch_add(1u);
+        }
+      };
+      for (uint32_t i = 0u; i < kCalls; ++i) {
+        std::copy(own[t][i].begin(), own[t][i].end(), b.begin());
+        run(b, want[t][i]);
+        run(shared, want_shared);
+      }
+    });
+  }
+  for (std::thread& t : threads) t.join();
+  CHECK_MSG(wrong.load() == 0u, std::to_string(wrong.load()) + " wrong results");
+  CHECK_MSG(rt.tpu.error.empty(), rt.tpu.error);
+  CHECK(rt.ctx->weight_hash_count == 2u * kThreads * kCalls);
+  CHECK(rt.ctx->weight_cache_evictions > 0u);
+  return "evicted tiles are packed again, also with 4 threads";
+}
+
 }  // namespace
 
 int main() {
@@ -1116,6 +1388,9 @@ int main() {
       {"test_model_rejects_broken_streams", test_model_rejects_broken_streams},
       {"test_runtime", test_runtime},
       {"test_routing", test_routing},
+      {"test_hash_once_per_call", test_hash_once_per_call},
+      {"test_weight_changes", test_weight_changes},
+      {"test_weight_eviction", test_weight_eviction},
   };
   for (const auto& suite : suites) {
     const int before = g_failures;
