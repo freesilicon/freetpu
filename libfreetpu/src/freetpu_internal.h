@@ -929,6 +929,10 @@ struct freetpu_context {
   uint64_t weight_cache_hits = 0;
   uint64_t weight_cache_misses = 0;
   uint64_t weight_cache_evictions = 0;
+  uint64_t weight_cache_lookups = 0;        // Searches by key. Later rows of a GEMM hit without one
+  uint64_t weight_cache_removals = 0;       // Entries taken out of the cache for any reason
+  uint64_t weight_hash_count = 0;           // Weight regions hashed by content
+  uint64_t weight_hash_bytes = 0;           // Size of those regions
   uint64_t weight_pack_count = 0;
 
   // Persistent pthread worker pool (opt-in via FREETPU_THREADS>1) +

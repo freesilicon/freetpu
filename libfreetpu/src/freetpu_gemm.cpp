@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <unordered_map>
 #include <vector>
 #include <unistd.h>
 #if defined(__APPLE__)
@@ -335,7 +336,34 @@ bool lookup_immutable_region_locked(const freetpu_context* ctx,
   return false;
 }
 
-void hash_weight_tile_for_ctx(const freetpu_context* ctx,
+// Content digests of the weights that one API call has read. The rows and tile plans of the call share
+// them, so each region is hashed at most once. Never keep them longer: the caller may change weights that
+// are not registered as immutable between two calls.
+struct WeightDigests {
+  struct Region {
+    const uint8_t* base;
+    size_t row_stride_bytes;
+    size_t row_bytes;
+    uint32_t rows;
+    bool operator==(const Region& o) const {
+      return base == o.base && row_stride_bytes == o.row_stride_bytes && row_bytes == o.row_bytes &&
+             rows == o.rows;
+    }
+  };
+  struct RegionHash {
+    size_t operator()(const Region& r) const noexcept {
+      uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r.base));
+      x = (x ^ r.row_stride_bytes) * 0x9e3779b97f4a7c15ULL;
+      x = (x ^ (x >> 32) ^ r.row_bytes) * 0xbf58476d1ce4e5b9ULL;
+      x = (x ^ (x >> 32) ^ r.rows) * 0x94d049bb133111ebULL;
+      return static_cast<size_t>(x ^ (x >> 32));
+    }
+  };
+  std::unordered_map<Region, WeightHash128, RegionHash> regions;
+};
+
+void hash_weight_tile_for_ctx(freetpu_context* ctx,
+                              WeightDigests* digests,
                               WeightHash128* st,
                               const uint8_t* base,
                               size_t row_stride_bytes,
@@ -360,7 +388,15 @@ void hash_weight_tile_for_ctx(const freetpu_context* ctx,
     hash128_update(st, imm_hdr, sizeof(imm_hdr));
     return;
   }
-  hash_weight_tile_fast(st, base, row_stride_bytes, tn, row_bytes, strict_hash);
+  const auto added = digests->regions.try_emplace({base, row_stride_bytes, row_bytes, tn});
+  WeightHash128& digest = added.first->second;
+  if (added.second) {
+    hash_weight_tile_fast(&digest, base, row_stride_bytes, tn, row_bytes, strict_hash);
+    ctx->weight_hash_count += 1u;
+    ctx->weight_hash_bytes += static_cast<uint64_t>(tn) * row_bytes;
+  }
+  const uint64_t content[3] = {digest.h1, digest.h2, digest.bytes};
+  hash128_update(st, content, sizeof(content));
 }
 
 struct PinnedWeightTile {
@@ -419,6 +455,7 @@ size_t sat_add_size_t(size_t a, size_t b) {
 std::list<CachedWeightTile*>::iterator weight_cache_untrack_locked(
     freetpu_context* ctx, CachedWeightTile* tile) {
   ctx->weight_cache_map.erase(tile->key);
+  ctx->weight_cache_removals += 1u;
   const size_t total_b = sat_add_size_t(tile->ext2_bytes, tile->outlier_cols_bytes);
   ctx->weight_cache_bytes -= std::min(ctx->weight_cache_bytes, total_b);
   ctx->outlier_cache_bytes -=
@@ -759,13 +796,9 @@ void weight_cache_evict_locked_impl(freetpu_context* ctx,
   }
 }
 
-CachedWeightTile* weight_cache_find_locked(freetpu_context* ctx, const WeightTileKey& key) {
-  auto it = ctx->weight_cache_map.find(key);
-  if (it == ctx->weight_cache_map.end()) {
-    ctx->weight_cache_misses += 1u;
-    return nullptr;
-  }
-  CachedWeightTile* t = it->second;
+// Counts a cache hit on `t` and makes it the most recent tile. This can evict other tiles, and drop `t`
+// from the cache if it no longer fits the budget.
+CachedWeightTile* weight_cache_hit_locked(freetpu_context* ctx, CachedWeightTile* t) {
   if (t->lru_it != ctx->weight_cache_lru.begin()) {
     ctx->weight_cache_lru.splice(ctx->weight_cache_lru.begin(), ctx->weight_cache_lru, t->lru_it);
   }
@@ -784,6 +817,16 @@ CachedWeightTile* weight_cache_find_locked(freetpu_context* ctx, const WeightTil
     }
   }
   return t;
+}
+
+CachedWeightTile* weight_cache_find_locked(freetpu_context* ctx, const WeightTileKey& key) {
+  ctx->weight_cache_lookups += 1u;
+  auto it = ctx->weight_cache_map.find(key);
+  if (it == ctx->weight_cache_map.end()) {
+    ctx->weight_cache_misses += 1u;
+    return nullptr;
+  }
+  return weight_cache_hit_locked(ctx, it->second);
 }
 
 bool weight_cache_insert_locked(freetpu_context* ctx,
@@ -1565,6 +1608,66 @@ struct ScheduledGroup {
   uint32_t tn_total = 0u;
   uint32_t num_subs = 0u;
   std::array<FusedSubSlice, kMaxFusedSubs> subs{};
+};
+
+// Weight tiles of a GEMM call in the order its row slices use them. The first slice resolves each tile to
+// a key and a cache entry, and the next slices take both from here. Valid for one hold of gemm_mu.
+class WeightPlan {
+ public:
+  void start_rows() { next_ = 0u; }
+
+  // Cached tile of `grp`, or nullptr if it has to be packed under `*out_key`. `make_key` runs only for a
+  // tile that the slice before did not have in this place.
+  template <typename MakeKey>
+  CachedWeightTile* find_locked(freetpu_context* ctx, const ScheduledGroup& grp, uint32_t pack_fmt,
+                                MakeKey&& make_key, WeightTileKey* out_key) {
+    if (next_ == tiles_.size()) tiles_.emplace_back();
+    Tile& t = tiles_[next_++];
+    if (t.pack_fmt != pack_fmt || !same_weights(t.grp, grp)) {
+      t.grp = grp;
+      t.pack_fmt = pack_fmt;
+      t.key = make_key();
+      t.cached = nullptr;
+    }
+    *out_key = t.key;
+    // Any removal can have freed the entry. The key still holds then.
+    CachedWeightTile* w = (t.cached != nullptr && t.removals == ctx->weight_cache_removals)
+                              ? weight_cache_hit_locked(ctx, t.cached)
+                              : weight_cache_find_locked(ctx, t.key);
+    set_packed(ctx, w);
+    return w;
+  }
+
+  // Sets the entry of the tile that find_locked returned last.
+  void set_packed(const freetpu_context* ctx, CachedWeightTile* w) {
+    Tile& t = tiles_[next_ - 1u];
+    t.cached = (w != nullptr && w->in_cache) ? w : nullptr;
+    t.removals = ctx->weight_cache_removals;
+  }
+
+ private:
+  struct Tile {
+    ScheduledGroup grp{};  // num_subs is 0 until the tile is resolved
+    uint32_t pack_fmt = 0u;
+    WeightTileKey key{};
+    CachedWeightTile* cached = nullptr;
+    uint64_t removals = 0u;
+  };
+
+  static bool same_weights(const ScheduledGroup& a, const ScheduledGroup& b) {
+    if (a.k0 != b.k0 || a.tk != b.tk || a.hw_k != b.hw_k || a.hw_n != b.hw_n || a.num_subs != b.num_subs) {
+      return false;
+    }
+    for (uint32_t i = 0u; i < a.num_subs; ++i) {
+      const FusedSubSlice& x = a.subs[i];
+      const FusedSubSlice& y = b.subs[i];
+      if (x.job_idx != y.job_idx || x.n0 != y.n0 || x.tn != y.tn || x.out_off != y.out_off) return false;
+    }
+    return true;
+  }
+
+  std::vector<Tile> tiles_;
+  size_t next_ = 0u;
 };
 
 uint32_t ceil_lt_1x_dim(uint32_t d, bool prefer_576_for_le_512) {
@@ -2988,7 +3091,8 @@ static void split_scheduled_group_subs(const ScheduledGroup& grp,
   }
 }
 
-static WeightTileKey compute_quant_group_weight_key(const freetpu_context* ctx,
+static WeightTileKey compute_quant_group_weight_key(freetpu_context* ctx,
+                                             WeightDigests* digests,
                                              uint32_t k_dim,
                                              const freetpu_gemm_f32_quant_job_t* jobs,
                                              const ScheduledGroup& grp,
@@ -3023,7 +3127,7 @@ static WeightTileKey compute_quant_group_weight_key(const freetpu_context* ctx,
     const size_t row_stride_bytes = static_cast<size_t>(nb_k_q) * blk_sz;
     const uint8_t* raw_base = static_cast<const uint8_t*>(job.b_nk) +
                               (static_cast<size_t>(sub.n0) * nb_k_q + blk_start) * blk_sz;
-    hash_weight_tile_for_ctx(ctx, &wh_st, raw_base, row_stride_bytes, sub.tn,
+    hash_weight_tile_for_ctx(ctx, digests, &wh_st, raw_base, row_stride_bytes, sub.tn,
                              row_blk_bytes, strict_hash);
   } else {
     const uint64_t tag = 0x465553455F575431ULL;
@@ -3050,7 +3154,7 @@ static WeightTileKey compute_quant_group_weight_key(const freetpu_context* ctx,
       const size_t row_stride_bytes = static_cast<size_t>(nb_k_q) * blk_sz;
       const uint8_t* raw_base = static_cast<const uint8_t*>(job.b_nk) +
                                 (static_cast<size_t>(sub.n0) * nb_k_q + blk_start) * blk_sz;
-      hash_weight_tile_for_ctx(ctx, &wh_st, raw_base, row_stride_bytes, sub.tn,
+      hash_weight_tile_for_ctx(ctx, digests, &wh_st, raw_base, row_stride_bytes, sub.tn,
                                row_blk_bytes, strict_hash);
     }
   }
@@ -3587,7 +3691,10 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
       (allow_m_pad && k_dim == 64u) ? ctx->gemm_cores : 1u,
       ob::row_batch_cores(ctx, m_dim, k_dim, 1u, [&](uint32_t) { return n_dim; }), single_rows);
 
+  ob::WeightDigests digests;
+  ob::WeightPlan weight_plan;
   for (const ob::MSlice& ms : m_slices) {
+    weight_plan.start_rows();
     const uint32_t m0 = ms.m0;
     const uint32_t tm = ms.tm;
     const uint32_t hw_m = ms.hw_m;
@@ -3636,15 +3743,25 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
             const bool is_lt64_tile = ob::is_lt_64x_shape(hw_m, hw_k, hw_n);
             const uint32_t pack_fmt = ob::weight_pack_format(ctx, hw_m, hw_k, hw_n, false);
             const uint64_t th0 = prof_on ? ob::monotonic_now_ns() : 0u;
-            ob::WeightHash128 wh_st{};
-            uint32_t whdr[6] = {tn, tk, hw_k, hw_n, static_cast<uint32_t>(zp_a), pack_fmt};
-            ob::hash128_update(&wh_st, whdr, sizeof(whdr));
-            ob::hash_weight_tile_for_ctx(
-                ctx, &wh_st,
-                reinterpret_cast<const uint8_t*>(b_nk + static_cast<size_t>(n0) * k_dim + k0),
-                static_cast<size_t>(k_dim), tn, static_cast<size_t>(tk), strict_hash);
-            const ob::WeightTileKey wh = ob::finalize_weight_key(wh_st);
-            w_tile = ob::weight_cache_find_locked(ctx, wh);
+            ob::ScheduledGroup grp{};
+            grp.k0 = k0;
+            grp.tk = tk;
+            grp.hw_k = hw_k;
+            grp.hw_n = hw_n;
+            grp.tn_total = tn;
+            grp.num_subs = 1u;
+            grp.subs[0] = {0u, n0, tn, 0u};
+            ob::WeightTileKey wh{};
+            w_tile = weight_plan.find_locked(ctx, grp, pack_fmt, [&]() {
+              ob::WeightHash128 wh_st{};
+              uint32_t whdr[6] = {tn, tk, hw_k, hw_n, static_cast<uint32_t>(zp_a), pack_fmt};
+              ob::hash128_update(&wh_st, whdr, sizeof(whdr));
+              ob::hash_weight_tile_for_ctx(
+                  ctx, &digests, &wh_st,
+                  reinterpret_cast<const uint8_t*>(b_nk + static_cast<size_t>(n0) * k_dim + k0),
+                  static_cast<size_t>(k_dim), tn, static_cast<size_t>(tk), strict_hash);
+              return ob::finalize_weight_key(wh_st);
+            }, &wh);
             if (prof_on) ctx->prof.hash_ns += (ob::monotonic_now_ns() - th0);
 
             if (!w_tile) {
@@ -3703,6 +3820,7 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
               } else {
                 w_tile->in_cache = false;
               }
+              weight_plan.set_packed(ctx, w_tile);
             } else {
               scale_d = w_tile->scale_d;
             }
@@ -3908,12 +4026,14 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
   return FREETPU_OK;
 }
 
-freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
+// freetpu_gemm_matmul_f32_quant_batch. `digests` belongs to the API call, which can run several batches.
+static freetpu_status_t matmul_f32_quant_batch(freetpu_context_t* ctx,
                                            const float* a_mk,
                                            uint32_t m_dim,
                                            uint32_t k_dim,
                                            const freetpu_gemm_f32_quant_job_t* jobs,
                                            uint32_t num_jobs,
+                                           ob::WeightDigests* digests,
                                            freetpu_invoke_stats_t* out_stats) {
   if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
   if (!ctx || !a_mk || !jobs || num_jobs == 0u ||
@@ -4619,8 +4739,10 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
       m_dim, max_m, builtin_active, true, allow_lt_64x, blt_enabled,
       (k_dim == 64u) ? ctx->gemm_cores : 1u, batch_cores, malibu_w8a16);
 
+  ob::WeightPlan weight_plan;
   uint32_t last_hw_m = 0xFFFFFFFFu;
   for (const ob::MSlice& ms : m_slices) {
+    weight_plan.start_rows();
     const uint32_t m0 = ms.m0;
     const uint32_t tm = ms.tm;
     const uint32_t hw_m = ms.hw_m;
@@ -4823,9 +4945,11 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
           const bool is_lt64_tile = (!tile_use_w8a16) && ob::is_lt_64x_shape(hw_m, hw_k, hw_n);
           const uint32_t pack_fmt = ob::weight_pack_format(ctx, hw_m, hw_k, hw_n, tile_use_w8a16);
           const uint64_t th0 = prof_on ? ob::monotonic_now_ns() : 0u;
-          const ob::WeightTileKey wh = ob::compute_quant_group_weight_key(
-              ctx, k_dim, jobs, grp, pack_fmt, strict_hash);
-          w_tile = ob::weight_cache_find_locked(ctx, wh);
+          ob::WeightTileKey wh{};
+          w_tile = weight_plan.find_locked(ctx, grp, pack_fmt, [&]() {
+            return ob::compute_quant_group_weight_key(
+                ctx, digests, k_dim, jobs, grp, pack_fmt, strict_hash);
+          }, &wh);
           if (prof_on) ctx->prof.hash_ns += (ob::monotonic_now_ns() - th0);
 
           if (w_tile && w_tile->rejected_fusion) {
@@ -4848,6 +4972,7 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
             if (rejected_fusion) {
               return fallback_split_subs();
             }
+            weight_plan.set_packed(ctx, w_tile);
           } else {
             scale_d = w_tile->scale_d;
           }
@@ -5141,6 +5266,17 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
   return FREETPU_OK;
 }
 
+freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
+                                           const float* a_mk,
+                                           uint32_t m_dim,
+                                           uint32_t k_dim,
+                                           const freetpu_gemm_f32_quant_job_t* jobs,
+                                           uint32_t num_jobs,
+                                           freetpu_invoke_stats_t* out_stats) {
+  ob::WeightDigests digests;
+  return matmul_f32_quant_batch(ctx, a_mk, m_dim, k_dim, jobs, num_jobs, &digests, out_stats);
+}
+
 freetpu_status_t freetpu_gemm_matmul_f32_q8_0(freetpu_context_t* ctx,
                                     const float* a_mk,
                                     const void* b_nk_q8_0,
@@ -5231,6 +5367,7 @@ freetpu_status_t freetpu_gemm_prepack_quant_batch(freetpu_context_t*            
       ob::row_batch_cores(ctx, m_hint, k_dim, num_jobs, [&](uint32_t j) { return jobs[j].n_dim; }),
       malibu_w8a16);
 
+  ob::WeightDigests digests;
   std::vector<uint32_t> seen_hw_m;
   seen_hw_m.reserve(m_slices.size());
 
@@ -5264,7 +5401,7 @@ freetpu_status_t freetpu_gemm_prepack_quant_batch(freetpu_context_t*            
       }
 
       const ob::WeightTileKey wh = ob::compute_quant_group_weight_key(
-          ctx, k_dim, jobs, grp, pack_fmt, strict_hash);
+          ctx, &digests, k_dim, jobs, grp, pack_fmt, strict_hash);
       local_stats.tiles_checked += 1u;
 
       auto it = ctx->weight_cache_map.find(wh);
@@ -5596,6 +5733,7 @@ freetpu_status_t run_swiglu_m7a_fallback(freetpu_context_t* ctx,
                                     const freetpu_gemm_swiglu_quant_desc_t* d,
                                     uint32_t tm,
                                     float* c_slice,
+                                    ob::WeightDigests* digests,
                                     freetpu_invoke_stats_t* out_stats) {
   const uint32_t K = d->k_dim, H = d->h_dim, N = d->n_dim;
   constexpr uint32_t kMaxFallbackM = 64u;
@@ -5626,7 +5764,7 @@ freetpu_status_t run_swiglu_m7a_fallback(freetpu_context_t* ctx,
     gu_jobs[1].is_q4_0 = d->up_is_q4_0;
 
     freetpu_invoke_stats_t s1{};
-    freetpu_status_t st = freetpu_gemm_matmul_f32_quant_batch(ctx, a_sub, sm, K, gu_jobs, 2u, &s1);
+    freetpu_status_t st = matmul_f32_quant_batch(ctx, a_sub, sm, K, gu_jobs, 2u, digests, &s1);
     if (st != FREETPU_OK) return st;
 
     // Single fused parallel NEON pass: gate[i] = silu(gate[i]) * up[i]
@@ -5646,7 +5784,7 @@ freetpu_status_t run_swiglu_m7a_fallback(freetpu_context_t* ctx,
     d_job.is_q4_0 = d->down_is_q4_0;
 
     freetpu_invoke_stats_t s2{};
-    st = freetpu_gemm_matmul_f32_quant_batch(ctx, gate_ptr, sm, H, &d_job, 1u, &s2);
+    st = matmul_f32_quant_batch(ctx, gate_ptr, sm, H, &d_job, 1u, digests, &s2);
     if (st != FREETPU_OK) return st;
 
     if (out_stats) {
@@ -5689,6 +5827,7 @@ freetpu_status_t freetpu_gemm_swiglu_f32_quant(freetpu_context_t* ctx,
   const uint32_t K = desc->k_dim;
   const uint32_t H = desc->h_dim;
   const uint32_t N = desc->n_dim;
+  ob::WeightDigests digests;
 
   bool can_chain_shape = false;
   bool fast_chain_on = false;
@@ -5718,7 +5857,7 @@ freetpu_status_t freetpu_gemm_swiglu_f32_quant(freetpu_context_t* ctx,
   // prefill on faster lt_64x* GEMM unless opt-in FREETPU_SWIGLU_PREFILL=1 is enabled.
   if (!can_chain_shape || (M > 8u && !prefill_chain_on)) {
     freetpu_invoke_stats_t fb{};
-    freetpu_status_t st = run_swiglu_m7a_fallback(ctx, a_mk, desc, M, c_mn, &fb);
+    freetpu_status_t st = run_swiglu_m7a_fallback(ctx, a_mk, desc, M, c_mn, &digests, &fb);
     if (st == FREETPU_OK) {
       std::lock_guard<std::mutex> lk(ctx->gemm_mu);
       ctx->prof.swiglu_calls += 1u;
@@ -5875,7 +6014,7 @@ freetpu_status_t freetpu_gemm_swiglu_f32_quant(freetpu_context_t* ctx,
       }
       freetpu_invoke_stats_t fb{};
       const uint64_t fbt0 = ob::monotonic_now_ns();
-      freetpu_status_t st = run_swiglu_m7a_fallback(ctx, a_slice, desc, ms.tm, c_slice, &fb);
+      freetpu_status_t st = run_swiglu_m7a_fallback(ctx, a_slice, desc, ms.tm, c_slice, &digests, &fb);
       fb_wall_ns += (ob::monotonic_now_ns() - fbt0);
       if (st != FREETPU_OK) return st;
       total_hw_us += fb.hw_execution_us;
@@ -6290,9 +6429,9 @@ freetpu_status_t freetpu_gemm_swiglu_f32_quant(freetpu_context_t* ctx,
                                static_cast<size_t>(h0) * u_row_bytes;
         const uint8_t* d_ptr = static_cast<const uint8_t*>(desc->w_down_nh) +
                                static_cast<size_t>(h_blk0) * d_blk_sz;
-        ob::hash_weight_tile_for_ctx(ctx, &wh_st, g_ptr, g_row_bytes, th, g_row_bytes, strict_hash);
-        ob::hash_weight_tile_for_ctx(ctx, &wh_st, u_ptr, u_row_bytes, th, u_row_bytes, strict_hash);
-        ob::hash_weight_tile_for_ctx(ctx, &wh_st, d_ptr, d_row_bytes, N,
+        ob::hash_weight_tile_for_ctx(ctx, &digests, &wh_st, g_ptr, g_row_bytes, th, g_row_bytes, strict_hash);
+        ob::hash_weight_tile_for_ctx(ctx, &digests, &wh_st, u_ptr, u_row_bytes, th, u_row_bytes, strict_hash);
+        ob::hash_weight_tile_for_ctx(ctx, &digests, &wh_st, d_ptr, d_row_bytes, N,
                                      static_cast<size_t>(h_blk_cnt) * d_blk_sz, strict_hash);
         const ob::WeightTileKey wh = ob::finalize_weight_key(wh_st);
         ob::CachedWeightTile* w_tile = ob::weight_cache_find_locked(ctx, wh);
@@ -6324,6 +6463,7 @@ freetpu_status_t freetpu_gemm_swiglu_f32_quant(freetpu_context_t* ctx,
           // Activation passed using cached norms; drop the 0-byte norms-only entry and pack ext[2].
           ctx->weight_cache_map.erase(w_tile->key);
           ctx->weight_cache_lru.erase(w_tile->lru_it);
+          ctx->weight_cache_removals += 1u;
           delete w_tile;
           w_tile = nullptr;
         }
@@ -6729,7 +6869,7 @@ freetpu_status_t freetpu_gemm_swiglu_f32_quant(freetpu_context_t* ctx,
     if (slice_rejected) {
       freetpu_invoke_stats_t fb{};
       const uint64_t fbt0 = ob::monotonic_now_ns();
-      freetpu_status_t st = run_swiglu_m7a_fallback(ctx, a_slice, desc, ms.tm, c_slice, &fb);
+      freetpu_status_t st = run_swiglu_m7a_fallback(ctx, a_slice, desc, ms.tm, c_slice, &digests, &fb);
       fb_wall_ns += (ob::monotonic_now_ns() - fbt0);
       if (st != FREETPU_OK) return st;
       total_hw_us += fb.hw_execution_us;
@@ -6783,7 +6923,8 @@ static freetpu_status_t acquire_w8a16_pt_weight_tile_locked(freetpu_context* ctx
   uint32_t whdr[4] = {0x57384136u, k_dim, n_dim, pack_fmt};
   ob::hash128_update(&wh_st, &wh_tag, sizeof(wh_tag));
   ob::hash128_update(&wh_st, whdr, sizeof(whdr));
-  ob::hash_weight_tile_for_ctx(ctx, &wh_st, reinterpret_cast<const uint8_t*>(w_nk),
+  ob::WeightDigests digests;
+  ob::hash_weight_tile_for_ctx(ctx, &digests, &wh_st, reinterpret_cast<const uint8_t*>(w_nk),
                                k_dim, n_dim, k_dim, ctx->strict_weight_hash);
   const ob::WeightTileKey wh = ob::finalize_weight_key(wh_st);
   ob::CachedWeightTile* w_tile = ob::weight_cache_find_locked(ctx, wh);

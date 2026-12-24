@@ -16,6 +16,7 @@ All notable changes to `freesilicon/freetpu` are documented here.
 ### Changed
 - `FREETPU_W8A16` defaults to `1` on Tensor G6. Set it to `0` for the INT8 path.
 - The strict weight hash runs eight lanes side by side. It is 2.6 to 4.4 times faster on Tensor G6, which makes a W8A16 `1x2048x2048` call 3 times faster.
+- GEMM calls hash the weights once for all rows. Tensor G6 W8A16 calls with `M > 1` hashed them again for every row, 64 times for `M = 64`.
 
 ## [0.2.2] - 2026-12-08
 
