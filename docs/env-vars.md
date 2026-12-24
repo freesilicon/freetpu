@@ -46,3 +46,30 @@ All environment variables read by `libfreetpu/src/` at context creation or runti
 | `FREETPU_QOS_CLASS` | *(profile)* | Raw `qos_class` byte (`+0x1f`). |
 | `FREETPU_CLUSTER_ID` | *(profile)* | Override hardware cluster ID byte. |
 | `FREETPU_PRIORITY` | *(profile)* | Override kernel submission priority. |
+
+## `FREETPU_W8A16` with `FREETPU_GEMM_CORES`
+
+On Tensor G6 both default to `1`: unset and `1` give the same result for each of them. Both are read when a context is created. The first rule that fits decides:
+
+1. **2 to 6 cores:** [row batches and the `K = 64` row split](isa-gemm/tensor_g6_gemm_packets.md#in-libfreetpu) run as **INT8, even with `FREETPU_W8A16=1`**.
+2. **`FREETPU_W8A16=1`:** all other rows run one by one, quantized GEMMs as W8A16 and `freetpu_gemm_matmul_int8` as INT8. With 2 to 6 cores, `freetpu_gemm_matmul_int8` skips this rule.
+3. **Otherwise:** INT8 tiles where there are some, else the CPU.
+
+W8A16 keeps FP16 activations. INT8 rounds activations and outputs to 8 bits, so for quantized GEMMs with `M > 1` **more cores can lower the precision**. Leave `FREETPU_GEMM_CORES` unset to keep W8A16.
+
+Launches for each combination (2 and 6 cores differ only where noted):
+
+| GEMM | `W8A16=1`, 1 core (default) | `W8A16=1`, 2 or 6 cores | `W8A16=0`, 1 core | `W8A16=0`, 2 or 6 cores |
+| --- | --- | --- | --- | --- |
+| Q8_0 `1x512x512` | 1 W8A16 | 1 W8A16 | 1 INT8 | 1 INT8 |
+| Q8_0 `1x896x896` | 1 W8A16 | 1 W8A16 | CPU | CPU |
+| Q8_0 `6x64x64` | 6 W8A16 | **INT8**: 3 with 2 cores, 1 with 6 | CPU | INT8: 3 with 2 cores, 1 with 6 |
+| Q8_0 `8x512x512` (too little work for a batch) | 8 W8A16 | 8 W8A16 | CPU | CPU |
+| Q8_0 `64x512x512` | 64 W8A16 | **1 INT8** | CPU | 1 INT8 |
+| Q8_0 `64x896x896` | 64 W8A16 | **2 INT8** | CPU | 2 INT8 |
+| Q8_0 `67x512x512` | 67 W8A16 | **1 INT8** (64 rows), 3 W8A16 | CPU | 1 INT8 (64 rows), CPU (3 rows) |
+| INT8 `1x512x512` | 1 INT8 | 1 INT8 | 1 INT8 | 1 INT8 |
+| INT8 `6x64x64` | 6 INT8 | INT8: 3 with 2 cores, 1 with 6 | CPU | INT8: 3 with 2 cores, 1 with 6 |
+| INT8 `64x512x512` | 64 INT8 | 1 INT8 | CPU | 1 INT8 |
+
+`test_env_precedence` in [`freetpu_malibu_multicore_test.cpp`](../libfreetpu/tests/freetpu_malibu_multicore_test.cpp) checks this table on a simulated device.
