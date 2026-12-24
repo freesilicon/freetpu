@@ -7,13 +7,16 @@ All notable changes to `freesilicon/freetpu` are documented here.
 ### Added
 - **Tensor G6 row batches** (`FREETPU_GEMM_CORES=2..6`): INT8 GEMMs with 8 or more rows run up to `72 x 512 x 2048` in one launch on up to six cores. These GEMMs ran on the CPU before. Calls with too little work still do.
 - **Tensor G6 Q8_0 on W8A16**: quantized GEMMs with any `K` and `N` are padded and sliced to W8A16 tiles, and `M > 1` runs row by row. `FREETPU_GEMM_CORES` row batches keep priority.
+- `GemmStreamOptions::interleave_tiles` in FreeTile: row splits send the weights to the tiles in turns.
 - `cpu_fb` in the `FREETPU_PROFILE=1` output counts tiles that ran on the CPU.
 
 ### Fixed
+- Tensor G6 row splits with one row per core and several output blocks returned wrong values.
 - Tensor G6 core splits hung with several output blocks on a tile, and with one core on the last tile.
 - Narrow-memory reservation of Tensor G6 W8A16 `1536x512` and `2048x512`.
 
 ### Changed
+- Tensor G6 row batches compute on all tiles at the same time. The tiles used to wait for each other's weights. Hardware time of `72 x 512 x 2048` falls from 130 to 70 us, and a Q8_0 `64x896x4864` call from 1.6 to 1.2 ms.
 - `FREETPU_W8A16` defaults to `1` on Tensor G6. Set it to `0` for the INT8 path.
 - The strict weight hash runs eight lanes side by side. It is 2.6 to 4.4 times faster on Tensor G6, which makes a W8A16 `1x2048x2048` call 3 times faster.
 

@@ -4683,6 +4683,7 @@ bool plan_santafe_split(uint32_t M, uint32_t K, uint32_t N, bool w8a16, uint32_t
   freetile::GemmStreamOptions options;
   options.num_cores = rows ? M : gemm_cores;
   options.allow_unverified = true;
+  options.interleave_tiles = batch;
   return freetile::plan_gemm_stream(freetile::santafe_a0_packet_profile(), desc, options, plan) &&
          plan->tiles <= desc.activation_receives;
 }
@@ -4700,6 +4701,7 @@ bool build_santafe_split(uint32_t M, uint32_t K, uint32_t N, bool w8a16, float s
   freetile::GemmStreamOptions options;
   options.num_cores = plan.num_cores;
   options.allow_unverified = true;
+  options.interleave_tiles = plan.infeed_bytes != 0u;
   freetile::GemmStream stream;
   if (!freetile::decode_gemm_packet(profile, raw.data(), raw.size(), &previous, err) ||
       !freetile::build_gemm_stream(profile, desc, options, &stream, err)) {
@@ -6095,7 +6097,7 @@ bool is_malibu_row_batch(uint32_t gemm_cores, uint32_t M, uint32_t K, uint32_t N
   gemm_cores = 1u;  // the stream builder is not compiled in
 #endif
   return gemm_cores > 1u && is_santafe_batch(M, K, N) && M <= kMalibuBatchMaxRows && M % 2u == 0u &&
-         M % gemm_cores == 0u && M != 64u && (N == 512u || M >= 2u * gemm_cores);
+         M % gemm_cores == 0u && M != 64u;
 }
 
 uint32_t malibu_split_cores(uint32_t gemm_cores, uint32_t M, uint32_t K, uint32_t N, bool w8a16) {
@@ -6110,6 +6112,30 @@ uint32_t malibu_split_cores(uint32_t gemm_cores, uint32_t M, uint32_t K, uint32_
   (void)w8a16;
 #endif
   return 1u;
+}
+
+uint32_t malibu_batch_infeed_bytes(uint32_t gemm_cores, uint32_t M, uint32_t K, uint32_t N) {
+#if defined(FREETPU_WITH_FREETILE) && FREETPU_WITH_FREETILE
+  freetile::GemmStreamPlan plan;
+  if (is_malibu_row_batch(gemm_cores, M, K, N) && plan_santafe_split(M, K, N, false, gemm_cores, &plan)) {
+    return static_cast<uint32_t>(plan.infeed_bytes);
+  }
+#else
+  (void)gemm_cores;
+  (void)M;
+  (void)K;
+  (void)N;
+#endif
+  return 0u;
+}
+
+void interleave_malibu_tiles(uint8_t* dst, const uint8_t* src, size_t bytes, uint32_t infeed_bytes) {
+  const size_t per_tile = bytes / 16u / infeed_bytes;
+  for (size_t t = 0u; t < 16u; ++t) {
+    for (size_t i = 0u; i < per_tile; ++i) {
+      std::memcpy(dst + (i * 16u + t) * infeed_bytes, src + (t * per_tile + i) * infeed_bytes, infeed_bytes);
+    }
+  }
 }
 
 bool pack_malibu_split_into(uint8_t* dst, uint32_t N, uint32_t K, const int8_t* weights_nk,
@@ -6168,6 +6194,10 @@ freetpu_status_t synthesize_gemm_parts(const freetpu_gemm_desc_t& desc,
           !pack_malibu_split_into(out->ext2_params.data(), N, K, desc.weights_nk, false, gemm_cores)) {
         return FREETPU_ERR_UNSUPPORTED;
       }
+    }
+    if (const uint32_t infeed_bytes = malibu_batch_infeed_bytes(gemm_cores, desc.m_dim, K, N)) {
+      const std::vector<uint8_t> by_tile = out->ext2_params;
+      interleave_malibu_tiles(out->ext2_params.data(), by_tile.data(), by_tile.size(), infeed_bytes);
     }
     return synthesize_santafe_i8_parts(desc, include_bias, gemm_cores, out, err);
   }

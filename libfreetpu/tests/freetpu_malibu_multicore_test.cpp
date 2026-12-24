@@ -413,6 +413,27 @@ Bytes by_tile(const Call& c) {
   return out;
 }
 
+// Weights of a row batch, written out from the packet order: 4 KiB for each tile in turn, or 2 KiB
+// when a core has more than 32 rows. Two passes of 128 B wide rows either way.
+Bytes weights_in_turns(const Call& c, uint32_t cores) {
+  const uint32_t steps = c.shape.m / cores > 32u ? 16u : 32u;
+  const uint32_t blocks = c.shape.n / 512u;  // on each tile
+  Bytes out;
+  for (uint32_t turn = 0u; turn < blocks * c.shape.k / 4u / steps; ++turn) {
+    for (uint32_t tile = 0u; tile < 16u; ++tile) {
+      const uint32_t block = tile * blocks + turn * steps / (c.shape.k / 4u);
+      for (uint32_t s = 0u; s < steps; ++s) {
+        const uint32_t step = (turn * steps + s) % (c.shape.k / 4u);
+        for (uint32_t i = 0u; i < 128u; ++i) {
+          const size_t at = static_cast<size_t>(block * 32u + i / 4u) * c.shape.k + step * 4u + i % 4u;
+          out.push_back(static_cast<uint8_t>(static_cast<uint8_t>(c.w[at]) ^ 0x80u));
+        }
+      }
+    }
+  }
+  return out;
+}
+
 std::string test_row_batches() {
   Device dev;
   uint32_t programs = 0u;
@@ -420,7 +441,7 @@ std::string test_row_batches() {
     const uint32_t step = cores % 2u == 0u ? cores : 2u * cores;
     for (uint32_t m : {step, 2u * step, 30u, 32u, 36u, 66u, 70u, 72u}) {  // 32 rows fill the ring
       if (m % step != 0u) continue;
-      const Shape s{m, 512u, m < 2u * cores ? 512u : 512u * (1u + programs % 4u), false};
+      const Shape s{m, 512u, 512u * (1u + programs % 4u), false};
       const std::string label = name(s, cores);
       CHECK_MSG(ob::is_malibu_row_batch(cores, m, 512u, s.n), label);
       for (uint32_t call = 0u; call < 6u; ++call) {
@@ -431,9 +452,17 @@ std::string test_row_batches() {
         CHECK_MSG(dev.run(c.program(), call, &got, &err), label + ": " + err);
         CHECK_MSG(got == by_tile(c), label + ": wrong output");
         CHECK_MSG(c.parts.split_cores == cores, label);
-        CHECK_MSG(c.parts.ext2_params == ob::pack_ext2_for_tile(s.n, 512u, c.w.data(), nullptr), label);
+        CHECK_MSG(c.parts.ext2_params == weights_in_turns(c, cores), label);
       }
       const Structure st = inspect(dev.code());
+      // Tiles must not wait for the whole weight stream of the tile before them.
+      uint32_t infeeds = 0u;
+      for (const Instr& in : dev.code()) {
+        if (in.tag != 0x980u || in.infeed.kind != freetile::InfeedKind::PARAMETER) continue;
+        CHECK_MSG(in.infeed.target_mask == 1u << (infeeds % 16u), label);
+        ++infeeds;
+      }
+      CHECK_MSG(infeeds == s.n * 512u / (m / cores > 32u ? 2048u : 4096u), label);
       CHECK_MSG(st.core_mask == (1u << cores) - 1u && st.mac_tiles == 0xFFFFu, label);
       CHECK_MSG(st.drain_tiles.size() == 16u * ((m + ob::malibu_burst_rows(s.n) - 1u) / ob::malibu_burst_rows(s.n)), label);
       ++programs;
@@ -443,11 +472,24 @@ std::string test_row_batches() {
   CHECK(!ob::is_malibu_row_batch(6u, 8u, 512u, 512u) && !ob::is_malibu_row_batch(5u, 5u, 512u, 512u));
   CHECK(!ob::is_malibu_row_batch(4u, 64u, 512u, 512u) && !ob::is_malibu_row_batch(2u, 64u, 512u, 1024u));
   CHECK(!ob::is_malibu_row_batch(6u, 78u, 512u, 512u) && !ob::is_malibu_row_batch(6u, 12u, 512u, 768u));
-  CHECK(!ob::is_malibu_row_batch(6u, 6u, 512u, 1024u) && ob::is_malibu_row_batch(6u, 12u, 512u, 1024u));
+  CHECK(ob::is_malibu_row_batch(6u, 6u, 512u, 1024u) && ob::is_malibu_row_batch(6u, 12u, 512u, 1024u));
 
-  // Tiles cannot take turns row by row: a burst waits for the scalar fence of the one before it.
-  Call c;
+  // One row per core and several blocks: without two accumulators in turn the values are wrong.
+  Call one_row;
+  Bytes got;
   std::string err;
+  CHECK_MSG(make_call({6u, 512u, 1024u, false}, 6u, 1u, 0u, &one_row, &err), err);
+  dev = Device();
+  CHECK_MSG(dev.run(one_row.program(), 0u, &got, &err) && got == by_tile(one_row), err);
+  dev.edit = [](std::vector<Instr>* code) {
+    for (Instr& in : *code) {
+      if (in.tag == 0x040u) in.op.accumulator.ring_loop = in.op.accumulator.ring_size = 0u;
+    }
+  };
+  CHECK_MSG(!dev.run(one_row.program(), 0u, &got, &err) && err == "MAC blocks share one accumulator", err);
+
+  // Output bursts cannot take turns row by row: a burst waits for the scalar fence of the one before it.
+  Call c;
   CHECK_MSG(make_call({12u, 512u, 512u, false}, 6u, 1u, 0u, &c, &err), err);
   dev = Device();
   dev.edit = [](std::vector<Instr>* code) {
@@ -458,7 +500,6 @@ std::string test_row_batches() {
       in.transmit.watchers[0].loop = in.transmit.produce_b.loop = 0u;
     }
   };
-  Bytes got;
   CHECK_MSG(!dev.run(c.program(), 0u, &got, &err) && err.find("stall") == 0u, err);
   return std::to_string(programs) + " programs, up to 72 rows";
 }
