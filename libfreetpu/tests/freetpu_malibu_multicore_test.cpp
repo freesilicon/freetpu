@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <utility>
@@ -1038,6 +1039,140 @@ void check_route(RuntimeContext* rt, uint32_t m, uint32_t k, const std::vector<u
                 std::to_string(w8a16) + " W8A16 launches");
 }
 
+// Expected route of a GEMM: launches by format. Rows that no launch covers run on the CPU.
+struct Route {
+  uint32_t int8;
+  uint32_t w8a16;
+  bool cpu;
+};
+
+struct EnvRow {
+  bool raw;  // freetpu_gemm_matmul_int8, else freetpu_gemm_matmul_f32_q8_0
+  uint32_t m;
+  uint32_t k;
+  uint32_t n;
+  Route on[3];   // W8A16 on, with 1, 2 and 6 cores
+  Route off[3];  // W8A16 off
+};
+
+// Runs one GEMM on a new context for every combination of the two variables.
+void check_env_row(const EnvRow& row) {
+  const uint32_t m = row.m;
+  const uint32_t k = row.k;
+  const uint32_t n = row.n;
+  const std::vector<float> a = random_f32(static_cast<size_t>(m) * k, 1u);
+  const std::vector<int8_t> a_i8 = random_i8(static_cast<size_t>(m) * k, 1u);
+  std::vector<int8_t> b_i8 = random_i8(static_cast<size_t>(n) * k, 2u);
+  std::vector<freetpu_block_q8_0_t> b(b_i8.size() / 32u);
+  for (size_t i = 0u; i < b_i8.size(); ++i) {
+    // As in real Q8_0 blocks, the largest value is 127. The runtime then keeps the weights as they are.
+    b_i8[i] = i % 32u == 0u ? int8_t{127} : std::max(b_i8[i], int8_t{-127});
+    b[i / 32u].d = 0x2C00u;  // 1/16 in FP16
+    b[i / 32u].qs[i % 32u] = b_i8[i];
+  }
+  std::vector<double> want(static_cast<size_t>(m) * n);
+  for (uint32_t r = 0u; r < m; ++r) {
+    for (uint32_t c = 0u; c < n; ++c) {
+      double acc = 0.0;
+      for (uint32_t i = 0u; i < k; ++i) {
+        const size_t at = static_cast<size_t>(r) * k + i;
+        const double x = row.raw ? static_cast<double>(a_i8[at]) : static_cast<double>(a[at]) / 16.0;
+        acc += x * b_i8[static_cast<size_t>(c) * k + i];
+      }
+      want[static_cast<size_t>(r) * n + c] = acc;
+    }
+  }
+
+  const struct {
+    const char* value;
+    bool on;
+  } w8a16_values[] = {{nullptr, true}, {"0", false}, {"1", true}};
+  const struct {
+    const char* value;
+    uint32_t cores;
+    uint32_t column;
+  } core_values[] = {{nullptr, 1u, 0u}, {"1", 1u, 0u}, {"2", 2u, 1u}, {"6", 6u, 2u}};
+  for (const auto& w : w8a16_values) {
+    for (const auto& g : core_values) {
+      std::string label = row.raw ? "INT8 " : "Q8_0 ";
+      label += std::to_string(m) + "x" + std::to_string(k) + "x" + std::to_string(n);
+      label += std::string(" FREETPU_W8A16=") + (w.value != nullptr ? w.value : "(unset)");
+      label += std::string(" FREETPU_GEMM_CORES=") + (g.value != nullptr ? g.value : "(unset)");
+      const Route& route = (w.on ? row.on : row.off)[g.column];
+
+      RuntimeContext rt("malibu", g.value, w.value);
+      CHECK_MSG(rt.ctx->w8a16_mode == (w.on ? 1u : 0u) && rt.ctx->gemm_cores == g.cores, label);
+      freetpu_invoke_stats_t stats{};
+      std::vector<double> got;
+      freetpu_status_t st = FREETPU_OK;
+      if (row.raw) {
+        std::vector<int32_t> c(want.size(), -7);
+        st = freetpu_gemm_matmul_int8(rt.ctx, a_i8.data(), b_i8.data(), nullptr, c.data(), m, k, n, 0, 0, &stats);
+        got.assign(c.begin(), c.end());
+      } else {
+        std::vector<float> c(want.size(), -7.0f);
+        st = freetpu_gemm_matmul_f32_q8_0(rt.ctx, a.data(), b.data(), c.data(), m, k, n, &stats);
+        got.assign(c.begin(), c.end());
+      }
+      CHECK_MSG(st == FREETPU_OK && rt.tpu.error.empty(), label + ": " + rt.tpu.error);
+
+      uint32_t w8a16 = 0u;
+      for (const Dispatch& d : rt.tpu.dispatches) {
+        w8a16 += d.w8a16 ? 1u : 0u;
+        CHECK_MSG(d.core_mask == (1u << g.cores) - 1u, label);
+      }
+      const uint32_t int8 = static_cast<uint32_t>(rt.tpu.dispatches.size()) - w8a16;
+      // A mock context always adds INT8 API products on the host, so there only "no launch" means CPU.
+      const bool cpu = row.raw ? rt.tpu.dispatches.empty() : (stats.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) != 0u;
+      CHECK_MSG(int8 == route.int8 && w8a16 == route.w8a16 && cpu == route.cpu,
+                label + ": " + std::to_string(int8) + " INT8 and " + std::to_string(w8a16) + " W8A16 launches" +
+                    (cpu ? ", CPU" : ""));
+
+      // The inputs are exact in FP16, so of the quantized GEMMs only INT8 launches lose precision.
+      double error = 0.0;
+      double energy = 0.0;
+      for (size_t i = 0u; i < want.size(); ++i) {
+        error += (got[i] - want[i]) * (got[i] - want[i]);
+        energy += want[i] * want[i];
+      }
+      const double limit = row.raw ? 0.0 : (route.int8 == 0u ? 1e-9 : 1e-3);
+      CHECK_MSG(error <= limit * energy, label + ": wrong result");
+    }
+  }
+}
+
+// The table in docs/env-vars.md. Unset means 1 for both variables. With more cores, INT8 row batches and
+// row splits go before W8A16, also when FREETPU_W8A16=1 is set explicitly.
+std::string test_env_precedence() {
+  const auto int8 = [](uint32_t launches) { return Route{launches, 0u, false}; };
+  const auto w8a16 = [](uint32_t launches) { return Route{0u, launches, false}; };
+  const Route cpu{0u, 0u, true};
+  const EnvRow rows[] = {
+      {false, 1u, 512u, 512u, {w8a16(1u), w8a16(1u), w8a16(1u)}, {int8(1u), int8(1u), int8(1u)}},
+      {false, 1u, 896u, 896u, {w8a16(1u), w8a16(1u), w8a16(1u)}, {cpu, cpu, cpu}},
+      {false, 6u, 64u, 64u, {w8a16(6u), int8(3u), int8(1u)}, {cpu, int8(3u), int8(1u)}},
+      {false, 8u, 512u, 512u, {w8a16(8u), w8a16(8u), w8a16(8u)}, {cpu, cpu, cpu}},
+      {false, 64u, 512u, 512u, {w8a16(64u), int8(1u), int8(1u)}, {cpu, int8(1u), int8(1u)}},
+      {false, 64u, 896u, 896u, {w8a16(64u), int8(2u), int8(2u)}, {cpu, int8(2u), int8(2u)}},
+      // The batch takes 64 rows. The other three run as W8A16 or on the CPU.
+      {false, 67u, 512u, 512u, {w8a16(67u), {1u, 3u, false}, {1u, 3u, false}}, {cpu, {1u, 0u, true}, {1u, 0u, true}}},
+      {true, 1u, 512u, 512u, {int8(1u), int8(1u), int8(1u)}, {int8(1u), int8(1u), int8(1u)}},
+      {true, 6u, 64u, 64u, {int8(6u), int8(3u), int8(1u)}, {cpu, int8(3u), int8(1u)}},
+      {true, 64u, 512u, 512u, {int8(64u), int8(1u), int8(1u)}, {cpu, int8(1u), int8(1u)}},
+  };
+  for (const EnvRow& row : rows) check_env_row(row);
+
+  // Tensor G5: W8A16 is opt-in and the core count is ignored.
+  const char* const unset = nullptr;
+  for (const char* mode : {unset, "0", "1"}) {
+    for (const char* cores : {unset, "1", "2", "6"}) {
+      RuntimeContext rt("buenos_a0", cores, mode);
+      CHECK(rt.ctx->w8a16_mode == (mode != nullptr && mode[0] == '1' ? 1u : 0u) && rt.ctx->gemm_cores == 1u);
+    }
+  }
+  return std::to_string(std::size(rows)) + " GEMMs, 12 combinations of FREETPU_W8A16 and FREETPU_GEMM_CORES each";
+}
+
 std::string test_routing() {
   {
     // Neither variable set: W8A16, one row and one core at a time, any K and N.
@@ -1115,6 +1250,7 @@ int main() {
       {"test_split_rules", test_split_rules},
       {"test_model_rejects_broken_streams", test_model_rejects_broken_streams},
       {"test_runtime", test_runtime},
+      {"test_env_precedence", test_env_precedence},
       {"test_routing", test_routing},
   };
   for (const auto& suite : suites) {
