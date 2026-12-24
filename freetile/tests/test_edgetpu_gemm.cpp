@@ -1503,6 +1503,16 @@ bool test_fp8_streams() {
     CHECK_TRUE(plan_gemm_stream(g6(), shape(1u, 512u, 512u), {}, &plan) &&
                    !pack_gemm_stream_fp8_weights(plan, codes.data(), &packed, &err),
                "FP8 codes do not fit an INT8 plan");
+    for (uint32_t bits : {4u, 2u}) {
+        GemmStreamDesc sub = shape(1u, 512u, 512u, P::W8A16);
+        sub.weight_bits = bits;
+        sub.output_base = 0x1000u;
+        sub.weight_staging_base = 0x4000u;
+        sub.activation_receives = 16u;
+        CHECK_TRUE(plan_gemm_stream(g6(), sub, {}, &plan, &err) &&
+                       !pack_gemm_stream_fp8_weights(plan, codes.data(), &packed, &err),
+                   "FP8 codes reject sub-byte weight plans");
+    }
     return true;
 }
 

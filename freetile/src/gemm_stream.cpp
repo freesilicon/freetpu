@@ -893,6 +893,9 @@ bool pack_gemm_stream_fp8_weights(const GemmStreamPlan& plan, const uint8_t* cod
     if (plan.depth_group != 2u) {
         return set_err(err, "FP8 weights need a plan with 16-bit activations");
     }
+    if (plan.weight_bits != 8u) {
+        return set_err(err, "FP8 weights require an 8-bit weight plan");
+    }
     const uint32_t n = plan.blocks * kGemmBlockChannels;
     const uint32_t k = plan.steps * plan.depth_group;
     std::vector<uint8_t> packed(size_t{n} * k);
