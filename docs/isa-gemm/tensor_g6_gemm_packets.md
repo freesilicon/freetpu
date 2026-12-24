@@ -197,11 +197,28 @@ By default a stream enables core 0 only, so it can use at most one sixth of the 
 | MAC core mask | `(1 << num_cores) - 1` | Same; a last tile with fewer blocks gets its own MAC packet |
 | MAC weight wait | One receive per pass | One receive per core and pass |
 | Weight order | Section 5 | Same block placement; the cores of a tile are interleaved pass by pass |
-| Rows per core | 1 to 39 (accumulators). With more than one block per core, at least 2: a single row returned wrong values on Tensor G6 | 1 |
+| Rows per core | 1 to 39 (accumulators), or 48 with [interleaved tiles](#weight-order-over-the-tiles) | 1 |
 
 **Why decode interleaves the weights.** Wide memory holds two passes per core and the cores run in lockstep. If a tile received all weights of core 0 first, core 0 would fill its two passes and stall, and the MAC would never start because core 1 has no weights yet. For the same reason the MAC is issued before the receives, and each tile's receives follow its own `0x980`. Only the first receive of a tile comes earlier, with the MAC: every `0x980` that has run found a receive already queued on its tile.
 
 **Cost.** Decode needs `cores * passes * iterations` receive packets of 144 B per tile. At `K = 512` that is 66 packets (9.3 KiB) for 96 KiB of weights with six cores.
+
+**One row per core with several blocks** `[OBSERVED]`: a block that starts on the only accumulator of the block before it corrupts that block's output. The accumulator traversal needs a ring over the block loop, so that two accumulators alternate. `M = 1` streams have it. Without it, a `6x512x1024` split returned 99 % wrong values.
+
+### Weight order over the tiles
+
+The weights of all tiles share one ring channel, and a tile's wide memory holds two passes. A `0x980` that carries the whole stream of a tile therefore ends only when the tile has computed all but its last two passes, and the next tile gets no weights before that. **The tiles compute one after another** `[INFERRED]` from the time: it grew with the rows per core as if one tile were working, and stopped growing once the tiles took turns. With `M = 1` this does not show, because the ring is slower than the MACs. With many rows on a core it sets the time.
+
+`GemmStreamOptions::interleave_tiles` sends two passes to each tile in turn:
+
+| | Tile after tile | Interleaved |
+|---|---|---|
+| `0x980` packets | one for each tile | one for every two passes of each tile |
+| Steps per pass | 12 | 16 up to 32 rows per core, 8 up to 48 |
+| Bytes in one infeed | whole tile | 4 KiB, or 2 KiB with 8 steps |
+| Weight order | section 5 | infeed `i` of tile `t` is at `(16 i + t) * infeed bytes` with 16 tiles |
+
+Hardware time of `72 x 512 x 2048` on six cores by passes in one infeed: 1: 71 us, **2: 68 us**, 4: 98 us, 8: 115 us. More than two passes make the other tiles wait again. These did not help: rows in the innermost loop (slower, every step then changes the accumulator), activations sorted by step, 16 B activation beats with 8 channels per block as on Tensor G5, and no fence between the infeeds.
 
 **Limits:** `K` a multiple of 16 with at least two passes, `N` a multiple of 32, zero points 0. Bias needs INT8 and one core.
 
@@ -228,6 +245,7 @@ The stages around the GEMM body are the single-core packets with these edits:
 | Output drain | INT8 keeps one 32 B burst per 32-channel block, in output order. W8A16 sends one burst per tile |
 | Executable field 14 | Reserves the larger outputs of a tile |
 | Row batch: activations | Every tile receives all rows (`M * 512` B, wrapping in the 16 KiB ring), copies its own 32 B column out of each, converts it and broadcasts it, as `K = 64` does with two tiles |
+| Row batch: weights | [Interleaved over the tiles](#weight-order-over-the-tiles) |
 | Row batch: output drain | One burst of up to 2 KiB for each tile. The output is `[16, m, N / 16]` for each group of `m` rows, and the runtime puts the rows in order |
 | DIVE scratch | 175,360 B plus the size of the DIVE module, the rule of the large `M = 1` Tensor G5 streams |
 
@@ -249,7 +267,8 @@ All runs compare every output with an exact reference: random dense weights and 
 |---|---|---|---:|
 | INT8 row split, one row per core | `2..6 x 64 x 64` | 2-6 | 100 |
 | INT8 channel split | `1x64x{96,192}`, `1x128x128`, `1x512x{128,384,448,512,1024,2048}` | 2-6 (`64x192` from 3) | 100 |
-| INT8 row batch | `60x512x{512,1024,1536,2048}` and 17 more from `4x512x1024` to `72x512x2048` | 2-6 | 100 |
+| INT8 row batch | `60x512x{512,1024,1536,2048}` on 2-6 cores, `{12,24,36,48,66,72}x512x{512,1536}` and `72x512x2048` on 6, `66x512x512` and `72x512x2048` on 2 | 2-6 | 100 |
+| INT8 row batch, one row per core | `{2,4,6}x512x{1024,2048}` | 2, 4, 6 | 100 |
 | W8A16 channel split | `K` and `N` in {512, 1024, 1536, 2048}, all 16 | 2 and 6, some also 3-5 | 30 |
 | INT8 on-device bias (`0x500`), new bias on every call | `1x64x64`, `1x128x128`, `1x512x512` | 1 | 200 |
 
@@ -260,17 +279,21 @@ All runs compare every output with an exact reference: random dense weights and 
 
 | Cores | `N` = 512 | 1024 | 1536 | 2048 |
 |---:|---:|---:|---:|---:|
-| 2 | 82 | 137 | 192 | 246 |
-| 3 | 67 | 105 | 143 | 180 |
-| 4 | 60 | 89 | 118 | 147 |
-| 5 | 56 | 80 | 104 | 128 |
-| 6 | **52** | **74** | **94** | **114** |
+| 2 | 42 | 50 | 58 | 69 |
+| 3 | 42 | 53 | 57 | 69 |
+| 4 | 44 | 49 | 57 | 65 |
+| 5 | 41 | 49 | 57 | 68 |
+| 6 | 42 | 49 | 58 | 65 |
+| 6, tile after tile | 52 | 74 | 94 | 114 |
 
-**When to use it.** More cores help only when many rows share one weight stream. A launch costs about 30 us of hardware time and 100 us of round trip, whatever it computes.
+The core count no longer matters: every 256 KiB of weights adds about 8 us. That is about 33 GB/s, close to the 29.5 GB/s of the fastest `M = 1` stream, so the weight stream probably sets the time `[INFERRED]`. More rows in a launch are almost free.
+
+**When to use it.** Row batches help only when many rows share one weight stream. A launch costs about 30 us of hardware time and 100 us of round trip, whatever it computes.
 
 | Call | One core | Six cores |
 |---|---|---|
-| Q8_0 `64x896x896`, wall time | 2,540 us (CPU, `FREETPU_W8A16=0`) | **403 us** |
+| Q8_0 `64x896x896`, wall time | 2,530 us (CPU, `FREETPU_W8A16=0`), 5,110 us (W8A16 rows, the default) | **349 us** |
+| Q8_0 `64x896x4864`, wall time | 14,400 us (CPU), 21,500 us (W8A16 rows) | **1,198 us** |
 | W8A16 `1x2048x2048`, hardware time | **144 us** | 212 us |
 | INT8 `1x512x512`, hardware time | **36 us** | 37 us |
 | INT8 `6x64x64`, wall time | **2 us** (CPU) | 140 us |
@@ -281,8 +304,7 @@ With `M = 1` every weight is used once, so the weight stream sets the time, and 
 
 | Item | Status |
 |---|---|
-| One row per core with `N > 512` | Wrong values on Tensor G6, cause unknown. The planner does not build it |
-| Time per row | About 1.5 us for each row of `512 x 512` on a core, some 15 times the peak MAC rate. Cause unknown |
+| More than 72 rows in a launch | Not built. Weights are the limit, so more rows would raise the throughput |
 | Row batches with `K` other than 512, or for W8A16 | Not built |
 | Fence bit 718 before `0x980` | Not known whether it waits for the previous infeed. The model passes with both readings |
 | Unknown TensorOp fields | `[2226:2200]`, `[2235:2233]`, `[2298:2280]`, `[2369:2356]`: values copied from working streams |

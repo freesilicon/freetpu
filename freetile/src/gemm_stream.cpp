@@ -20,7 +20,6 @@ using detail::set_err;
 constexpr uint32_t kParameterRingBytes = 128u * 1024u;
 constexpr uint32_t kWideRowBytes = 128u;
 constexpr uint32_t kWideRows = 64u;
-constexpr uint32_t kFirstAccumulatorRow = 2u * kGemmWideRing;
 constexpr uint32_t kAccumulatorUnitsPerRow = 4u;
 constexpr uint32_t kAccumulatorRing = 4u;
 constexpr uint32_t kNarrowAlign = 32u;
@@ -40,6 +39,7 @@ uint32_t float_bits(float v) {
     return bits;
 }
 
+uint32_t first_accumulator_row(const GemmStreamPlan& plan) { return 2u * plan.pass_steps; }
 uint32_t activation_bytes(GemmPrecision p) { return p == GemmPrecision::INT8 ? 1u : 2u; }
 uint32_t output_block_bytes(GemmPrecision p) { return p == GemmPrecision::INT8 ? 32u : 128u; }
 
@@ -121,11 +121,14 @@ public:
         }
 
         seq = d_.infeed_seq;
-        for (uint32_t t = 0u; t < plan_.tiles; ++t) {
-            if (t != 0u && p_.row_bytes == 64u) {
+        const size_t turn = plan_.infeed_bytes != 0u ? plan_.infeed_bytes : tile_stream_bytes(0u);
+        const uint32_t infeeds = static_cast<uint32_t>(ceil_div(plan_.weight_bytes, turn));
+        for (uint32_t i = 0u; i < infeeds; ++i) {
+            const uint32_t t = i % plan_.tiles;
+            if (i != 0u && p_.row_bytes == 64u) {
                 emit_infeed_fence(&out->infeed, seq++);
             }
-            emit(&out->infeed, weight_infeed(t, seq++));
+            emit(&out->infeed, weight_infeed(t, i * turn, std::min(turn, tile_stream_bytes(t)), seq++));
             if (plan_.split == GemmSplit::CHANNELS) {
                 emit_channel_split_receives(&out->infeed, t, &seq);
             }
@@ -144,13 +147,13 @@ private:
         return size_t{cores} * plan_.blocks_per_core * plan_.block_bytes;
     }
 
-    uint32_t last_pass_steps() const { return plan_.steps % kGemmWideRing; }
+    uint32_t last_pass_steps() const { return plan_.steps % plan_.pass_steps; }
     uint32_t steps_in_pass(uint32_t pass) const {
-        return std::min(kGemmWideRing, plan_.steps - pass * kGemmWideRing);
+        return std::min(plan_.pass_steps, plan_.steps - pass * plan_.pass_steps);
     }
 
     uint32_t bias_row() const {
-        return kFirstAccumulatorRow + (d_.m > 1u ? plan_.rows_per_core : 0u);
+        return first_accumulator_row(plan_) + (d_.m > 1u ? plan_.rows_per_core : 0u);
     }
 
     template <typename Desc>
@@ -203,11 +206,11 @@ private:
         }
     }
 
-    RingInfeedDesc weight_infeed(uint32_t tile, uint32_t seq) const {
+    // `offset` counts from the start of the weights.
+    RingInfeedDesc weight_infeed(uint32_t tile, size_t offset, size_t bytes, uint32_t seq) const {
         const uint32_t ring_rows = kParameterRingBytes / p_.row_bytes;
-        const uint64_t offset = d_.weight_offset + tile * tile_stream_bytes(0u);
-        const uint64_t base_row = offset / p_.row_bytes;
-        const uint64_t rows = tile_stream_bytes(tile) / p_.row_bytes;
+        const uint64_t base_row = (d_.weight_offset + offset) / p_.row_bytes;
+        const uint64_t rows = bytes / p_.row_bytes;
 
         RingInfeedDesc f;
         f.seq = seq;
@@ -237,13 +240,13 @@ private:
         return f;
     }
 
-    // Fields common to every weight receive: 128 B wide rows into the 12-row ring.
+    // Fields common to every weight receive: 128 B wide rows into the ring of one pass.
     RingReceiveDesc wide_receive(uint32_t tile, uint32_t core_mask, uint32_t seq) const {
         RingReceiveDesc r;
         r.header.tile_mask = 1u << tile;
         r.header.seq = seq;
         r.destination.ring_loop = 1u;
-        r.destination.ring_size = kGemmWideRing;
+        r.destination.ring_size = plan_.pass_steps;
         r.destination.tail_mask = 1u;
         r.destination.tail_bytes_m1 = kWideRowBytes - 1u;
         r.destination.beat_bytes_m1 = kWideRowBytes - 1u;
@@ -273,11 +276,11 @@ private:
     RingReceiveDesc weight_receive(uint32_t tile, uint32_t seq) const {
         RingReceiveDesc r = wide_receive(tile, (1u << p_.cores_per_tile) - 1u, seq);
         Traversal& dst = r.destination;
-        dst.loops[0] = {1, kGemmWideRing - 1u, true};
+        dst.loops[0] = {1, plan_.pass_steps - 1u, true};
         dst.loops[1] = {0, plan_.passes - 1u, false};
         dst.loops[2] = {0, plan_.blocks_per_core - 1u, false};
         if (last_pass_steps() != 0u) {
-            set_short_pass(&dst, 1u, last_pass_steps(), kGemmWideRing, 1u);
+            set_short_pass(&dst, 1u, last_pass_steps(), plan_.pass_steps, 1u);
         }
         if (d_.has_bias) {
             dst.prologue_enable = true;
@@ -295,7 +298,7 @@ private:
     RingReceiveDesc channel_split_receive(uint32_t tile, uint32_t pass, uint32_t core,
                                           uint32_t seq) const {
         RingReceiveDesc r = wide_receive(tile, 1u << core, seq);
-        r.destination.base = (pass % 2u) * kGemmWideRing;
+        r.destination.base = (pass % 2u) * plan_.pass_steps;
         r.destination.loops[0] = {1, steps_in_pass(pass % plan_.passes) - 1u, true};
         r.watchers[0] = wide_release_watcher(core, pass);
         return r;
@@ -410,7 +413,7 @@ private:
             op.header.base_register_enable =
                 kActivationBaseRegisterEnable | kOutputBaseRegisterEnable;
         }
-        op.trips[0] = kGemmWideRing - 1u;
+        op.trips[0] = plan_.pass_steps - 1u;
         op.trips[pass_loop] = pass_trip;
         op.trips[iter_loop] = iter_trip;
         if (rows) {
@@ -424,17 +427,17 @@ private:
         // Activations: 4 B per step, broadcast to all cells. The row loop is present, with one
         // iteration, whenever the last pass is short.
         Traversal& act = op.activation;
-        const int64_t pass_bytes = int64_t{kGemmWideRing} * kActivationBeatBytes;
+        const int64_t pass_bytes = int64_t{plan_.pass_steps} * kActivationBeatBytes;
         const uint32_t act_pass_loop = (rows || short_steps != 0u) ? 2u : 1u;
         act.base = core_bases ? 0u : d_.activation_base;
-        act.loops[0] = {kActivationBeatBytes, kGemmWideRing - 1u, true};
+        act.loops[0] = {kActivationBeatBytes, plan_.pass_steps - 1u, true};
         if (act_pass_loop == 2u) {
             act.loops[1] = {int64_t{d_.k} * activation_bytes(d_.precision), row_trip, true};
         }
         act.loops[act_pass_loop] = {pass_bytes, pass_trip, true};
         act.loops[act_pass_loop + 1u].trip = iter_trip;
         if (short_steps != 0u) {
-            set_short_pass(&act, act_pass_loop, short_steps, kGemmWideRing, kActivationBeatBytes);
+            set_short_pass(&act, act_pass_loop, short_steps, plan_.pass_steps, kActivationBeatBytes);
         }
         act.tail_mask = 1u << pass_loop;
         act.tail_bytes_m1 = kActivationBeatBytes - 1u;
@@ -457,20 +460,20 @@ private:
         out.tail_bytes_m1 = beat - 1u;
         out.beat_bytes_m1 = beat - 1u;
 
-        // Weights: the 12 rows of a pass are read again for every activation row.
+        // Weights: the rows of a pass are read again for every activation row.
         Traversal& wgt = op.weight;
-        wgt.loops[0] = {kActivationBeatBytes, kGemmWideRing - 1u, true};
+        wgt.loops[0] = {kActivationBeatBytes, plan_.pass_steps - 1u, true};
         wgt.ring_loop = pass_loop;
-        wgt.ring_size = kGemmWideRing * kActivationBeatBytes;
+        wgt.ring_size = plan_.pass_steps * kActivationBeatBytes;
         if (short_steps != 0u) {
-            set_short_pass(&wgt, pass_loop, short_steps, kGemmWideRing, kActivationBeatBytes);
+            set_short_pass(&wgt, pass_loop, short_steps, plan_.pass_steps, kActivationBeatBytes);
         }
 
         // Accumulators: one per activation row.
         Traversal& acc = op.accumulator;
         const bool accumulator_at_zero = int8 && !rows;
-        acc.base = accumulator_at_zero ? 0u : kFirstAccumulatorRow * kAccumulatorUnitsPerRow;
-        acc.loops[0].trip = kGemmWideRing - 1u;
+        acc.base = accumulator_at_zero ? 0u : first_accumulator_row(plan_) * kAccumulatorUnitsPerRow;
+        acc.loops[0].trip = plan_.pass_steps - 1u;
         for (uint32_t i = 1u; i <= iter_loop; ++i) {
             wgt.loops[i].trip = op.trips[i];
             acc.loops[i].trip = op.trips[i];
@@ -478,7 +481,9 @@ private:
         if (rows) {
             acc.loops[1].step = kAccumulatorUnitsPerRow;
             acc.loops[1].affects_address = true;
-        } else if (iter_trip != 0u) {
+        }
+        // With one row the next block would start on the accumulator that is still being read out.
+        if (iter_trip != 0u && plan_.rows_per_core == 1u) {
             acc.ring_loop = iter_loop;
             acc.ring_size = kAccumulatorRing;
         }
@@ -597,10 +602,6 @@ bool plan_gemm_stream(const EdgeTpuPacketProfile& profile, const GemmStreamDesc&
     GemmStreamPlan plan;
     plan.depth_group = desc.precision == GemmPrecision::INT8 ? 4u : 2u;
     plan.steps = desc.k / plan.depth_group;
-    plan.passes = static_cast<uint32_t>(ceil_div(plan.steps, kGemmWideRing));
-    if (plan.passes < 2u) {
-        return set_err(err, "K is too small: the GEMM needs more than one 12-step pass");
-    }
     plan.num_cores = options.num_cores;
     plan.blocks = desc.n / kGemmBlockChannels;
     if (desc.m > 1u) {
@@ -608,7 +609,24 @@ bool plan_gemm_stream(const EdgeTpuPacketProfile& profile, const GemmStreamDesc&
         if (uint64_t{plan.num_cores - 1u} * plan.rows_per_core >= desc.m) {
             return set_err(err, "num_cores leaves a core without rows");
         }
-        if (kFirstAccumulatorRow + plan.rows_per_core + (desc.has_bias ? 1u : 0u) > kWideRows) {
+    }
+    if (options.interleave_tiles) {
+        if (desc.m == 1u || plan.num_cores == 1u || desc.has_bias) {
+            return set_err(err, "only a row split without a bias can interleave the tiles");
+        }
+        // Long passes switch accumulators less often. Short ones leave room for more of them.
+        plan.pass_steps = plan.rows_per_core <= kWideRows / 2u ? 16u : 8u;
+        plan.infeed_bytes = size_t{2u} * plan.pass_steps * kWideRowBytes;
+        if (plan.steps % (2u * plan.pass_steps) != 0u) {
+            return set_err(err, "K does not fill whole infeeds");
+        }
+    }
+    plan.passes = static_cast<uint32_t>(ceil_div(plan.steps, plan.pass_steps));
+    if (plan.passes < 2u) {
+        return set_err(err, "K is too small: the GEMM needs more than one pass");
+    }
+    if (desc.m > 1u) {
+        if (first_accumulator_row(plan) + plan.rows_per_core + (desc.has_bias ? 1u : 0u) > kWideRows) {
             return set_err(err, "too many rows per core for the accumulators");
         }
     }
@@ -671,18 +689,25 @@ size_t gemm_stream_weight_offset(const GemmStreamPlan& plan, uint32_t oc, uint32
     const uint32_t g = plan.depth_group;
     const uint32_t k = plan.steps * g;
     if (plan.split != GemmSplit::CHANNELS) {
-        return santafe_weight_offset(oc, ic, k, g, plan.block_bytes != size_t{32u} * k);
+        const size_t at = santafe_weight_offset(oc, ic, k, g, plan.block_bytes != size_t{32u} * k);
+        if (plan.infeed_bytes == 0u) {
+            return at;
+        }
+        const size_t infeed = at / plan.infeed_bytes;
+        const size_t per_tile = plan.blocks_per_core * plan.block_bytes / plan.infeed_bytes;
+        return (infeed % per_tile * plan.tiles + infeed / per_tile) * plan.infeed_bytes +
+               at % plan.infeed_bytes;
     }
     const GemmBlockPlacement at =
         gemm_block_placement(oc / kGemmBlockChannels, plan.num_cores, plan.blocks_per_core);
     const uint32_t cores = at.tile + 1u == plan.tiles ? plan.last_tile_cores : plan.num_cores;
     const uint32_t step = ic / g;
-    const uint32_t pass = step / kGemmWideRing;
-    const uint32_t rows = std::min(kGemmWideRing, plan.steps - pass * kGemmWideRing);
+    const uint32_t pass = step / plan.pass_steps;
+    const uint32_t rows = std::min(plan.pass_steps, plan.steps - pass * plan.pass_steps);
     const size_t row = size_t{at.tile} * plan.num_cores * plan.blocks_per_core * plan.steps +
                        size_t{at.iter} * cores * plan.steps +
-                       size_t{pass} * cores * kGemmWideRing + size_t{at.core} * rows +
-                       step % kGemmWideRing;
+                       size_t{pass} * cores * plan.pass_steps + size_t{at.core} * rows +
+                       step % plan.pass_steps;
     return row * 32u * g + size_t{oc % kGemmBlockChannels} * g + ic % g;
 }
 
@@ -699,7 +724,7 @@ bool pack_gemm_stream_weights(const GemmStreamPlan& plan, const int8_t* weights_
     if (!santafe_pack_weights(weights_nk, bias_n, n, k, plan.depth_group, has_bias, &packed, err)) {
         return false;
     }
-    if (plan.split == GemmSplit::CHANNELS) {
+    if (plan.split == GemmSplit::CHANNELS || plan.infeed_bytes != 0u) {
         const size_t row_bytes = size_t{32u} * plan.depth_group;
         std::vector<uint8_t> interleaved(packed.size(), 0u);
         for (uint32_t block = 0u; block < plan.blocks; ++block) {

@@ -1364,14 +1364,18 @@ inline uint32_t malibu_tile_cores(const freetpu_context* ctx) {
   return ctx->detected_target == FREETPU_TARGET_MALIBU ? ctx->gemm_cores : 0u;
 }
 
-// Weight layout of a tile, part of its cache key: 0 standard, 1 M = 64, 2 W8A16. Bits 8 and up hold
-// the core count when a Tensor G6 core split interleaves the weights.
+// Weight layout of a tile, part of its cache key: 0 standard, 1 M = 64, 2 W8A16, 3 Tensor G6 row batch.
+// Bits 8 and up hold the infeed size of a row batch in KiB, or the core count when a core split with
+// M = 1 interleaves the weights.
 inline uint32_t weight_pack_format(const freetpu_context* ctx, uint32_t hw_m, uint32_t hw_k,
                                    uint32_t hw_n, bool w8a16) {
   uint32_t fmt = w8a16 ? 2u : (is_lt_64x_shape(hw_m, hw_k, hw_n) ? 1u : 0u);
   if (hw_m == 1u && malibu_tile_cores(ctx) > 1u) {
     const uint32_t cores = malibu_split_cores(ctx->gemm_cores, 1u, hw_k, hw_n, w8a16);
     if (cores > 1u) fmt |= cores << 8u;
+  } else if (!w8a16) {
+    const uint32_t infeed_bytes = malibu_batch_infeed_bytes(malibu_tile_cores(ctx), hw_m, hw_k, hw_n);
+    if (infeed_bytes != 0u) fmt = 3u | (infeed_bytes / 1024u) << 8u;
   }
   return fmt;
 }
@@ -1380,6 +1384,12 @@ inline uint32_t weight_pack_format(const freetpu_context* ctx, uint32_t hw_m, ui
 freetpu_status_t pack_tile_weights_into(const freetpu_context* ctx, uint32_t pack_fmt, uint8_t* dst,
                                         uint32_t hw_n, uint32_t hw_k, const int8_t* weights_nk,
                                         WorkerPool* pool) {
+  if ((pack_fmt & 0xFFu) == 3u) {
+    std::vector<uint8_t> by_tile(static_cast<size_t>(hw_n) * hw_k);
+    pack_ext2_for_tile_into(by_tile.data(), hw_n, hw_k, weights_nk, nullptr, false, pool);
+    interleave_malibu_tiles(dst, by_tile.data(), by_tile.size(), (pack_fmt >> 8u) * 1024u);
+    return FREETPU_OK;
+  }
   if (pack_fmt > 0xFFu) {
     return pack_malibu_split_into(dst, hw_n, hw_k, weights_nk, (pack_fmt & 0xFFu) == 2u, ctx->gemm_cores)
                ? FREETPU_OK
@@ -1472,7 +1482,7 @@ std::vector<MSlice> build_m_slices(uint32_t m_dim, uint32_t max_m,
     uint32_t m0 = 0u;
     while (cap >= kMalibuBatchMinRows && m_dim - m0 >= kMalibuBatchMinRows) {
       const uint32_t tm = std::min(cap, m_dim - m0);
-      const uint32_t hw_m = std::max((tm + step - 1u) / step * step, 2u * batch_cores);
+      const uint32_t hw_m = (tm + step - 1u) / step * step;
       out.push_back({m0, tm, hw_m != 64u ? hw_m : 64u + step});
       m0 += tm;
     }

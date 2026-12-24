@@ -31,7 +31,7 @@
 namespace freetile {
 
 constexpr uint32_t kGemmBlockChannels = 32u;  // output channels per core and pass
-constexpr uint32_t kGemmWideRing = 12u;       // K steps per pass; wide memory holds two passes
+constexpr uint32_t kGemmWideRing = 12u;       // default K steps per pass; wide memory holds two passes
 constexpr size_t kGemmBiasHeaderBytes = 128u;
 
 // Byte offset of weight [oc][ic] in the parameter buffer. `g` is 4 for INT8 activations and 2 for
@@ -94,6 +94,11 @@ struct GemmStreamDesc {
 struct GemmStreamOptions {
     uint32_t num_cores = 1u;
     bool allow_unverified = false;  // required for num_cores > 1 or m > 1
+    // Row splits: send the weights to the tiles in turns, two passes at a time, instead of tile after
+    // tile. A tile stops taking weights when its two passes are full, so in the default order the next
+    // tile waits until this one is nearly done and the tiles compute one after another. Needs K steps
+    // in whole infeeds, no bias, and weights in the order of gemm_stream_weight_offset.
+    bool interleave_tiles = false;
 };
 
 enum class GemmSplit : uint8_t { SINGLE_CORE, ROWS, CHANNELS };
@@ -110,9 +115,11 @@ struct GemmStreamPlan {
     uint32_t last_tile_cores = 1u;  // CHANNELS: cores in use on the last tile
     uint32_t depth_group = 0u;      // g
     uint32_t steps = 0u;            // k / g
-    uint32_t passes = 0u;           // ceil(steps / 12)
+    uint32_t pass_steps = kGemmWideRing;
+    uint32_t passes = 0u;           // ceil(steps / pass_steps)
     size_t block_bytes = 0u;
     size_t weight_bytes = 0u;
+    size_t infeed_bytes = 0u;       // interleaved tiles: weights in one infeed, otherwise 0
     // True only for the single-core Tensor G6 shapes that passed on a device.
     bool hardware_verified = false;
 };
@@ -134,8 +141,9 @@ bool plan_gemm_stream(const EdgeTpuPacketProfile& profile, const GemmStreamDesc&
                       std::string* err = nullptr);
 
 // Offset of weight [oc][ic] in the buffer `build_gemm_stream` consumes. SINGLE_CORE and ROWS use
-// santafe_weight_offset. CHANNELS keeps the block placement and interleaves the cores of a tile
-// pass by pass, so in-order receives never wait for a core whose weights come later.
+// santafe_weight_offset, and with interleave_tiles the tiles take turns every `infeed_bytes`.
+// CHANNELS keeps the block placement and interleaves the cores of a tile pass by pass, so in-order
+// receives never wait for a core whose weights come later.
 size_t gemm_stream_weight_offset(const GemmStreamPlan& plan, uint32_t oc, uint32_t ic);
 
 bool pack_gemm_stream_weights(const GemmStreamPlan& plan, const int8_t* weights_nk,

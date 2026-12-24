@@ -882,6 +882,21 @@ bool test_planner() {
                    plan.core_mask == 3u && plan.tiles == 1u,
                "fewer blocks than cores");
 
+    // Interleaved tiles.
+    GemmStreamOptions turns = cores(6u);
+    turns.interleave_tiles = true;
+    CHECK_TRUE(ok(shape(192u, 512u, 512u), turns, g6()) && plan.pass_steps == 16u && plan.passes == 8u &&
+                   plan.infeed_bytes == 4096u,
+               "up to 32 rows per core");
+    CHECK_TRUE(ok(shape(288u, 512u, 512u), turns, g6()) && plan.pass_steps == 8u && plan.passes == 16u &&
+                   plan.infeed_bytes == 2048u,
+               "up to 48 rows per core");
+    CHECK_TRUE(no(shape(289u, 512u, 512u), turns, g6()), "49 rows per core");
+    CHECK_TRUE(no(shape(1u, 512u, 3072u), turns, g6()) && no(shape(12u, 192u, 512u), turns, g6()),
+               "channel split, K that ends inside an infeed");
+    turns.num_cores = 1u;
+    CHECK_TRUE(no(shape(8u, 512u, 512u), turns, g6()), "interleaving needs a row split");
+
     // Shapes.
     CHECK_TRUE(no(shape(0u, 512u, 512u), {}, g6()) && no(shape(1u, 0u, 512u), {}, g6()) &&
                    no(shape(1u, 512u, 0u), {}, g6()) && no(shape(1u, 520u, 512u), {}, g6()) &&
@@ -1092,7 +1107,19 @@ bool run_model(const ModelInput& in, std::vector<int64_t>* sums, std::string* wh
             return fail("bias move and MAC disagree");
         }
 
-        // Per core, 24 weight rows and the bias row, each with the bytes last written.
+        // Per core, two passes of weight rows and the bias row, each with the bytes last written.
+        const uint32_t ring_rows = mac->weight.ring_size / 4u;
+        const int64_t first_acc = *std::min_element(acc.begin(), acc.end());
+        const int64_t last_acc = *std::max_element(acc.begin(), acc.end()) +
+                                 (mac->accumulator.ring_loop != 0u ? mac->accumulator.ring_size : 0u);
+        if (!mac->mode_2222 && (first_acc < int64_t{8u} * ring_rows || last_acc >= 256)) {
+            return fail("accumulators overlap the weights or leave wide memory");
+        }
+        // Tensor G6 returned wrong values when a block started on the only accumulator of the last one.
+        if (row_count == 1u && iter_count > 1u &&
+            (mac->accumulator.ring_loop != pass_loop + 1u || mac->accumulator.ring_size != 4u)) {
+            return fail("blocks share one accumulator");
+        }
         std::array<std::array<Bytes, 64>, 6>& wide = wide_memory[tile];
         std::vector<std::vector<int32_t>> bias(p.cores_per_tile);  // moved so far, 32 per block
         uint32_t bias_moved = 0u;
@@ -1153,10 +1180,11 @@ bool run_model(const ModelInput& in, std::vector<int64_t>* sums, std::string* wh
                         }
                         ring_pos += kWideRowBytes;
                     }
-                    const uint32_t bank = static_cast<uint32_t>(packet_pass % 2u) * 12u;
+                    if (r.desc.destination.ring_size != ring_rows) return fail("ring sizes differ");
+                    const uint32_t bank = static_cast<uint32_t>(packet_pass % 2u) * ring_rows;
                     for (uint32_t i = 0u; i < r.pass_rows[packet_pass]; ++i) {
                         const size_t bytes = kWideRowBytes / expand;
-                        const size_t row = (static_cast<size_t>(r.rows[packet_row++]) + bank) % 24u;
+                        const size_t row = (static_cast<size_t>(r.rows[packet_row++]) + bank) % (2u * ring_rows);
                         if (ring_pos + bytes > ring.size()) return fail("ring stream is too short");
                         for (uint32_t c = 0u; c < p.cores_per_tile; ++c) {
                             if ((r.desc.core_mask >> c) & 1u) {
@@ -1192,8 +1220,8 @@ bool run_model(const ModelInput& in, std::vector<int64_t>* sums, std::string* wh
                         for (uint32_t c = 0u; c < p.cores_per_tile; ++c) {
                             if (((mac->core_mask >> c) & 1u) == 0u) continue;
                             const size_t wide_row =
-                                static_cast<size_t>(wgt[beat]) / 4u + (mac_pass % 2u) * 12u;
-                            const Bytes& cells = wide[c][wide_row % 24u];
+                                static_cast<size_t>(wgt[beat]) / 4u + (mac_pass % 2u) * ring_rows;
+                            const Bytes& cells = wide[c][wide_row % (2u * ring_rows)];
                             if (cells.empty()) return fail("MAC read an unwritten wide row");
                             const bool reg = (mac->header.base_register_enable & 1u) != 0u;
                             const int64_t addr = act[beat] + (reg ? bases[{0u, c}] : 0u) -
@@ -1308,7 +1336,8 @@ bool prepare(const EdgeTpuPacketProfile& p, const GemmStreamDesc& d, const GemmS
     return true;
 }
 
-bool check_stream(const EdgeTpuPacketProfile& p, const GemmStreamDesc& d, uint32_t num_cores) {
+bool check_stream(const EdgeTpuPacketProfile& p, const GemmStreamDesc& d, uint32_t num_cores,
+                  bool interleave_tiles = false) {
     ModelInput in;
     std::vector<int64_t> want;
     std::vector<int64_t> got;
@@ -1317,6 +1346,7 @@ bool check_stream(const EdgeTpuPacketProfile& p, const GemmStreamDesc& d, uint32
     std::snprintf(label, sizeof(label), "%s %ux%ux%u cores=%u: ", p.name, d.m, d.k, d.n, num_cores);
     GemmStreamOptions o = cores(num_cores);
     o.allow_unverified = num_cores > 1u || d.m > 1u;
+    o.interleave_tiles = interleave_tiles;
     CHECK_TRUE(prepare(p, d, o, &in, &want, &err), (label + err).c_str());
     CHECK_TRUE(run_model(in, &got, &err), (label + err).c_str());
     CHECK_TRUE(got == want, (std::string(label) + "wrong product").c_str());
@@ -1351,10 +1381,19 @@ bool check_stream(const EdgeTpuPacketProfile& p, const GemmStreamDesc& d, uint32
     for (const GemmPacket& pkt : in.stream.infeed) {
         const uint32_t lo = pkt.tag == 0x440u ? 48u : 12u;
         CHECK_TRUE(field(pkt.bytes, lo, 20u) == seq++, "infeed sequence IDs are consecutive");
-        count[3] += pkt.tag == 0x980u ? 1u : 0u;
+        if (pkt.tag == 0x980u) {
+            RingInfeedDesc f;
+            CHECK_TRUE(decode_gemm_packet(p, pkt.bytes.data(), pkt.bytes.size(), &f), "0x980");
+            CHECK_TRUE(f.target_mask == 1u << (count[3] % plan.tiles), "tiles take turns");
+            CHECK_TRUE(!interleave_tiles || walk(f.shared_memory).size() * p.row_bytes ==
+                                                size_t{2u} * plan.pass_steps * kWideRowBytes,
+                       "a turn fills the wide memory of a tile");
+            ++count[3];
+        }
         if (pkt.tag == 0x440u && !check_one_hot(pkt)) return false;
     }
-    CHECK_TRUE(count[3] == plan.tiles, "one infeed per tile");
+    CHECK_TRUE(count[3] == (interleave_tiles ? plan.weight_bytes / plan.infeed_bytes : plan.tiles),
+               "infeed count");
     CHECK_TRUE(count[0] == plan.tiles && queued == plan.tile_mask,
                "every infeed finds a queued receive");
     const uint32_t enables = in.stream.mac.header.base_register_enable;
@@ -1406,6 +1445,17 @@ bool test_streams() {
                        !check_stream(g6(), shape(1u, 512u, 512u), c) ||
                        !check_stream(g6(), shape(1u, 128u, 4096u), c) ||
                        !check_stream(g6(), shape(1u, 512u, 1024u, P::W8A16), c))) {
+            return false;
+        }
+    }
+    // Tiles that take turns: 16 steps per pass up to 32 rows on a core, 8 above that. One row per core
+    // with several blocks is a case of its own.
+    for (uint32_t c = 2u; c <= 6u; ++c) {
+        if (!check_stream(g6(), shape(c, 512u, 1024u), c, true) ||
+            !check_stream(g6(), shape(c, 512u, 1024u), c) ||
+            !check_stream(g6(), shape(12u * c - 1u, 512u, 512u), c, true) ||
+            !check_stream(g6(), shape(33u * c, 128u, 96u), c, true) ||
+            !check_stream(g6(), shape(2u * c, 256u, 256u, P::W8A16), c, true)) {
             return false;
         }
     }

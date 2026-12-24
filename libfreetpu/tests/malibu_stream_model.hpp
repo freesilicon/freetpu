@@ -884,6 +884,12 @@ class Device {
         return fail("MAC traversals disagree on the beat count");
       }
       if ((op.core_mask & (op.core_mask + 1u)) != 0u) return fail("MAC core mask has a gap");
+      // On Tensor G6 a block that starts on the only accumulator of the last block corrupts it.
+      const uint32_t blocks = op.trips[pass_loop + 1u] + 1u;
+      const auto& acc = item->d[0];
+      if (blocks > 1u && acc.front() == acc[beats / blocks - 1u] && acc.front() == acc[beats / blocks]) {
+        return fail("MAC blocks share one accumulator");
+      }
     }
     const uint32_t passes = op.trips[pass_loop] + 1u;  // per block
     const uint32_t pass = item->step % passes;
