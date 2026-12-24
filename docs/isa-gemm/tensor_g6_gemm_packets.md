@@ -94,12 +94,16 @@ MAC, PARALLEL_DOT_PRODUCT, HIGH_BANDWIDTH_MAC and PARTIAL_SUM_ADD share this lay
 | `[2199:1822]` | `[2193:1822]` | 6 watchers |
 | **`[2232:2227]`** | `[2224:2221]` | **Core enable** |
 | `[2238:2236]`, `[2241:2239]` | `[2230:2228]`, `[2233:2231]` | Activation type, weight type |
-| `[2246:2243]` | `[2238:2235]` | Element mode: 0, 4, 8, 10, 12 or 14 |
+| `[2225:2223]` | `[2219:2217]` | Compressed weights: 0 off, 1-7 bitmap modes (section 2.3) |
+| `[2242]` | `[2234]` | Wide weight read (section 2.3) |
+| `[2246:2243]` | `[2238:2235]` | Element mode, a lane-disable mask on Tensor G6 (section 2.3) |
+| `[2247]` | `[2239]` | Subtracts the first weight of the row (section 2.3) |
 | `[2263:2248]`, `[2279:2264]` | `[2255:2240]`, `[2271:2256]` | Weight and activation zero point (+128 for INT8) |
 | `[2301:2299]` | `[2293:2291]` | Loops inside one output block `[INFERRED]` |
 | `[2309:2302]` | `[2301:2294]` | Mask of the loops that sum over K `[INFERRED]` |
 | `[2314:2310]`, `[2319:2315]` | `[2306:2302]`, `[2311:2307]` | Active cells - 1, two copies |
 | `[2321]`, `[2322]` | `[2313]`, `[2314]` | Short pass applies to loop 1: activation, weight |
+| `[2369:2362]` | `[2361:2354]` | Output functions (section 2.3) |
 | `[2372:2370]` | `[2364:2362]` | Output type |
 | `[2404:2373]` | `[2396:2365]` | Output scale, fp32 |
 | `[2437:2406]`, `[2474:2443]` | `[2429:2398]`, `[2466:2435]` | Clamp max, clamp min, fp32 |
@@ -123,6 +127,33 @@ Bits `[2531:77]` act as 25-bit registers: register `r` is bits `[101 + 25r : 77 
 
 The base is the last TensorOp issued, **even if it went to other tiles** `[OBSERVED]`. A stream that issues one MAC for tiles 0-4 and another for tile 5 must encode the second against the first. On Tensor G6 a delta against the last TensorOp of tile 5 itself inherits the core mask and the receive count of the first MAC and hangs.
 
+### 2.3 Weight and output modes on Tensor G6
+
+Single-field changes to working `1x512x512` streams, read back with one-hot activations, so output `[n, k]` is the weight the MAC used. Every cell of the 512 x 512 matrix was compared unless a row says otherwise. Not tested on Tensor G5.
+
+| Field | Values | Behavior | Status |
+|---|---|---|---|
+| `[2246:2243]` element mode | 1-15, INT8 | Bit `i` makes weights with `k mod 4 = i` zero | `[OBSERVED]` exact for all 15 |
+| | bits 0 and 2, W8A16 | Zero even and odd `k` | `[OBSERVED]` exact |
+| | bits 1 and 3, W8A16 | Wrong products | do not use |
+| `[2241:2239]` weight type | 3, W8A16 | The 16 weight bits are read as FP16 | `[OBSERVED]` exact |
+| | others, W8A16 | Same output as BF16 | `[OBSERVED]` |
+| `[2242]` | 1, W8A16 | Cells 0-7 of each 32 read the weights of cell `4n`. Cells 8-31 are 0 | `[OBSERVED]` exact, except 256 fixed positions in cells 8-15 that are not 0 |
+| | 1, INT8 | Hangs, with every weight type and activation type | `[OBSERVED]` |
+| `[2247]` | 1, INT8 | `y[n] = clamp(sum over k of a[k] * (w[n, k] - w[n, 0]), -128, 127)` | `[OBSERVED]` exact, also with random activations (32,768 outputs) |
+| | 1, W8A16 | Wrong products | do not use |
+| `[2221:2220]` | 1 | Used by every working stream | `[OBSERVED]` |
+| | 0, 2, 3 | Wrong sums. With 2 the errors are small | do not use |
+| `[2235:2233]` | 1, 2, 4, 7, INT8 | No effect, with every weight type | `[OBSERVED]` |
+| `[2225:2223]` | 1-7 | Reads a bitmap of non-zero weights from the front of the weight bytes, then packed payload **bytes** | `[INFERRED]`, see below |
+| `[2365]` | 1 | Population count of the 32-bit result (INT32, or the FP32 bits) | `[OBSERVED]` exact |
+| `[2362]` | 1 | FP32: biased exponent. INT8: 0 | `[OBSERVED]` exact |
+| `[2364]` | 1 | FP32: no change. INT8: 0 | `[OBSERVED]` exact |
+| `[2367]` | 1 | INT8: result plus 128, wrapped. FP32: 0 | `[OBSERVED]` exact |
+| `[2363]`, `[2366]`, `[2368]`, `[2369]` | 1 | Change the output value; function unknown | `[OPEN]` |
+
+**Bitmap modes.** Each cell takes four mask bits per K step from the start of its own weight bytes. A set bit consumes the next payload byte and a clear bit gives 0. Mode 5 has one bit per weight, mode 4 one per pair and mode 3 one per group of four. The first row follows this rule for 94-97% of cells in modes 4 and 5. Later rows are not explained, and results change by 2-6% between runs, because the reader is not synchronized with the 12-row weight ring. This is sparsity, not a narrower weight type. Weights below 8 bits are widened by `0x4c0` instead (section 4.1).
+
 ---
 
 ## 3. `0x980` RingInfeed: 511 bits (G5 546)
@@ -136,7 +167,11 @@ The base is the last TensorOp issued, **even if it went to other tiles** `[OBSER
 | `[462:438]` | `[495:471]` | Constant 1 |
 | `[468:463]` | `[503:496]` | Ring channel mask |
 | `[485:469]` | `[520:504]` | Target mask: 16 tiles, then the shared-memory endpoint |
+| `[497:486]` | `[532:521]` | No effect seen on weight streams |
 | `[498]`, `[506:499]` | `[533]`, `[541:534]` | UINT8 to BF16 unpack, zero point |
+| `[507]` | `[542]` | FP8 to BF16 unpack; overrides `[498]` and ignores the zero point |
+| `[508]` | `[543]` | FP8 format: 0 E5M2, 1 E4M3FN |
+| `[510:509]` | `[545:544]` | 1 and 2 change nothing, 3 hangs the stream |
 
 The target mask is in ring order: tile `t` is bit `SNAKE[t]` with `SNAKE = 0,1,2,3,7,6,5,4,8,9,10,11,15,14,13,12`.
 
@@ -149,6 +184,25 @@ A weight stream starts at byte `off` and holds `rows = bytes / 64`. The ring has
 | Short pass, if `rows mod 2048 != 0` | `rows mod 2048 - 1`, loop 1, skip `2048 - rows mod 2048` |
 | Watcher 0 | flag 1, target `1 + off / 64`, increment 1 |
 
+### 3.1 Weight formats of a 16-bit GEMM (Tensor G6)
+
+The MAC, the receives and the element order are the same for every row. Only the unpack bits and the number of stored bytes change.
+
+| Stored weight | `[498]` | `[507]` | `[508]` | Bytes per weight | Value |
+|---|---|---|---|---:|---|
+| UINT8 | 1 | 0 | 0 | 1 | `byte - [506:499]` |
+| FP8 E5M2 | any | 1 | 0 | 1 | IEEE-style, bias 15. Exponent 31 holds infinities and NaNs |
+| FP8 E4M3FN | any | 1 | 1 | 1 | Bias 7. `0x7F` and `0xFF` are NaN, no infinities |
+| BF16 | 0 | 0 | 0 | 2 | Little-endian BF16 |
+
+Weight `[n, k]` is element `(n / 32) * 32 * K + (k / 2) * 64 + (n % 32) * 2 + k % 2` for all four, with integer division. Multiply by 2 for the BF16 byte offset.
+
+- **FP8** `[OBSERVED]`: all 256 codes, including subnormals and signed zeros, match the format definition on every weight of `512x512`, `1536x512` and `512x1536` streams. Products with random activations are exact for the same shapes (64 rows each).
+- **BF16** `[OBSERVED]`: subnormals become a signed zero. With exponent 255, mantissa bit 6 set gives NaN and clear gives a signed infinity, even if other mantissa bits are set. All 262,144 weights match this rule.
+- A weight that is infinity or NaN does not affect the output when its activation is 0 `[OBSERVED]`.
+- FP8 takes the same time as UINT8: 38 us of hardware time for `512x512` and 51-52 us for the two larger shapes. BF16 takes 38 and 54 us.
+- 4-bit and 2-bit weights do not decode here. No value of `[510:498]` that was tried splits a byte, and every stream with half or a quarter of the bytes hung unless a `0x4c0` widened it (section 4.1).
+
 ---
 
 ## 4. Tile DMA, `0x700` and `0x6c0`
@@ -158,7 +212,7 @@ A weight stream starts at byte `off` and holds `rows = bytes / 64`. The ring has
 | `0x5c0` mesh | 1,828 (1,560) | Produce `[765:762]`, `[769:766]`; watchers from 770; mask `[1826:1795]` (`[1558:1527]`): 34 on G6, 18 on G5 |
 | `0x400` ring transmit | 1,013 (883) | Produce `[481:478]`, `[485:482]`; watchers from 486; channel mask `[995:990]` (`[865:858]`); target mask `[1012:996]` (`[882:866]`) in ring order |
 | `0x440`, `0x480` ring receive | 1,079 (947) | Produce `[481:478]`; watchers from 482; channel mask `[991:986]` (`[861:854]`); **to wide memory** `[992]` (`[862]`); byte filter from 993 (863); **core mask** `[1078:1073]` (`[946:943]`) |
-| `0x4c0` narrow to wide | 1,405 (1,269) | Produce `[803:800]`; watchers from 804; core mask `[1404:1399]` (`[1268:1265]`) |
+| `0x4c0` narrow to wide | 1,405 (1,269) | Produce `[803:800]`; watchers from 804; unpack `[1398:1385]` (`[1264:1251]`, section 4.1); core mask `[1404:1399]` (`[1268:1265]`) |
 | `0x500` wide to narrow | 1,250 (1,114) | Produce `[693:690]`; watchers from 694; core mask `[1249:1244]` (`[1113:1110]`) |
 | `0x3c0` narrow copy | 1,971 (1,707) | Produce `[675:672]`, `[679:676]`; watchers from 680 and 1300 (1168); fill bytes `[1931:1924]`, `[1939:1932]` (`[1667:1660]`, `[1675:1668]`) |
 | `0x700` LoadTtu | 596 (594) | Short pass `[560:535]`, `[563:561]`, `[589:564]`; core mask `[595:590]` (`[593:590]`) |
@@ -170,6 +224,49 @@ A weight stream starts at byte `off` and holds `rows = bytes / 64`. The ring has
 - `0x5c0` occupies **17 flits (272 B)** on Tensor G6 although its fields fill 15. Keep the two zero flits `[OPEN: reason]`.
 - With "to wide memory" set, `0x440` addresses count 128 B rows, one row across 32 cells.
 - `0x6c0` registers: 0 activation base, 2 output base. Known streams set the packet base to 0, so it is not established whether the register replaces the base or adds to it. Keep it 0.
+
+### 4.1 Unpack in `0x4c0`: 1-, 2-, 4- and 8-bit weights (Tensor G6)
+
+`0x4c0` can widen elements while it copies them from narrow memory to the 128 B wide rows that the MAC reads. The positions for Tensor G5 follow from the shared field order. The behavior was tested on Tensor G6 only.
+
+| G6 bits | G5 bits | Field |
+|---|---|---|
+| `[1386:1385]` | `[1252:1251]` | Conversion. 1: the element minus the zero point, as BF16. 0, 2 and 3 act the same and use `[1398:1397]` |
+| `[1394:1387]` | `[1260:1253]` | Zero point, used by conversion 1 only |
+| `[1396:1395]` | `[1262:1261]` | Source element width: 0, 1, 2, 3 = 1, 2, 4, 8 bits |
+| `[1397]` | `[1263]` | 0: zero-extend the element to a byte. 1: read the element as an FP8 code and convert it to BF16 |
+| `[1398]` | `[1264]` | FP8 format: 0 E5M2, 1 E4M3FN. No effect when `[1397]` is 0 |
+
+- Elements are packed **lowest bits first**. Element `e` is `(bytes[e * bits / 8] >> (e * bits % 8)) & (2^bits - 1)`.
+- `e` is the element index of the 8-bit stream: section 5 without a bias.
+- The source beat must hold exactly one wide row, or the packet hangs: `beat = 128 * source bits / output bits`. That is 32 B for 4-bit to BF16, 16 B for 2-bit to BF16, 64 B for 4-bit to bytes and 32 B for 2-bit to bytes.
+- `[OBSERVED]`: every combination above that is needed for a weight format was read back with one-hot activations on a `512x512` stream, with no mismatch in 262,144 weights.
+
+**A stream with 4-bit or 2-bit weights** differs from an 8-bit one in four places. `build_gemm_stream` makes it when `GemmStreamDesc::weight_bits` is 4 or 2.
+
+| Packet | Change |
+|---|---|
+| `0x980` | No unpack: `[510:498]` = 0. The stream has `K * N * bits / 8` bytes |
+| `0x440` | Writes narrow memory in 64 B beats with a core mask of 1. One completion (flag 14) for each 12-step pass |
+| `0x4c0` | One packet for all tiles, before the MAC. Pass `p` waits for flag 14 = activation receives + 1 + `p`, and for the MAC to free the 12-row ring: flag 1, target `p - 1`, with the unknown watcher bit **clear**. With that bit set, as in `0x440`, it hangs |
+| MAC | Waits for the `0x4c0` completions: **flag 13**, target 1, increment 1. INT8 weight zero point 8 (4-bit) or 2 (2-bit) |
+
+A 16-bit GEMM uses conversion 1 with zero point 8 or 2. An INT8 GEMM uses conversion 0.
+
+Hardware time of `1xKx512` with 16-bit activations, median of 256 launches, in microseconds. Two runs agree to 1 us. All 131,072 outputs of each run are exact and the kernel log has no TPU faults.
+
+| `K` | 8-bit, unpack in `0x980` | 8-bit, unpack in `0x4c0` | 4-bit | 2-bit |
+|---:|---:|---:|---:|---:|
+| 512 | 38 | 35 | 33 | 32-33 |
+| 1024 | 44-45 | 40 | 36 | 34 |
+| 1536 | 51 | 44-45 | 39 | 36 |
+| 2048 | 58 | 49 | 41-42 | 38 |
+
+`0x4c0` is faster than `0x980` for the same 8-bit weights. The likely reason is that `0x980` doubles the bytes before the ring and `0x4c0` after it `[INFERRED]`.
+
+With INT8 activations, `1x512x512` takes 33 us with 4-bit weights, 32 us with 2-bit weights and 35 us with ordinary 8-bit weights. All 131,072 outputs of each run are exact, including those that saturate.
+
+**Limits.** Built and tested for `M = 1`, one core, no bias and `N <= 512`, which is one output block per tile. A larger `N` needs another loop in both `0x4c0` traversals. The packed weights of a tile must fit in narrow memory together with its activations and outputs.
 
 ---
 
@@ -235,7 +332,7 @@ The stages around the GEMM body are the single-core packets with these edits:
 
 | Test | Covers |
 |---|---|
-| [`test_edgetpu_gemm.cpp`](../../freetile/tests/test_edgetpu_gemm.cpp) | The GEMM body on a per-tile model: in-order receives, sync targets, two-pass wide memory, per-core bases, and a bias that changes on every call |
+| [`test_edgetpu_gemm.cpp`](../../freetile/tests/test_edgetpu_gemm.cpp) | The GEMM body on a per-tile model: in-order receives, sync targets, two-pass wide memory, per-core bases, and a bias that changes on every call. Field positions, packing and packets of the FP8, 4-bit and 2-bit streams |
 | [`freetpu_malibu_multicore_test.cpp`](../../libfreetpu/tests/freetpu_malibu_multicore_test.cpp) | Whole programs, all seven chunks, with random interleavings of the tile engines. The model accepts the single-core streams that ran on hardware, computes exact results for every split and rejects broken streams. A simulated device behind the runtime covers weight packing, registration and submission |
 | [`test_buenos_parity.cpp`](../../freetile/tests/test_buenos_parity.cpp) | Packets against `libfreetpu` and against the Tensor G5 row loops |
 
@@ -285,4 +382,4 @@ With `M = 1` every weight is used once, so the weight stream sets the time, and 
 | Time per row | About 1.5 us for each row of `512 x 512` on a core, some 15 times the peak MAC rate. Cause unknown |
 | Row batches with `K` other than 512, or for W8A16 | Not built |
 | Fence bit 718 before `0x980` | Not known whether it waits for the previous infeed. The model passes with both readings |
-| Unknown TensorOp fields | `[2226:2200]`, `[2235:2233]`, `[2298:2280]`, `[2369:2356]`: values copied from working streams |
+| Unknown TensorOp fields | `[2222]`, `[2219:2200]`, `[2226]`, `[2298:2280]`, `[2361:2356]`, `[2363]`, `[2366]`, `[2369:2368]`: values copied from working streams |

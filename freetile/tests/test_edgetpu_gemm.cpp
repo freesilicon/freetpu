@@ -335,7 +335,7 @@ bool test_field_positions() {
     FIELD(TensorOpDesc, d.core_mask = 9u, 2227u, 2221u, 4u, 9u);
     FIELD(TensorOpDesc, d.activation_type = OperandType::INT32, 2236u, 2228u, 3u, 5u);
     FIELD(TensorOpDesc, d.weight_type = OperandType::BF16, 2239u, 2231u, 3u, 2u);
-    FIELD(TensorOpDesc, d.element_mode = 14u, 2243u, 2235u, 4u, 14u);
+    FIELD(TensorOpDesc, d.element_mode = 15u, 2243u, 2235u, 4u, 15u);
     FIELD(TensorOpDesc, d.weight_zero_point = 0xBEEFu, 2248u, 2240u, 16u, 0xBEEFu);
     FIELD(TensorOpDesc, d.activation_zero_point = 0xBEEFu, 2264u, 2256u, 16u, 0xBEEFu);
     FIELD(TensorOpDesc, d.active_cells_a_m1 = 31u, 2310u, 2302u, 5u, 31u);
@@ -373,6 +373,9 @@ bool test_field_positions() {
     FIELD(RingInfeedDesc, d.target_mask = kRingSharedMemoryTarget, 485u, 520u, 1u, 1u);
     FIELD(RingInfeedDesc, d.unpack_u8_to_bf16 = true, 498u, 533u, 1u, 1u);
     FIELD(RingInfeedDesc, d.unpack_zero_point = 0xFFu, 499u, 534u, 8u, 0xFFu);
+    FIELD(RingInfeedDesc, d.unpack_fp8_to_bf16 = true, 507u, 542u, 1u, 1u);
+    FIELD(RingInfeedDesc, d.unpack_fp8_e4m3fn = true, 508u, 543u, 1u, 1u);
+    FIELD(RingInfeedDesc, d.mode_509 = 3u, 509u, 544u, 2u, 3u);
 
     FIELD(MeshTransferDesc, d.source.base = 0xFFFFFu, 77u, 77u, 20u, 0xFFFFFu);
     FIELD(MeshTransferDesc, d.destination.base = 0xFFFFFu, 419u, 419u, 20u, 0xFFFFFu);
@@ -401,6 +404,11 @@ bool test_field_positions() {
     FIELD(NarrowToWideDesc, d.produce.enable = true, 800u, 800u, 1u, 1u);
     FIELD(NarrowToWideDesc, d.watchers[0].flag = 31u, 804u, 804u, 5u, 31u);
     FIELD(NarrowToWideDesc, d.core_mask = 0xFu, 1399u, 1265u, 4u, 0xFu);
+    FIELD(NarrowToWideDesc, d.conversion = 3u, 1385u, 1251u, 2u, 3u);
+    FIELD(NarrowToWideDesc, d.zero_point = 0xFFu, 1387u, 1253u, 8u, 0xFFu);
+    FIELD(NarrowToWideDesc, d.source_bits_log2 = 3u, 1395u, 1261u, 2u, 3u);
+    FIELD(NarrowToWideDesc, d.fp8_to_bf16 = true, 1397u, 1263u, 1u, 1u);
+    FIELD(NarrowToWideDesc, d.fp8_e4m3fn = true, 1398u, 1264u, 1u, 1u);
 
     FIELD(WideToNarrowDesc, d.destination.base = 0x3FFFFu, 306u, 306u, 18u, 0x3FFFFu);
     FIELD(WideToNarrowDesc, d.produce.enable = true, 690u, 690u, 1u, 1u);
@@ -555,7 +563,7 @@ bool test_round_trips() {
         if (!flip_every_bit<TensorOpDesc>(*p, b, [&](uint32_t i) {
                 const uint32_t s = i + shift;
                 return (i >= 6u && i < 12u) || (i >= 39u && i < 48u) || i == 76u || i >= bits ||
-                       i == core_lo || (s >= 2243u && s < 2247u) || s == 2405u ||
+                       i == core_lo || s == 2405u ||
                        (s >= 2438u && s < 2443u) || (s >= 2475u && s < 2480u);
             })) {
             return false;
@@ -670,7 +678,8 @@ bool test_rejections() {
     REJECT(g6(), TensorOpDesc, (d.activation.loops[0] = {1 << 19, 7u, true}));
     REJECT(g6(), TensorOpDesc, d.weight.tail_mask = 1u);
     REJECT(g6(), TensorOpDesc, d.activation.prologue_enable = true);
-    REJECT(g6(), TensorOpDesc, d.element_mode = 6u);
+    REJECT(g6(), TensorOpDesc, d.element_mode = 16u);
+    REJECT(g6(), RingInfeedDesc, d.mode_509 = 4u);
     REJECT(g6(), TensorOpDesc, d.activation_type = static_cast<OperandType>(6u));
     REJECT(g6(), TensorOpDesc, d.output_type = static_cast<OutputType>(7u));
     REJECT(g6(), TensorOpDesc, d.opcode = static_cast<TensorOpcode>(0x1000u));
@@ -696,6 +705,7 @@ bool test_rejections() {
     REJECT(g6(), RingReceiveDesc, d.core_mask = 0x40u);
     REJECT(g6(), RingReceiveDesc, d.destination.loops[4].step = 1);
     REJECT(g6(), NarrowToWideDesc, d.destination.base = 1u << 12u);
+    REJECT(g6(), NarrowToWideDesc, d.source_bits_log2 = 4u);
     REJECT(g6(), WideToNarrowDesc, d.destination.beat_bytes_m1 = 1u);
     REJECT(g6(), LoadTtuDesc, d.core_mask = 0u);
     REJECT(g6(), LoadTtuDesc, d.traversal.ring_size = 1u);
@@ -1423,6 +1433,226 @@ bool test_streams() {
            check_stream(g5(), shape(1u, 512u, 2048u), 4u);
 }
 
+// An FP8 stream is the W8A16 stream with other unpack bits in 0x980, and codes go to the same offsets.
+bool test_fp8_streams() {
+    using P = GemmPrecision;
+    std::string err;
+    for (uint32_t c : {1u, 6u}) {
+        GemmStreamDesc d = shape(1u, 512u, 1024u, P::W8A16);
+        GemmStream base;
+        CHECK_TRUE(build_gemm_stream(g6(), d, cores(c), &base, &err), err.c_str());
+        for (P p : {P::FP8_E5M2_A16, P::FP8_E4M3FN_A16}) {
+            d.precision = p;
+            GemmStream s;
+            CHECK_TRUE(build_gemm_stream(g6(), d, cores(c), &s, &err), err.c_str());
+            CHECK_TRUE(s.compute.size() == base.compute.size() && s.infeed.size() == base.infeed.size(),
+                       "same packet count");
+            for (size_t i = 0u; i < s.compute.size(); ++i) {
+                CHECK_TRUE(s.compute[i].bytes == base.compute[i].bytes, "same compute packets");
+            }
+            for (size_t i = 0u; i < s.infeed.size(); ++i) {
+                Bytes want = base.infeed[i].bytes;
+                if (s.infeed[i].tag == 0x980u) {
+                    // [498] = 0, [506:499] = 0, [507] = 1, [508] = E4M3FN, [510:509] = 0.
+                    CHECK_TRUE(field(want, 498u, 13u) == (1u | (128u << 1u)), "UINT8 unpack");
+                    CHECK_TRUE(field(s.infeed[i].bytes, 498u, 13u) ==
+                                   (p == P::FP8_E4M3FN_A16 ? 0x600u : 0x200u),
+                               "FP8 unpack");
+                    for (uint32_t bit = 498u; bit < 511u; ++bit) {
+                        const uint32_t v = static_cast<uint32_t>(field(s.infeed[i].bytes, bit, 1u));
+                        want[bit / 8u] = static_cast<uint8_t>(
+                            (want[bit / 8u] & ~(1u << (bit % 8u))) | (v << (bit % 8u)));
+                    }
+                }
+                CHECK_TRUE(s.infeed[i].bytes == want, "only the unpack bits differ");
+            }
+
+            Bytes codes(size_t{d.n} * d.k);
+            for (size_t i = 0u; i < codes.size(); ++i) {
+                codes[i] = static_cast<uint8_t>((i * 2654435761u) >> 13u);
+            }
+            Bytes packed;
+            CHECK_TRUE(pack_gemm_stream_fp8_weights(s.plan, codes.data(), &packed, &err), err.c_str());
+            CHECK_TRUE(packed.size() == s.plan.weight_bytes, "one byte per weight");
+            for (uint32_t oc = 0u; oc < d.n; ++oc) {
+                for (uint32_t ic = 0u; ic < d.k; ++ic) {
+                    CHECK_TRUE(packed[gemm_stream_weight_offset(s.plan, oc, ic)] ==
+                                   codes[size_t{oc} * d.k + ic],
+                               "codes are stored unchanged");
+                }
+            }
+            CHECK_TRUE(!pack_gemm_stream_fp8_weights(s.plan, nullptr, &packed) &&
+                           !pack_gemm_stream_fp8_weights(s.plan, codes.data(), nullptr),
+                       "null packing arguments");
+        }
+    }
+    GemmStreamPlan plan;
+    CHECK_TRUE(plan_gemm_stream(g6(), shape(1u, 512u, 512u, P::FP8_E5M2_A16), {}, &plan) &&
+                   plan.hardware_verified,
+               "FP8 512x512 ran on Tensor G6");
+    CHECK_TRUE(plan_gemm_stream(g6(), shape(1u, 1536u, 512u, P::FP8_E4M3FN_A16), {}, &plan) &&
+                   plan.hardware_verified,
+               "FP8 1536x512 ran on Tensor G6");
+    CHECK_TRUE(plan_gemm_stream(g6(), shape(1u, 1024u, 1024u, P::FP8_E5M2_A16), {}, &plan) &&
+                   !plan.hardware_verified,
+               "other FP8 shapes are not claimed");
+    CHECK_TRUE(!plan_gemm_stream(g5(), shape(1u, 512u, 512u, P::FP8_E4M3FN_A16), {}, &plan, &err),
+               "FP8 is not claimed for G5");
+    Bytes packed;
+    const Bytes codes(512u * 512u);
+    CHECK_TRUE(plan_gemm_stream(g6(), shape(1u, 512u, 512u), {}, &plan) &&
+                   !pack_gemm_stream_fp8_weights(plan, codes.data(), &packed, &err),
+               "FP8 codes do not fit an INT8 plan");
+    for (uint32_t bits : {4u, 2u}) {
+        GemmStreamDesc sub = shape(1u, 512u, 512u, P::W8A16);
+        sub.weight_bits = bits;
+        sub.output_base = 0x1000u;
+        sub.weight_staging_base = 0x4000u;
+        sub.activation_receives = 16u;
+        CHECK_TRUE(plan_gemm_stream(g6(), sub, {}, &plan, &err) &&
+                       !pack_gemm_stream_fp8_weights(plan, codes.data(), &packed, &err),
+                   "FP8 codes reject sub-byte weight plans");
+    }
+    return true;
+}
+
+// Weights below 8 bits: a narrow staging receive per tile, one 0x4c0 that widens them, and a MAC that
+// waits for the 0x4c0.
+bool test_sub_byte_streams() {
+    using P = GemmPrecision;
+    std::string err;
+    for (P p : {P::W8A16, P::INT8}) {
+        for (uint32_t bits : {4u, 2u}) {
+            for (uint32_t k : {512u, 1536u}) {
+                GemmStreamDesc d = shape(1u, k, 512u, p);
+                d.weight_bits = bits;
+                d.output_base = 0x1000u;
+                d.weight_staging_base = 0x4000u;
+                d.activation_receives = 16u;
+                GemmStream s;
+                CHECK_TRUE(build_gemm_stream(g6(), d, {}, &s, &err), err.c_str());
+                const uint32_t group = p == P::INT8 ? 4u : 2u;
+                const uint32_t beat = 4u * group * bits;  // bytes of 32 channels at one K step
+                const uint32_t steps = k / group;
+                const uint32_t passes = (steps + 11u) / 12u;
+                const uint32_t short_steps = steps % 12u;
+                CHECK_TRUE(s.plan.weight_bytes == size_t{k} * 512u * bits / 8u, "packed size");
+                CHECK_TRUE(s.plan.hardware_verified == (p == P::W8A16 || k == 512u),
+                           "only shapes that ran are claimed");
+
+                uint32_t receives = 0u;
+                uint32_t widens = 0u;
+                for (const GemmPacket& packet : s.compute) {
+                    if (packet.tag == 0x440u) {
+                        RingReceiveDesc r;
+                        CHECK_TRUE(decode_gemm_packet(g6(), packet.bytes.data(), packet.bytes.size(),
+                                                      &r, &err), err.c_str());
+                        CHECK_TRUE(widens == 0u && !r.to_wide_memory && r.core_mask == 1u &&
+                                       r.destination.base == 0x4000u,
+                                   "one core receives into narrow memory before the 0x4c0");
+                        CHECK_TRUE(r.destination.loops[0].trip == 12u * beat / 64u - 1u &&
+                                       r.destination.loops[1].step == 12 * int64_t{beat} &&
+                                       r.destination.loops[1].trip == passes - 1u,
+                                   "12 steps per pass");
+                        CHECK_TRUE(short_steps == 0u ||
+                                       r.destination.last_trip == short_steps * beat / 64u - 1u,
+                                   "short last receive");
+                        for (const SyncWatcher& w : r.watchers) {
+                            CHECK_TRUE(!w.enable, "narrow memory holds the whole stream");
+                        }
+                        ++receives;
+                    } else if (packet.tag == 0x4C0u) {
+                        NarrowToWideDesc w;
+                        CHECK_TRUE(decode_gemm_packet(g6(), packet.bytes.data(), packet.bytes.size(),
+                                                      &w, &err), err.c_str());
+                        CHECK_TRUE(w.header.tile_mask == 0xFFFFu && w.core_mask == 0x3Fu,
+                                   "every tile, every core");
+                        CHECK_TRUE(w.source.beat_bytes_m1 == beat - 1u &&
+                                       w.destination.beat_bytes_m1 == 127u,
+                                   "a source beat fills one wide row");
+                        CHECK_TRUE(w.source_bits_log2 == (bits == 4u ? 2u : 1u) && !w.fp8_to_bf16,
+                                   "source width");
+                        CHECK_TRUE(p == P::INT8 ? w.conversion == 0u
+                                                : w.conversion == 1u && w.zero_point == 1u << (bits - 1u),
+                                   "bytes for INT8, BF16 minus the zero point otherwise");
+                        CHECK_TRUE(w.destination.ring_loop == 1u && w.destination.ring_size == 12u,
+                                   "12-row ring");
+                        CHECK_TRUE(w.watchers[0].flag == 14u && w.watchers[0].target == 17 &&
+                                       w.watchers[1].flag == 1u && !w.watchers[1].unknown_flag &&
+                                       w.watchers[1].target == -1 && w.watchers[1].destination,
+                                   "waits for a pass to arrive and for the MAC to free the ring");
+                        ++widens;
+                    } else if (packet.tag == 0x980u) {
+                        CHECK_TRUE(false, "infeed in the compute section");
+                    }
+                }
+                CHECK_TRUE(receives == 16u && widens == 1u, "one receive per tile, one 0x4c0");
+                CHECK_TRUE(s.mac.watchers[0].flag == 13u && s.mac.watchers[0].target == 1,
+                           "the MAC waits for the 0x4c0");
+                CHECK_TRUE(p != P::INT8 || s.mac.weight_zero_point == 1u << (bits - 1u),
+                           "INT8 zero point");
+                for (const GemmPacket& packet : s.infeed) {
+                    if (packet.tag == 0x980u) {
+                        CHECK_TRUE(field(packet.bytes, 498u, 13u) == 0u, "the infeed does not unpack");
+                    }
+                }
+
+                std::vector<int8_t> w(size_t{k} * 512u);
+                const int32_t half = 1 << (bits - 1u);
+                for (size_t i = 0u; i < w.size(); ++i) {
+                    w[i] = static_cast<int8_t>(
+                        static_cast<int32_t>(((i * 2654435761u) >> 13u) % (1u << bits)) - half);
+                }
+                Bytes packed;
+                CHECK_TRUE(pack_gemm_stream_weights(s.plan, w.data(), nullptr, &packed, &err), err.c_str());
+                CHECK_TRUE(packed.size() == s.plan.weight_bytes, "packed weights fill the stream");
+                for (uint32_t n = 0u; n < 512u; ++n) {
+                    for (uint32_t c = 0u; c < k; ++c) {
+                        // The order that was read back from the device, with elements packed LSB first.
+                        const size_t e = size_t{n / 32u} * 32u * k +
+                                         size_t{c / group} * 32u * group + (n % 32u) * group + c % group;
+                        const int32_t got = (packed[e * bits / 8u] >> (e * bits % 8u)) &
+                                            ((1 << bits) - 1);
+                        CHECK_TRUE(got - half == w[size_t{n} * k + c], "weight bit position");
+                        CHECK_TRUE(gemm_stream_weight_offset(s.plan, n, c) == e * bits / 8u,
+                                   "weight byte offset");
+                    }
+                }
+                w[7] = static_cast<int8_t>(half);
+                CHECK_TRUE(!pack_gemm_stream_weights(s.plan, w.data(), nullptr, &packed, &err),
+                           "a weight that does not fit is rejected");
+                CHECK_TRUE(!pack_gemm_stream_weights(s.plan, nullptr, nullptr, &packed, &err), "null weights");
+            }
+        }
+    }
+
+    GemmStreamDesc ok = shape(1u, 512u, 512u, P::W8A16);
+    ok.weight_bits = 4u;
+    ok.output_base = 0x1000u;
+    ok.weight_staging_base = 0x4000u;
+    GemmStreamPlan plan;
+    CHECK_TRUE(plan_gemm_stream(g6(), ok, {}, &plan, &err), err.c_str());
+    CHECK_TRUE(!plan_gemm_stream(g5(), ok, {}, &plan, &err), "not claimed for G5");
+    CHECK_TRUE(!plan_gemm_stream(g6(), ok, cores(2u), &plan, &err), "one core only");
+    const auto rejects = [&](GemmStreamDesc d) { return !plan_gemm_stream(g6(), d, {}, &plan, &err); };
+    GemmStreamDesc bad = ok;
+    bad.weight_bits = 3u;
+    CHECK_TRUE(rejects(bad), "3-bit weights");
+    bad = ok;
+    bad.n = 1024u;
+    CHECK_TRUE(rejects(bad), "one output block per tile");
+    bad = ok;
+    bad.precision = P::FP8_E5M2_A16;
+    CHECK_TRUE(rejects(bad), "FP8 codes are 8 bits");
+    bad = ok;
+    bad.weight_staging_base = 0x4020u;
+    CHECK_TRUE(rejects(bad), "staging alignment");
+    bad = ok;
+    bad.weight_staging_base = 0u;
+    CHECK_TRUE(rejects(bad), "staging over the activations");
+    return true;
+}
+
 // The bias changes on every call and wide memory keeps the previous one, so a bias move that does not
 // wait for the first weight pass returns a stale bias.
 bool test_changing_bias() {
@@ -1593,7 +1823,7 @@ bool test_model_controls() {
 int main() {
     if (!test_packet_sizes() || !test_reference_packets() || !test_field_positions() ||
         !test_round_trips() || !test_delta_form() || !test_rejections() || !test_weight_packing() ||
-        !test_planner() || !test_streams() || !test_changing_bias() || !test_uneven_split_deltas() ||
+        !test_planner() || !test_streams() || !test_fp8_streams() || !test_sub_byte_streams() || !test_changing_bias() || !test_uneven_split_deltas() ||
         !test_model_controls()) {
         return 1;
     }

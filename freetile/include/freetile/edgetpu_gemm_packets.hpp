@@ -134,7 +134,7 @@ struct TensorOpDesc {
     OperandType activation_type = OperandType::INT8;
     OperandType weight_type = OperandType::INT8;
     bool mode_2242 = false;
-    uint32_t element_mode = 0u;  // 0, 4, 8, 10, 12 or 14
+    uint32_t element_mode = 0u;  // 4 bits. G6 INT8: bit i drops K lane i of each group of 4
     bool mode_2247 = false;
     uint32_t weight_zero_point = 0u;      // +128 offset for INT8
     uint32_t activation_zero_point = 0u;  // +128 offset for INT8
@@ -178,10 +178,14 @@ struct RingInfeedDesc {
     uint32_t constant_438 = 1u;  // 25 bits, 1 in every known stream
     uint32_t channel_mask = 0u;
     uint32_t target_mask = 0u;   // natural tile order | kRingSharedMemoryTarget
-    uint32_t mode_486 = 0u;      // 12 bits
-    bool unpack_u8_to_bf16 = false;
+    uint32_t mode_486 = 0u;      // 12 bits, no effect seen on G6 weight streams
+    // Weight unpack. Every mode writes 16-bit BF16 elements in stream order. With all of them off
+    // the stream is copied unchanged, so it can carry BF16 weights itself.
+    bool unpack_u8_to_bf16 = false;      // BF16(byte - unpack_zero_point)
     uint32_t unpack_zero_point = 0u;
-    uint32_t mode_507 = 0u;      // 4 bits
+    bool unpack_fp8_to_bf16 = false;     // G6: overrides the UINT8 unpack, ignores the zero point
+    bool unpack_fp8_e4m3fn = false;      // G6: 0 E5M2, 1 E4M3FN. No effect without the bit above
+    uint32_t mode_509 = 0u;              // 2 bits. G6: 1 and 2 change nothing, 3 hangs the stream
 };
 
 struct MeshTransferDesc {  // 0x5c0
@@ -231,9 +235,17 @@ struct NarrowToWideDesc {  // 0x4c0
     std::array<SyncWatcher, 8> watchers{};
     std::array<uint32_t, 7> cell_stride{};  // widths 4, 7, 7, 5, 4, 5, 5
     uint32_t cell_stride_tail = 0u;
-    uint32_t conversion = 0u;  // 2 bits
+    // Unpack, proven on G6. Source elements are 1 << source_bits_log2 bits wide, lowest bits first.
+    //   conversion 1:                BF16(element - zero_point)
+    //   conversion 0, 2 or 3:        the element as a byte, or with fp8_to_bf16 the element as an
+    //                                FP8 code converted to BF16
+    // The source beat must be destination beat * source width / destination width, or the packet
+    // hangs.
+    uint32_t conversion = 0u;        // 2 bits
     uint32_t zero_point = 0u;
-    uint32_t mode_1395 = 0u;  // 4 bits
+    uint32_t source_bits_log2 = 0u;  // 2 bits: 1, 2, 4 or 8 bits. Known streams that copy use 3
+    bool fp8_to_bf16 = false;
+    bool fp8_e4m3fn = false;         // 0 E5M2, 1 E4M3FN. No effect without the bit above
     uint32_t core_mask = 0u;
 };
 

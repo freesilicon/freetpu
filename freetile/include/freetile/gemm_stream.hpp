@@ -63,15 +63,23 @@ bool santafe_pack_weights(const int8_t* weights_nk, const int32_t* bias_n, uint3
 enum class GemmPrecision : uint8_t {
     INT8,   // INT8 activations and output
     W8A16,  // FP16 activations, UINT8 -> BF16 weights, FP32 output
+    // W8A16 with one-byte float weights, Tensor G6 only. Weight size and layout are the same.
+    FP8_E5M2_A16,    // IEEE-style: infinities and NaNs
+    FP8_E4M3FN_A16,  // no infinities, 0x7F and 0xFF are NaN
 };
 
 struct GemmStreamDesc {
     uint32_t m = 1u;
-    uint32_t k = 0u;  // multiple of 16, more than one pass (INT8: k > 48, W8A16: k > 24)
+    uint32_t k = 0u;  // multiple of 16, more than one pass (INT8: k > 48, others: k > 24)
     uint32_t n = 0u;  // multiple of 32
     GemmPrecision precision = GemmPrecision::INT8;
     float scale = 1.0f;     // INT8: s_in * s_w / s_out. Zero points are 0.
     bool has_bias = false;  // INT8 on a single core only
+
+    // 8, 4 or 2. Weights below 8 bits (INT8 and W8A16 precision) are staged in narrow memory and
+    // widened by a 0x4c0. Tensor G6, M = 1, one core, N <= 512 and no bias only.
+    uint32_t weight_bits = 8u;
+    uint32_t weight_staging_base = 0u;  // narrow memory, k * 4 * weight_bits bytes per tile
 
     // Narrow-memory layout on every active tile. Activations: rows of k elements at
     // activation_base. Outputs: rows of (blocks on the tile * 32) elements at output_base. Rows are
@@ -111,6 +119,7 @@ struct GemmStreamPlan {
     uint32_t depth_group = 0u;      // g
     uint32_t steps = 0u;            // k / g
     uint32_t passes = 0u;           // ceil(steps / 12)
+    uint32_t weight_bits = 8u;
     size_t block_bytes = 0u;
     size_t weight_bytes = 0u;
     // True only for the single-core Tensor G6 shapes that passed on a device.
@@ -135,12 +144,18 @@ bool plan_gemm_stream(const EdgeTpuPacketProfile& profile, const GemmStreamDesc&
 
 // Offset of weight [oc][ic] in the buffer `build_gemm_stream` consumes. SINGLE_CORE and ROWS use
 // santafe_weight_offset. CHANNELS keeps the block placement and interleaves the cores of a tile
-// pass by pass, so in-order receives never wait for a core whose weights come later.
+// pass by pass, so in-order receives never wait for a core whose weights come later. Below 8 bits
+// this is the byte that holds the weight, and weights with a lower `ic` take the lower bits.
 size_t gemm_stream_weight_offset(const GemmStreamPlan& plan, uint32_t oc, uint32_t ic);
 
+// Weights must fit plan.weight_bits. They are stored as weight + 2^(weight_bits - 1).
 bool pack_gemm_stream_weights(const GemmStreamPlan& plan, const int8_t* weights_nk,
                               const int32_t* bias_n, std::vector<uint8_t>* out,
                               std::string* err = nullptr);
+
+// FP8 weights: row-major codes [N, K], stored unchanged at the same offsets.
+bool pack_gemm_stream_fp8_weights(const GemmStreamPlan& plan, const uint8_t* codes_nk,
+                                  std::vector<uint8_t>* out, std::string* err = nullptr);
 
 bool build_gemm_stream(const EdgeTpuPacketProfile& profile, const GemmStreamDesc& desc,
                        const GemmStreamOptions& options, GemmStream* out,
