@@ -293,8 +293,6 @@ void tensor_op(IO& io, const EdgeTpuPacketProfile& p, D& d) {
     io.require(d.weight_type <= OperandType::INT32);
     io.u(1u, d.mode_2242);
     io.u(4u, d.element_mode);
-    io.require(d.element_mode == 0u || d.element_mode == 4u ||
-               (d.element_mode >= 8u && d.element_mode % 2u == 0u));
     io.u(1u, d.mode_2247);
     io.u(16u, d.weight_zero_point);
     io.u(16u, d.activation_zero_point);
@@ -353,7 +351,9 @@ void fields(IO& io, const EdgeTpuPacketProfile& p, D& d, const RingInfeedDesc*) 
     io.u(12u, d.mode_486);
     io.u(1u, d.unpack_u8_to_bf16);
     io.u(8u, d.unpack_zero_point);
-    io.u(4u, d.mode_507);
+    io.u(1u, d.unpack_fp8_to_bf16);
+    io.u(1u, d.unpack_fp8_e4m3fn);
+    io.u(2u, d.mode_509);
 }
 
 template <typename IO, typename D>
@@ -413,7 +413,9 @@ void fields(IO& io, const EdgeTpuPacketProfile& p, D& d, const NarrowToWideDesc*
     io.u(32u, d.cell_stride_tail);
     io.u(2u, d.conversion);
     io.u(8u, d.zero_point);
-    io.u(4u, d.mode_1395);
+    io.u(2u, d.source_bits_log2);
+    io.u(1u, d.fp8_to_bf16);
+    io.u(1u, d.fp8_e4m3fn);
     io.u(p.cores_per_tile, d.core_mask);
 }
 

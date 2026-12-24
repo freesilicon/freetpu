@@ -32,12 +32,19 @@ constexpr size_t kFenceBytes = 96u;
 constexpr uint32_t kParameterInfeedFlag = 1u;
 constexpr uint32_t kWideReleaseFlag = 1u;
 constexpr uint32_t kBiasReadyFlag = 12u;
+constexpr uint32_t kNarrowToWideFlag = 13u;
 constexpr uint32_t kReceiveFlag = 14u;
+
+constexpr uint32_t kNarrowReceiveBeatBytes = 64u;
 
 uint32_t float_bits(float v) {
     uint32_t bits = 0u;
     std::memcpy(&bits, &v, sizeof(bits));
     return bits;
+}
+
+bool is_fp8(GemmPrecision p) {
+    return p == GemmPrecision::FP8_E5M2_A16 || p == GemmPrecision::FP8_E4M3FN_A16;
 }
 
 uint32_t activation_bytes(GemmPrecision p) { return p == GemmPrecision::INT8 ? 1u : 2u; }
@@ -49,7 +56,16 @@ bool is_hardware_verified(const EdgeTpuPacketProfile& profile, const GemmStreamD
         return false;
     }
     if (d.precision == GemmPrecision::INT8) {
+        if (d.weight_bits != 8u) {
+            return d.k == 512u && d.n == 512u;
+        }
         return d.k == d.n && (d.k == 64u || d.k == 128u || d.k == 512u);
+    }
+    if (d.weight_bits != 8u) {
+        return d.n == 512u && (d.k == 512u || d.k == 1024u || d.k == 1536u || d.k == 2048u);
+    }
+    if (is_fp8(d.precision)) {
+        return (d.k == 512u && (d.n == 512u || d.n == 1536u)) || (d.k == 1536u && d.n == 512u);
     }
     return (d.k == d.n && (d.k == 512u || d.k == 1024u || d.k == 1536u || d.k == 2048u)) ||
            (d.k == 1536u && d.n == 2048u) || (d.k == 2048u && d.n == 1536u);
@@ -106,7 +122,11 @@ public:
             emit_channel_split_macs(&out->compute, &seq, &out->mac);
         } else {
             for (uint32_t t = 0u; t < plan_.tiles; ++t) {
-                emit(&out->compute, weight_receive(t, seq++));
+                emit(&out->compute, plan_.weight_bits == 8u ? weight_receive(t, seq++)
+                                                            : staged_weight_receive(t, seq++));
+            }
+            if (plan_.weight_bits != 8u) {
+                emit(&out->compute, widen_weights(seq++));
             }
             if (d_.has_bias) {
                 emit(&out->compute, bias_move(seq++));
@@ -230,9 +250,12 @@ private:
         f.watchers[0].enable = true;
         f.channel_mask = d_.weight_channel_mask;
         f.target_mask = 1u << tile;
-        if (d_.precision == GemmPrecision::W8A16) {
+        if (d_.precision == GemmPrecision::W8A16 && plan_.weight_bits == 8u) {
             f.unpack_u8_to_bf16 = true;
             f.unpack_zero_point = 128u;
+        } else if (is_fp8(d_.precision)) {
+            f.unpack_fp8_to_bf16 = true;
+            f.unpack_fp8_e4m3fn = d_.precision == GemmPrecision::FP8_E4M3FN_A16;
         }
         return f;
     }
@@ -289,6 +312,79 @@ private:
             r.watchers[core] = wide_release_watcher(core, 0u);
         }
         return r;
+    }
+
+    // Bytes of one K step before widening. A step fills one 128 B wide row.
+    uint32_t staged_step_bytes() const {
+        return kGemmBlockChannels * plan_.depth_group * plan_.weight_bits / 8u;
+    }
+
+    // Weights below 8 bits: the packed stream goes to narrow memory, one completion per pass.
+    RingReceiveDesc staged_weight_receive(uint32_t tile, uint32_t seq) const {
+        const uint32_t pass_bytes = kGemmWideRing * staged_step_bytes();
+        const uint32_t pass_beats = pass_bytes / kNarrowReceiveBeatBytes;
+        RingReceiveDesc r;
+        r.header.tile_mask = 1u << tile;
+        r.header.seq = seq;
+        Traversal& dst = r.destination;
+        dst.base = d_.weight_staging_base;
+        dst.loops[0] = {kNarrowReceiveBeatBytes, pass_beats - 1u, true};
+        dst.loops[1] = {pass_bytes, plan_.passes - 1u, true};
+        if (last_pass_steps() != 0u) {
+            set_short_pass(&dst, 1u,
+                           last_pass_steps() * staged_step_bytes() / kNarrowReceiveBeatBytes,
+                           pass_beats, kNarrowReceiveBeatBytes);
+        }
+        dst.tail_mask = 1u;
+        dst.tail_bytes_m1 = kNarrowReceiveBeatBytes - 1u;
+        dst.beat_bytes_m1 = kNarrowReceiveBeatBytes - 1u;
+        r.produce = {true, 1u};
+        r.channel_mask = d_.weight_channel_mask;
+        r.core_mask = 1u;
+        return r;
+    }
+
+    // Widens each staged pass into the ring the MAC reads: bytes for INT8, else BF16.
+    NarrowToWideDesc widen_weights(uint32_t seq) const {
+        const uint32_t beat = staged_step_bytes();
+        NarrowToWideDesc w;
+        w.header.tile_mask = plan_.tile_mask;
+        w.header.seq = seq;
+        Traversal& src = w.source;
+        src.base = d_.weight_staging_base;
+        src.loops[0] = {beat, kGemmWideRing - 1u, true};
+        src.loops[1] = {int64_t{kGemmWideRing} * beat, plan_.passes - 1u, true};
+        src.tail_mask = 1u;
+        src.tail_bytes_m1 = beat - 1u;
+        src.beat_bytes_m1 = beat - 1u;
+        Traversal& dst = w.destination;
+        dst.loops[0] = {1, kGemmWideRing - 1u, true};
+        dst.loops[1] = {0, plan_.passes - 1u, false};
+        dst.ring_loop = 1u;
+        dst.ring_size = kGemmWideRing;
+        dst.tail_mask = 1u;
+        dst.tail_bytes_m1 = kWideRowBytes - 1u;
+        dst.beat_bytes_m1 = kWideRowBytes - 1u;
+        if (last_pass_steps() != 0u) {
+            set_short_pass(&src, 1u, last_pass_steps(), kGemmWideRing, beat);
+            set_short_pass(&dst, 1u, last_pass_steps(), kGemmWideRing, 1u);
+        }
+        w.produce = {true, 1u};
+        w.watchers[0].flag = kReceiveFlag;
+        w.watchers[0].loop = 1u;
+        w.watchers[0].target = static_cast<int32_t>(d_.activation_receives) + 1;
+        w.watchers[0].increment = 1u;
+        w.watchers[0].enable = true;
+        w.watchers[1] = wide_release_watcher(0u, 0u);
+        w.watchers[1].unknown_flag = false;  // 0x440 needs this bit set, 0x4c0 hangs with it
+        w.cell_stride[3] = kGemmBlockChannels - 1u;
+        if (d_.precision != GemmPrecision::INT8) {
+            w.conversion = 1u;
+            w.zero_point = 1u << (plan_.weight_bits - 1u);
+        }
+        w.source_bits_log2 = plan_.weight_bits == 4u ? 2u : 1u;
+        w.core_mask = (1u << p_.cores_per_tile) - 1u;
+        return w;
     }
 
     // One pass for one core. `pass` counts over all iterations.
@@ -492,6 +588,10 @@ private:
         op.watchers[0].target = static_cast<int32_t>(d_.activation_receives + receives_per_pass);
         op.watchers[0].increment = receives_per_pass;
         op.watchers[0].enable = true;
+        if (plan_.weight_bits != 8u) {
+            op.watchers[0].flag = kNarrowToWideFlag;
+            op.watchers[0].target = 1;
+        }
         if (d_.has_bias) {
             op.watchers[1].flag = kBiasReadyFlag;
             op.watchers[1].unknown_flag = true;
@@ -512,7 +612,7 @@ private:
         op.scale_bits = float_bits(d_.scale);
         op.has_bias = d_.has_bias;
         if (int8) {
-            op.weight_zero_point = 128u;
+            op.weight_zero_point = 1u << (plan_.weight_bits - 1u);
             op.activation_zero_point = 128u;
             op.output_zero_point = 128u;
             op.clamp_max_bits = float_bits(127.0f);
@@ -590,11 +690,30 @@ bool plan_gemm_stream(const EdgeTpuPacketProfile& profile, const GemmStreamDesc&
     if (desc.has_bias && (options.num_cores > 1u || desc.precision != GemmPrecision::INT8)) {
         return set_err(err, "bias is supported for INT8 on one core only");
     }
+    if (is_fp8(desc.precision) &&
+        std::strcmp(profile.name, santafe_a0_packet_profile().name) != 0) {
+        return set_err(err, "FP8 weights are only known to work on Tensor G6");
+    }
     if (desc.weight_channel_mask == 0u) {
         return set_err(err, "weight channel mask must not be zero");
     }
 
+    if (desc.weight_bits != 8u) {
+        if (desc.weight_bits != 4u && desc.weight_bits != 2u) {
+            return set_err(err, "weight_bits must be 8, 4 or 2");
+        }
+        if (std::strcmp(profile.name, santafe_a0_packet_profile().name) != 0) {
+            return set_err(err, "4-bit and 2-bit weights are only known to work on Tensor G6");
+        }
+        if (is_fp8(desc.precision) || options.num_cores > 1u || desc.m > 1u || desc.has_bias ||
+            desc.n > kTilesPerCluster * kGemmBlockChannels) {
+            return set_err(err, "4-bit and 2-bit weights need M = 1, one core, N <= 512, no bias "
+                                "and INT8 or W8A16 precision");
+        }
+    }
+
     GemmStreamPlan plan;
+    plan.weight_bits = desc.weight_bits;
     plan.depth_group = desc.precision == GemmPrecision::INT8 ? 4u : 2u;
     plan.steps = desc.k / plan.depth_group;
     plan.passes = static_cast<uint32_t>(ceil_div(plan.steps, kGemmWideRing));
@@ -637,7 +756,8 @@ bool plan_gemm_stream(const EdgeTpuPacketProfile& profile, const GemmStreamDesc&
     }
     plan.tile_mask = (1u << plan.tiles) - 1u;
     plan.core_mask = (1u << plan.num_cores) - 1u;
-    plan.block_bytes = (desc.has_bias ? kGemmBiasHeaderBytes : 0u) + size_t{32u} * desc.k;
+    plan.block_bytes = (desc.has_bias ? kGemmBiasHeaderBytes : 0u) +
+                       size_t{4u} * desc.weight_bits * desc.k;
     plan.weight_bytes = plan.blocks * plan.block_bytes;
 
     if (desc.weight_offset % profile.row_bytes != 0u) {
@@ -661,6 +781,21 @@ bool plan_gemm_stream(const EdgeTpuPacketProfile& profile, const GemmStreamDesc&
         return set_err(err, "activation and output regions overlap");
     }
 
+    if (plan.weight_bits != 8u) {
+        const Region staging = {desc.weight_staging_base,
+                                uint64_t{desc.weight_staging_base} + plan.block_bytes};
+        if (desc.weight_staging_base % kNarrowReceiveBeatBytes != 0u) {
+            return set_err(err, "weight staging base must be 64-byte aligned");
+        }
+        if (staging.end > profile.narrow_memory_bytes) {
+            return set_err(err, "staged weights do not fit in narrow memory");
+        }
+        if ((staging.begin < act.end && act.begin < staging.end) ||
+            (staging.begin < res.end && res.begin < staging.end)) {
+            return set_err(err, "staged weights overlap the activations or outputs");
+        }
+    }
+
     plan.hardware_verified =
         options.num_cores == 1u && desc.m == 1u && is_hardware_verified(profile, desc);
     *out = plan;
@@ -670,6 +805,9 @@ bool plan_gemm_stream(const EdgeTpuPacketProfile& profile, const GemmStreamDesc&
 size_t gemm_stream_weight_offset(const GemmStreamPlan& plan, uint32_t oc, uint32_t ic) {
     const uint32_t g = plan.depth_group;
     const uint32_t k = plan.steps * g;
+    if (plan.weight_bits != 8u) {
+        return santafe_weight_offset(oc, ic, k, g, false) * plan.weight_bits / 8u;
+    }
     if (plan.split != GemmSplit::CHANNELS) {
         return santafe_weight_offset(oc, ic, k, g, plan.block_bytes != size_t{32u} * k);
     }
@@ -686,6 +824,32 @@ size_t gemm_stream_weight_offset(const GemmStreamPlan& plan, uint32_t oc, uint32
     return row * 32u * g + size_t{oc % kGemmBlockChannels} * g + ic % g;
 }
 
+namespace {
+
+bool pack_sub_byte_weights(const GemmStreamPlan& plan, const int8_t* weights_nk, uint32_t n,
+                           uint32_t k, std::vector<uint8_t>* out, std::string* err) {
+    if (weights_nk == nullptr) {
+        return set_err(err, "weights must not be null");
+    }
+    const int32_t half = 1 << (plan.weight_bits - 1u);
+    std::vector<uint8_t> packed(plan.weight_bytes, 0u);
+    for (uint32_t oc = 0u; oc < n; ++oc) {
+        for (uint32_t ic = 0u; ic < k; ++ic) {
+            const int32_t w = weights_nk[size_t{oc} * k + ic];
+            if (w < -half || w >= half) {
+                return set_err(err, "a weight does not fit weight_bits");
+            }
+            const size_t element = santafe_weight_offset(oc, ic, k, plan.depth_group, false);
+            const uint32_t shift = static_cast<uint32_t>(element * plan.weight_bits % 8u);
+            packed[element * plan.weight_bits / 8u] |= static_cast<uint8_t>((w + half) << shift);
+        }
+    }
+    *out = std::move(packed);
+    return true;
+}
+
+}  // namespace
+
 bool pack_gemm_stream_weights(const GemmStreamPlan& plan, const int8_t* weights_nk,
                               const int32_t* bias_n, std::vector<uint8_t>* out,
                               std::string* err) {
@@ -694,6 +858,9 @@ bool pack_gemm_stream_weights(const GemmStreamPlan& plan, const int8_t* weights_
     }
     const uint32_t n = plan.blocks * kGemmBlockChannels;
     const uint32_t k = plan.steps * plan.depth_group;
+    if (plan.weight_bits != 8u) {
+        return pack_sub_byte_weights(plan, weights_nk, n, k, out, err);
+    }
     const bool has_bias = plan.block_bytes != size_t{32u} * k;
     std::vector<uint8_t> packed;
     if (!santafe_pack_weights(weights_nk, bias_n, n, k, plan.depth_group, has_bias, &packed, err)) {
@@ -713,6 +880,26 @@ bool pack_gemm_stream_weights(const GemmStreamPlan& plan, const int8_t* weights_
             }
         }
         packed = std::move(interleaved);
+    }
+    *out = std::move(packed);
+    return true;
+}
+
+bool pack_gemm_stream_fp8_weights(const GemmStreamPlan& plan, const uint8_t* codes_nk,
+                                  std::vector<uint8_t>* out, std::string* err) {
+    if (codes_nk == nullptr || out == nullptr) {
+        return set_err(err, "codes and out must not be null");
+    }
+    if (plan.depth_group != 2u) {
+        return set_err(err, "FP8 weights need a plan with 16-bit activations");
+    }
+    const uint32_t n = plan.blocks * kGemmBlockChannels;
+    const uint32_t k = plan.steps * plan.depth_group;
+    std::vector<uint8_t> packed(size_t{n} * k);
+    for (uint32_t oc = 0u; oc < n; ++oc) {
+        for (uint32_t ic = 0u; ic < k; ++ic) {
+            packed[gemm_stream_weight_offset(plan, oc, ic)] = codes_nk[size_t{oc} * k + ic];
+        }
     }
     *out = std::move(packed);
     return true;
