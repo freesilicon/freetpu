@@ -709,6 +709,264 @@ void test_q8_0_w8a16_quant_batch_via_hooks() {
   std::printf("[PASS] test_q8_0_w8a16_quant_batch_via_hooks\n");
 }
 
+struct TestFbView {
+  const uint8_t* data = nullptr;
+  size_t size = 0u;
+
+  template <typename T>
+  bool read(size_t off, T* out) const {
+    if (off > size || sizeof(T) > size - off) return false;
+    std::memcpy(out, data + off, sizeof(T));
+    return true;
+  }
+
+  bool follow_uoffset(size_t field_pos, size_t* target) const {
+    uint32_t rel = 0u;
+    if (!read(field_pos, &rel) || rel < 4u || field_pos > size - rel) return false;
+    *target = field_pos + rel;
+    return *target <= size;
+  }
+
+  bool read_vtable(size_t table_pos, size_t* vt_pos, uint16_t* vt_sz, uint16_t* obj_sz) const {
+    int32_t soff = 0;
+    if (!read(table_pos, &soff)) return false;
+    size_t vp = 0u;
+    if (soff >= 0) {
+      const size_t u = static_cast<size_t>(soff);
+      if (u > table_pos) return false;
+      vp = table_pos - u;
+    } else {
+      const size_t u = static_cast<size_t>(-static_cast<int64_t>(soff));
+      if (u > size - table_pos) return false;
+      vp = table_pos + u;
+    }
+    uint16_t vs = 0u, os = 0u;
+    if (!read(vp, &vs) || !read(vp + 2u, &os) || vs < 4u || os < 4u || (vs & 1u) != 0u ||
+        vp > size - vs || table_pos > size - os) {
+      return false;
+    }
+    *vt_pos = vp;
+    *vt_sz = vs;
+    *obj_sz = os;
+    return true;
+  }
+
+  bool field_pos(size_t table_pos, uint16_t slot, size_t* out_pos) const {
+    size_t vp = 0u;
+    uint16_t vs = 0u, os = 0u;
+    if (!read_vtable(table_pos, &vp, &vs, &os)) return false;
+    const size_t slot_off = 4u + static_cast<size_t>(slot) * 2u;
+    if (slot_off + 2u > vs) return false;
+    uint16_t foff = 0u;
+    if (!read(vp + slot_off, &foff) || foff == 0u || foff >= os) return false;
+    *out_pos = table_pos + foff;
+    return true;
+  }
+
+  bool read_byte_vec(size_t table_pos, uint16_t slot, size_t* data_off, uint32_t* len) const {
+    size_t fp = 0u, vp = 0u;
+    uint32_t n = 0u;
+    if (!field_pos(table_pos, slot, &fp) || !follow_uoffset(fp, &vp) ||
+        !read(vp, &n) || vp + 4u > size || n > size - (vp + 4u)) {
+      return false;
+    }
+    *data_off = vp + 4u;
+    *len = n;
+    return true;
+  }
+
+  bool read_uoffset_vec(size_t table_pos, uint16_t slot, std::vector<size_t>* elems) const {
+    elems->clear();
+    size_t fp = 0u, vp = 0u;
+    uint32_t n = 0u;
+    if (!field_pos(table_pos, slot, &fp) || !follow_uoffset(fp, &vp) || !read(vp, &n)) {
+      return false;
+    }
+    if (vp + 4u > size || static_cast<size_t>(n) * 4u > size - (vp + 4u)) return false;
+    elems->reserve(n);
+    for (uint32_t i = 0u; i < n; ++i) {
+      size_t target = 0u;
+      if (!follow_uoffset(vp + 4u + static_cast<size_t>(i) * 4u, &target)) return false;
+      elems->push_back(target);
+    }
+    return true;
+  }
+};
+
+void test_dgc0_flatbuffer_strict_compat() {
+
+  auto verify_container = [&](const std::vector<uint8_t>& dgc0,
+                              uint32_t expected_cluster_id,
+                              const char* expected_arch) {
+    CHECK(dgc0.size() >= 16u);
+    CHECK(std::memcmp(dgc0.data() + 4u, "DGC0", 4u) == 0);
+
+    TestFbView dgc{dgc0.data(), dgc0.size()};
+    uint32_t dgc_root = 0u;
+    CHECK(dgc.read(0u, &dgc_root));
+
+    size_t dws_off = 0u;
+    uint32_t dws_len = 0u;
+    CHECK(dgc.read_byte_vec(dgc_root, 0u, &dws_off, &dws_len));
+    CHECK((dws_off % 64u) == 0u);
+    CHECK(dws_len >= 16u);
+    CHECK(std::memcmp(dgc0.data() + dws_off + 4u, "DWS0", 4u) == 0);
+
+    TestFbView dws{dgc0.data() + dws_off, dws_len};
+    uint32_t pkg_root = 0u;
+    CHECK(dws.read(0u, &pkg_root));
+
+    // DWS0 root slot 11: 1-element vector<uint32_t> == {expected_cluster_id}
+    size_t f11_fp = 0u, f11_vp = 0u;
+    uint32_t f11_len = 0u, f11_val = 0xffffffffu;
+    CHECK(dws.field_pos(pkg_root, 11u, &f11_fp));
+    CHECK(dws.follow_uoffset(f11_fp, &f11_vp));
+    CHECK(dws.read(f11_vp, &f11_len));
+    CHECK(f11_len == 1u);
+    CHECK(dws.read(f11_vp + 4u, &f11_val));
+    CHECK(f11_val == expected_cluster_id);
+
+    // Navigate SubGraph[0] -> OpExecutableCall (detail_type == 2)
+    std::vector<size_t> sgs;
+    CHECK(dws.read_uoffset_vec(pkg_root, 3u, &sgs) && !sgs.empty());
+    std::vector<size_t> ops;
+    CHECK(dws.read_uoffset_vec(sgs[0], 3u, &ops) && !ops.empty());
+
+    size_t call_detail = 0u;
+    bool found_call = false;
+    for (size_t op_pos : ops) {
+      size_t dt_fp = 0u;
+      uint8_t dt = 0u;
+      if (dws.field_pos(op_pos, 0u, &dt_fp) && dws.read(dt_fp, &dt) && dt == 2u) {
+        size_t det_fp = 0u;
+        CHECK(dws.field_pos(op_pos, 1u, &det_fp));
+        CHECK(dws.follow_uoffset(det_fp, &call_detail));
+        found_call = true;
+        break;
+      }
+    }
+    CHECK(found_call);
+
+    // OpExecutableCall slot 0: MultiExecutable byte vector data start is 64-byte aligned
+    size_t me_off = 0u;
+    uint32_t me_len = 0u;
+    CHECK(dws.read_byte_vec(call_detail, 0u, &me_off, &me_len));
+    CHECK((me_off % 64u) == 0u);
+    CHECK(((dws_off + me_off) % 64u) == 0u);
+
+    // OpExecutableCall slot 1: ExecutableBinding slot 6 must be absent
+    std::vector<size_t> bindings;
+    CHECK(dws.read_uoffset_vec(call_detail, 1u, &bindings) && !bindings.empty());
+    for (size_t bnd_pos : bindings) {
+      size_t slot6_fp = 0u;
+      CHECK(!dws.field_pos(bnd_pos, 6u, &slot6_fp));
+    }
+
+    // MultiExecutable Executable[0] slot 8 (hardware_cluster_id) == expected_cluster_id
+    TestFbView me{dws.data + me_off, me_len};
+    uint32_t me_root = 0u;
+    CHECK(me.read(0u, &me_root));
+    std::vector<size_t> execs;
+    CHECK(me.read_uoffset_vec(me_root, 1u, &execs) && !execs.empty());
+    size_t ex0 = execs[0];
+
+    size_t cl_fp = 0u;
+    uint32_t hw_cluster_id = 0xffffffffu;
+    CHECK(me.field_pos(ex0, 8u, &cl_fp));
+    CHECK(me.read(cl_fp, &hw_cluster_id));
+    CHECK(hw_cluster_id == expected_cluster_id);
+
+    size_t arch_off = 0u;
+    uint32_t arch_len = 0u;
+    CHECK(me.read_byte_vec(ex0, 1u, &arch_off, &arch_len));
+    CHECK(std::string(reinterpret_cast<const char*>(me.data + arch_off), arch_len) == expected_arch);
+
+    // parse_dgc0_buffer succeeds and resolves cluster_id
+    ob::ParsedDgc0 parsed{};
+    std::string perr;
+    CHECK(ob::parse_dgc0_buffer(dgc0.data(), dgc0.size(), &parsed, &perr) == FREETPU_OK);
+    CHECK(parsed.cluster_id == static_cast<uint8_t>(expected_cluster_id));
+  };
+
+  const std::vector<uint8_t> synth_interp(4096u, 0x13u);
+  std::string err;
+
+  // 1. santafe_a0 INT8 static
+  {
+    std::vector<int8_t> w(64u * 64u, 3);
+    freetpu_gemm_desc_t desc{};
+    desc.m_dim = 1u;
+    desc.k_dim = 64u;
+    desc.n_dim = 64u;
+    desc.s_in = 0.02f;
+    desc.s_w = 0.01f;
+    desc.s_out = 0.05f;
+    desc.weights_nk = w.data();
+    ob::GemmSynthResult parts{};
+    std::vector<uint8_t> dgc0;
+    CHECK(ob::synthesize_gemm_parts(desc, &parts, &err, FREETPU_TARGET_MALIBU) == FREETPU_OK);
+    CHECK(ob::build_dgc0_from_parts(desc, parts, synth_interp.data(), synth_interp.size(),
+                                    &dgc0, &err, FREETPU_TARGET_MALIBU) == FREETPU_OK);
+    verify_container(dgc0, 0u, "santafe_a0");
+  }
+
+  // 2. santafe_a0 W8A16
+  {
+    std::vector<uint8_t> wdgc0;
+    CHECK(ob::build_dgc0_w8a16_pt_1x(512u, 512u, 0.01f, nullptr,
+                                     synth_interp.data(), synth_interp.size(),
+                                     &wdgc0, &err, FREETPU_TARGET_MALIBU) == FREETPU_OK);
+    verify_container(wdgc0, 0u, "santafe_a0");
+  }
+
+  // 3. buenos_a0 INT8 static
+  {
+    std::vector<int8_t> w(64u * 64u, 3);
+    freetpu_gemm_desc_t desc{};
+    desc.m_dim = 1u;
+    desc.k_dim = 64u;
+    desc.n_dim = 64u;
+    desc.s_in = 0.02f;
+    desc.s_w = 0.01f;
+    desc.s_out = 0.05f;
+    desc.weights_nk = w.data();
+    ob::GemmSynthResult parts{};
+    std::vector<uint8_t> dgc0;
+    CHECK(ob::synthesize_gemm_parts(desc, &parts, &err, FREETPU_TARGET_BUENOS_A0) == FREETPU_OK);
+    CHECK(ob::build_dgc0_from_parts(desc, parts, synth_interp.data(), synth_interp.size(),
+                                    &dgc0, &err, FREETPU_TARGET_BUENOS_A0) == FREETPU_OK);
+    verify_container(dgc0, 2u, "buenos_a0");
+  }
+
+  // 4. buenos_a0 INT8 dynamic weights
+  {
+    freetpu_gemm_desc_t desc{};
+    desc.m_dim = 1u;
+    desc.k_dim = 64u;
+    desc.n_dim = 64u;
+    desc.s_in = 0.02f;
+    desc.s_w = 0.01f;
+    desc.s_out = 0.05f;
+    std::vector<uint8_t> dgc0;
+    uint32_t ext2_bytes = 0u;
+    CHECK(ob::build_dgc0_dyn_weights(desc, synth_interp.data(), synth_interp.size(),
+                                     &dgc0, &ext2_bytes, &err, FREETPU_TARGET_BUENOS_A0) == FREETPU_OK);
+    CHECK(ext2_bytes > 0u);
+    verify_container(dgc0, 2u, "buenos_a0");
+  }
+
+  // 5. buenos_a0 W8A16
+  {
+    std::vector<uint8_t> wdgc0;
+    CHECK(ob::build_dgc0_w8a16_pt_1x(512u, 512u, 0.01f, nullptr,
+                                     synth_interp.data(), synth_interp.size(),
+                                     &wdgc0, &err, FREETPU_TARGET_BUENOS_A0) == FREETPU_OK);
+    verify_container(wdgc0, 2u, "buenos_a0");
+  }
+
+  std::printf("[PASS] test_dgc0_flatbuffer_strict_compat\n");
+}
+
 }  // namespace
 
 int main() {
@@ -720,10 +978,11 @@ int main() {
   test_santafe_dgc0_synthesis();
   test_default_w8a16_mode_by_target();
   test_q8_0_w8a16_quant_batch_via_hooks();
+  test_dgc0_flatbuffer_strict_compat();
   if (g_failures != 0) {
     std::fprintf(stderr, "FREETPU MALIBU TESTS FAILED (%d failures)\n", g_failures);
     return 1;
   }
-  std::printf("ALL FREETPU MALIBU TESTS PASSED (7/7 suites)\n");
+  std::printf("ALL FREETPU MALIBU TESTS PASSED (8/8 suites)\n");
   return 0;
 }

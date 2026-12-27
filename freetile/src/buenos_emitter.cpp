@@ -5246,20 +5246,18 @@ std::vector<uint8_t> build_dws0_clean(uint32_t M, uint32_t K, uint32_t N,
     const uint32_t b_param_ref = make_tref(4u);
     const uint32_t b_param_vec = fb.create_vector_uoffsets(&b_param_ref, 1u);
     const uint32_t b_scr_ref = make_tref(5u);
-    const uint32_t b_aux_ref = make_tref(0u);
     const uint32_t b_interp_ref = make_tref(3u);
     const uint32_t b_ir_ref = make_tref(2u);
     fb.start_table();
     fb.add_uoffset(8u, b_ir_ref);
     fb.add_uoffset(7u, b_interp_ref);
-    fb.add_uoffset(6u, b_aux_ref);
     fb.add_uoffset(5u, b_scr_ref);
     fb.add_uoffset(4u, b_param_vec);
     fb.add_uoffset(0u, b_res_vec);
     const uint32_t binding0 = fb.end_table();
     const uint32_t bindings_vec = fb.create_vector_uoffsets(&binding0, 1u);
 
-    const uint32_t me_vec = fb.create_vector_bytes(mexec.data(), mexec.size());
+    const uint32_t me_vec = fb.create_vector_bytes(mexec.data(), mexec.size(), 64u);
     const uint32_t empty_b3 = fb.create_vector_bytes(nullptr, 0u);
     const uint32_t empty_b4 = fb.create_vector_bytes(nullptr, 0u);
     fb.start_table();
@@ -5315,8 +5313,8 @@ std::vector<uint8_t> build_dws0_clean(uint32_t M, uint32_t K, uint32_t N,
     const uint32_t model_id = fb.create_string(token_str);
     const uint32_t empty_emb = fb.create_vector_uoffsets(nullptr, 0u);
     const uint32_t empty_exec_refs = fb.create_vector_uoffsets(nullptr, 0u);
-    const uint32_t empty_s = fb.create_string("");
-    const uint32_t f11_vec = fb.create_vector_uoffsets(&empty_s, 1u);
+    const uint32_t cluster_id = 2u;
+    const uint32_t f11_vec = fb.create_vector_u32(&cluster_id, 1u);
     const uint32_t f12_s = fb.create_string("");
     const uint32_t f14_s = fb.create_string("");
     const uint32_t f17_s = fb.create_string("");
@@ -5538,20 +5536,18 @@ std::vector<uint8_t> build_dgc0_dyn_weights_container(uint32_t M, uint32_t K, ui
         const uint32_t b_res_vec = fb.create_vector_uoffsets(b_res_refs, 2u);
         const uint32_t b_param_vec = fb.create_vector_uoffsets(nullptr, 0u);
         const uint32_t b_scr_ref = make_tref(5u);
-        const uint32_t b_aux_ref = make_tref(0u);
         const uint32_t b_interp_ref = make_tref(4u);
         const uint32_t b_ir_ref = make_tref(3u);
         fb.start_table();
         fb.add_uoffset(8u, b_ir_ref);
         fb.add_uoffset(7u, b_interp_ref);
-        fb.add_uoffset(6u, b_aux_ref);
         fb.add_uoffset(5u, b_scr_ref);
         fb.add_uoffset(4u, b_param_vec);
         fb.add_uoffset(0u, b_res_vec);
         const uint32_t binding0 = fb.end_table();
         const uint32_t bindings_vec = fb.create_vector_uoffsets(&binding0, 1u);
 
-        const uint32_t me_vec = fb.create_vector_bytes(mexec.data(), mexec.size());
+        const uint32_t me_vec = fb.create_vector_bytes(mexec.data(), mexec.size(), 64u);
         const uint32_t empty_b3 = fb.create_vector_bytes(nullptr, 0u);
         const uint32_t empty_b4 = fb.create_vector_bytes(nullptr, 0u);
         fb.start_table();
@@ -5607,8 +5603,8 @@ std::vector<uint8_t> build_dgc0_dyn_weights_container(uint32_t M, uint32_t K, ui
         const uint32_t model_id = fb.create_string(token_str);
         const uint32_t empty_emb = fb.create_vector_uoffsets(nullptr, 0u);
         const uint32_t empty_exec_refs = fb.create_vector_uoffsets(nullptr, 0u);
-        const uint32_t empty_s = fb.create_string("");
-        const uint32_t f11_vec = fb.create_vector_uoffsets(&empty_s, 1u);
+        const uint32_t cluster_id = 2u;
+        const uint32_t f11_vec = fb.create_vector_u32(&cluster_id, 1u);
         const uint32_t f12_s = fb.create_string("");
         const uint32_t f14_s = fb.create_string("");
         const uint32_t f17_s = fb.create_string("");
