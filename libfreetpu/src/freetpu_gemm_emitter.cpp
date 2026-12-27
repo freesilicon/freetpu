@@ -2830,7 +2830,7 @@ std::vector<uint8_t> build_multi_executable_clean(uint32_t M, uint32_t K, uint32
   fb.add_u32(13u, 16384u, 0u, true);
   fb.add_u32(12u, 262144u, 0u, true);
   fb.add_u32(11u, 32768u, 0u, true);
-  fb.add_u32(8u, 2u, 0u, true);
+  fb.add_u32(8u, is_malibu ? 0u : 2u, 0u, true);
   fb.add_uoffset(4u, outs_vec);
   fb.add_uoffset(3u, ins_vec);
   fb.add_uoffset(2u, empty_meta);
@@ -2908,13 +2908,11 @@ std::vector<uint8_t> build_dws0_clean(uint32_t M, uint32_t K, uint32_t N,
   uint32_t b_param_ref = make_tref(4u);
   uint32_t b_param_vec = fb.create_vector_uoffsets(&b_param_ref, 1u);
   uint32_t b_scr_ref = make_tref(5u);
-  uint32_t b_aux_ref = make_tref(0u);
   uint32_t b_interp_ref = make_tref(3u);
   uint32_t b_ir_ref = make_tref(2u);
   fb.start_table();
   fb.add_uoffset(8u, b_ir_ref);
   fb.add_uoffset(7u, b_interp_ref);
-  fb.add_uoffset(6u, b_aux_ref);
   fb.add_uoffset(5u, b_scr_ref);
   fb.add_uoffset(4u, b_param_vec);
   fb.add_uoffset(0u, b_res_vec);
@@ -2922,7 +2920,7 @@ std::vector<uint8_t> build_dws0_clean(uint32_t M, uint32_t K, uint32_t N,
   uint32_t bindings_vec = fb.create_vector_uoffsets(&binding0, 1u);
 
   // OpExecutableCall (detail_type=2)
-  uint32_t me_vec = fb.create_vector_bytes(mexec.data(), mexec.size());
+  uint32_t me_vec = fb.create_vector_bytes(mexec.data(), mexec.size(), 64u);
   uint32_t empty_b3 = fb.create_vector_bytes(nullptr, 0u);
   uint32_t empty_b4 = fb.create_vector_bytes(nullptr, 0u);
   fb.start_table();
@@ -2980,8 +2978,8 @@ std::vector<uint8_t> build_dws0_clean(uint32_t M, uint32_t K, uint32_t N,
   uint32_t model_id = fb.create_string(token_str);
   uint32_t empty_emb = fb.create_vector_uoffsets(nullptr, 0u);
   uint32_t empty_exec_refs = fb.create_vector_uoffsets(nullptr, 0u);
-  uint32_t empty_s = fb.create_string("");
-  uint32_t f11_vec = fb.create_vector_uoffsets(&empty_s, 1u);
+  const uint32_t cluster_id = is_malibu ? 0u : 2u;
+  uint32_t f11_vec = fb.create_vector_u32(&cluster_id, 1u);
   uint32_t f12_s = fb.create_string("");
   uint32_t f14_s = fb.create_string("");
   uint32_t f17_s = fb.create_string("");
@@ -6644,6 +6642,8 @@ freetpu_status_t build_dgc0_dyn_weights(const freetpu_gemm_desc_t& desc,
   std::snprintf(token_str, sizeof(token_str), "Token_%019llu",
                 static_cast<unsigned long long>(tok_num));
 
+  const bool is_malibu = (target == FREETPU_TARGET_MALIBU);
+
   // Build 2-input 0-param MultiExecutable
   std::vector<uint8_t> mexec;
   {
@@ -6685,7 +6685,7 @@ freetpu_status_t build_dgc0_dyn_weights(const freetpu_gemm_desc_t& desc,
     fb.add_u32(13u, 16384u, 0u, true);
     fb.add_u32(12u, 262144u, 0u, true);
     fb.add_u32(11u, 32768u, 0u, true);
-    fb.add_u32(8u, 2u, 0u, true);
+    fb.add_u32(8u, is_malibu ? 0u : 2u, 0u, true);
     fb.add_uoffset(4u, outs_vec);
     fb.add_uoffset(3u, ins_vec);
     fb.add_uoffset(2u, empty_meta);
@@ -6750,20 +6750,18 @@ freetpu_status_t build_dgc0_dyn_weights(const freetpu_gemm_desc_t& desc,
     uint32_t b_res_vec = fb.create_vector_uoffsets(b_res_refs, 2u);
     uint32_t b_param_vec = fb.create_vector_uoffsets(nullptr, 0u);
     uint32_t b_scr_ref = make_tref(5u);
-    uint32_t b_aux_ref = make_tref(0u);
     uint32_t b_interp_ref = make_tref(4u);
     uint32_t b_ir_ref = make_tref(3u);
     fb.start_table();
     fb.add_uoffset(8u, b_ir_ref);
     fb.add_uoffset(7u, b_interp_ref);
-    fb.add_uoffset(6u, b_aux_ref);
     fb.add_uoffset(5u, b_scr_ref);
     fb.add_uoffset(4u, b_param_vec);
     fb.add_uoffset(0u, b_res_vec);
     uint32_t binding0 = fb.end_table();
     uint32_t bindings_vec = fb.create_vector_uoffsets(&binding0, 1u);
 
-    uint32_t me_vec = fb.create_vector_bytes(mexec.data(), mexec.size());
+    uint32_t me_vec = fb.create_vector_bytes(mexec.data(), mexec.size(), 64u);
     uint32_t empty_b3 = fb.create_vector_bytes(nullptr, 0u);
     uint32_t empty_b4 = fb.create_vector_bytes(nullptr, 0u);
     fb.start_table();
@@ -6819,8 +6817,8 @@ freetpu_status_t build_dgc0_dyn_weights(const freetpu_gemm_desc_t& desc,
     uint32_t model_id = fb.create_string(token_str);
     uint32_t empty_emb = fb.create_vector_uoffsets(nullptr, 0u);
     uint32_t empty_exec_refs = fb.create_vector_uoffsets(nullptr, 0u);
-    uint32_t empty_s = fb.create_string("");
-    uint32_t f11_vec = fb.create_vector_uoffsets(&empty_s, 1u);
+    const uint32_t cluster_id = is_malibu ? 0u : 2u;
+    uint32_t f11_vec = fb.create_vector_u32(&cluster_id, 1u);
     uint32_t f12_s = fb.create_string("");
     uint32_t f14_s = fb.create_string("");
     uint32_t f17_s = fb.create_string("");

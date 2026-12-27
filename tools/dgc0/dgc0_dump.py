@@ -502,7 +502,7 @@ def parse_dws0(dws_bytes: bytes) -> Tuple[Dict[str, Any], Optional[bytes], Optio
     pkg["field_09"] = r.u8(r.field_pos(root, 9)) if r.field_pos(root, 9) is not None else 0
     pkg["compiler_cl"] = r.u64(r.field_pos(root, 10)) if r.field_pos(root, 10) is not None else 0
     if (f11 := r.field_pos(root, 11)) is not None:
-        pkg["field_11_strings"] = r.string_vector(f11)
+        pkg["cluster_ids"] = r.u32_vector(f11)
     pkg["field_12"] = r.string(r.field_pos(root, 12)) if r.field_pos(root, 12) is not None else ""
     pkg["field_13"] = r.u8(r.field_pos(root, 13)) if r.field_pos(root, 13) is not None else 0
     pkg["field_14"] = r.string(r.field_pos(root, 14)) if r.field_pos(root, 14) is not None else ""
@@ -591,7 +591,9 @@ def parse_dws0(dws_bytes: bytes) -> Tuple[Dict[str, Any], Optional[bytes], Optio
                                     bnd["dive_resource_tensors"] = [parse_tensor_ref(r, x) for x in r.uoffset_vector(b0)]
                                 if (b4 := r.field_pos(bp, 4)) is not None:
                                     bnd["parameter_tensors"] = [parse_tensor_ref(r, x) for x in r.uoffset_vector(b4)]
-                                for bsid, bname in [(5, "scratchpad_tensor"), (6, "aux_tensor_id6"), (7, "interpreter_tensor"), (8, "dive_vm_ir_tensor")]:
+                                if (b6 := r.field_pos(bp, 6)) is not None:
+                                    bnd["aux_tensors_id6"] = [parse_tensor_ref(r, x) for x in r.uoffset_vector(b6)]
+                                for bsid, bname in [(5, "scratchpad_tensor"), (7, "interpreter_tensor"), (8, "dive_vm_ir_tensor")]:
                                     if (bx := r.field_pos(bp, bsid)) is not None:
                                         bnd[bname] = parse_tensor_ref(r, r.uoffset(bx))
                                 bindings.append(bnd)

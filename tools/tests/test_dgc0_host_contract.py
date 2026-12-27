@@ -130,7 +130,7 @@ def _build_synthetic_protobuf() -> bytes:
     return bytes(out)
 
 
-def _build_synthetic_dws0(ext_sizes: Sequence[int]) -> bytes:
+def _build_synthetic_dws0(ext_sizes: Sequence[int], cluster_ids: Sequence[int] = (2,)) -> bytes:
     fb = _ExtendedFBBuilder()
 
     # Header table
@@ -202,6 +202,7 @@ def _build_synthetic_dws0(ext_sizes: Sequence[int]) -> bytes:
 
     model_id = fb.create_string("synthetic_fc_16x16")
     rel_ver = fb.create_string("0.0.0-offline")
+    cluster_ids_vec = fb.create_u32_vector(cluster_ids)
     pb_vec = fb.create_byte_vector(_build_synthetic_protobuf())
 
     fb.start_table(19)
@@ -211,6 +212,7 @@ def _build_synthetic_dws0(ext_sizes: Sequence[int]) -> bytes:
     fb.add_uoffset(3, sgs_vec)
     fb.add_uoffset(4, model_id)
     fb.add_u64_force(10, 123456)
+    fb.add_uoffset(11, cluster_ids_vec)
     fb.add_uoffset(15, pb_vec)
     fb.add_uoffset(18, rel_ver)
     root = fb.end_table()
@@ -286,6 +288,7 @@ def _build_synthetic_dgc0(
     pad_byte: int = 0x0A,
     weights_nk: Optional[Sequence[Sequence[int]]] = None,
     bias_n: Optional[Sequence[int]] = None,
+    cluster_ids: Sequence[int] = (2,),
 ) -> bytes:
     """Assemble a spec-valid synthetic DGC0 container with exact 4096 B DGD0 and 64 B DWS0/ext alignment."""
     if weights_nk is None or bias_n is None:
@@ -301,7 +304,7 @@ def _build_synthetic_dgc0(
     exts = [ext0, ext1, ext2]
 
     dgd0 = _build_synthetic_dgd0()
-    dws0 = _build_synthetic_dws0([len(e) for e in exts])
+    dws0 = _build_synthetic_dws0([len(e) for e in exts], cluster_ids=cluster_ids)
 
     # Manual FlatBuffer header layout so DGD0 starts at exact 0x1000 (4096 B) and DWS0 is 64 B aligned.
     # Layout inside header:
@@ -542,6 +545,7 @@ class TestDgc0DumpAndDmg0Contract(unittest.TestCase):
             self.assertEqual(parsed["alignment"], 64)
             self.assertEqual(parsed["package_dws0"]["header"]["target_architecture"], "buenos_a0")
             self.assertEqual(parsed["package_dws0"]["model_identifier"], "synthetic_fc_16x16")
+            self.assertEqual(parsed["package_dws0"]["cluster_ids"], [2])
             pb_fields = parsed["package_dws0"]["compiler_options_pb"]["fields"]
             self.assertEqual(pb_fields[0], {"field": 1, "wire_type": "varint", "value": 42})
             self.assertEqual(pb_fields[1], {"field": 2, "wire_type": "string", "value": "buenos"})
@@ -571,6 +575,10 @@ class TestDgc0DumpAndDmg0Contract(unittest.TestCase):
             summary = dgc0_dump.format_summary(parsed)
             self.assertIn("[DGC0]", summary)
             self.assertIn("bytes=32768", summary)
+
+        raw_cluster0 = _build_synthetic_dgc0(cluster_ids=(0,))
+        parsed_c0 = dgc0_dump.parse_container(raw_cluster0)
+        self.assertEqual(parsed_c0["package_dws0"]["cluster_ids"], [0])
 
     def test_parse_dmg0_multi_graph(self) -> None:
         g0 = _build_synthetic_dgc0(dma_transfer_bytes=16384)
