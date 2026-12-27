@@ -384,6 +384,28 @@ def parse_tensor_ref(r: FBReader, pos: int) -> int:
     return r.u32(fp) if fp is not None else 0
 
 
+def _parse_binding_slot6(r: FBReader, field_pos: int) -> Tuple[str, Any]:
+    """Decode ExecutableBinding slot 6 as schema-valid vector<TensorRef>, with
+    narrow compatibility fallback for legacy v0.2.2 single-table TensorRef."""
+    pos = r.uoffset(field_pos)
+    try:
+        count = r.u32(pos)
+        r._check_bounds(pos + 4, count * 4)
+        elems: List[int] = []
+        for i in range(count):
+            elem_off = pos + 4 + 4 * i
+            rel = r.u32(elem_off)
+            if rel < 4:
+                raise ValueError(f"Invalid uoffset {rel} in ExecutableBinding slot 6 vector")
+            elems.append(parse_tensor_ref(r, elem_off + rel))
+        return "aux_tensors_id6", elems
+    except ValueError:
+        _, _, _, slots = r.read_vtable(pos)
+        if len(slots) > 1:
+            raise
+        return "aux_tensor_id6", parse_tensor_ref(r, pos)
+
+
 def parse_multi_executable(blob: bytes) -> Dict[str, Any]:
     r = FBReader(blob)
     root = r.root_offset()
@@ -592,7 +614,8 @@ def parse_dws0(dws_bytes: bytes) -> Tuple[Dict[str, Any], Optional[bytes], Optio
                                 if (b4 := r.field_pos(bp, 4)) is not None:
                                     bnd["parameter_tensors"] = [parse_tensor_ref(r, x) for x in r.uoffset_vector(b4)]
                                 if (b6 := r.field_pos(bp, 6)) is not None:
-                                    bnd["aux_tensors_id6"] = [parse_tensor_ref(r, x) for x in r.uoffset_vector(b6)]
+                                    s6_key, s6_val = _parse_binding_slot6(r, b6)
+                                    bnd[s6_key] = s6_val
                                 for bsid, bname in [(5, "scratchpad_tensor"), (7, "interpreter_tensor"), (8, "dive_vm_ir_tensor")]:
                                     if (bx := r.field_pos(bp, bsid)) is not None:
                                         bnd[bname] = parse_tensor_ref(r, r.uoffset(bx))

@@ -130,7 +130,11 @@ def _build_synthetic_protobuf() -> bytes:
     return bytes(out)
 
 
-def _build_synthetic_dws0(ext_sizes: Sequence[int], cluster_ids: Sequence[int] = (2,)) -> bytes:
+def _build_synthetic_dws0(
+    ext_sizes: Sequence[int],
+    cluster_ids: Sequence[int] = (2,),
+    binding_slot6_mode: str = "absent",
+) -> bytes:
     fb = _ExtendedFBBuilder()
 
     # Header table
@@ -174,8 +178,33 @@ def _build_synthetic_dws0(ext_sizes: Sequence[int], cluster_ids: Sequence[int] =
     # Operation 0 with MultiExecutable detail (detail_type == 2)
     me_bytes = _build_synthetic_multi_executable(ext_sizes[2])
     me_vec = fb.create_byte_vector(me_bytes)
+    b_res = fb.create_uoffset_vector([_tref(2), _tref(3)])
+    b_par = fb.create_uoffset_vector([_tref(4)])
+    b_scr = _tref(5)
+    b_itp = _tref(3)
+    b_ir = _tref(2)
+    b_slot6 = None
+    if binding_slot6_mode == "vector":
+        b_slot6 = fb.create_uoffset_vector([_tref(0), _tref(1)])
+    elif binding_slot6_mode == "legacy_table":
+        b_slot6 = _tref(0)
+    elif binding_slot6_mode == "legacy_empty_table":
+        fb.start_table(1)
+        b_slot6 = fb.end_table()
+    fb.start_table(9)
+    fb.add_uoffset(0, b_res)
+    fb.add_uoffset(4, b_par)
+    fb.add_uoffset(5, b_scr)
+    if b_slot6 is not None:
+        fb.add_uoffset(6, b_slot6)
+    fb.add_uoffset(7, b_itp)
+    fb.add_uoffset(8, b_ir)
+    bnd0 = fb.end_table()
+    bnds_vec = fb.create_uoffset_vector([bnd0])
+
     fb.start_table(2)
     fb.add_uoffset(0, me_vec)
+    fb.add_uoffset(1, bnds_vec)
     det_off = fb.end_table()
 
     op_name = fb.create_string("custom_fc_op")
@@ -289,6 +318,7 @@ def _build_synthetic_dgc0(
     weights_nk: Optional[Sequence[Sequence[int]]] = None,
     bias_n: Optional[Sequence[int]] = None,
     cluster_ids: Sequence[int] = (2,),
+    binding_slot6_mode: str = "absent",
 ) -> bytes:
     """Assemble a spec-valid synthetic DGC0 container with exact 4096 B DGD0 and 64 B DWS0/ext alignment."""
     if weights_nk is None or bias_n is None:
@@ -304,7 +334,11 @@ def _build_synthetic_dgc0(
     exts = [ext0, ext1, ext2]
 
     dgd0 = _build_synthetic_dgd0()
-    dws0 = _build_synthetic_dws0([len(e) for e in exts], cluster_ids=cluster_ids)
+    dws0 = _build_synthetic_dws0(
+        [len(e) for e in exts],
+        cluster_ids=cluster_ids,
+        binding_slot6_mode=binding_slot6_mode,
+    )
 
     # Manual FlatBuffer header layout so DGD0 starts at exact 0x1000 (4096 B) and DWS0 is 64 B aligned.
     # Layout inside header:
@@ -579,6 +613,42 @@ class TestDgc0DumpAndDmg0Contract(unittest.TestCase):
         raw_cluster0 = _build_synthetic_dgc0(cluster_ids=(0,))
         parsed_c0 = dgc0_dump.parse_container(raw_cluster0)
         self.assertEqual(parsed_c0["package_dws0"]["cluster_ids"], [0])
+
+        # Schema-valid ExecutableBinding slot 6 vector<TensorRef>
+        raw_vec6 = _build_synthetic_dgc0(binding_slot6_mode="vector")
+        parsed_vec6 = dgc0_dump.parse_container(raw_vec6)
+        bnd_vec6 = parsed_vec6["package_dws0"]["sub_graphs"][0]["operations"][0]["detail"]["executable_bindings"][0]
+        self.assertEqual(bnd_vec6["aux_tensors_id6"], [0, 1])
+
+        # Legacy v0.2.2 single-table TensorRef in ExecutableBinding slot 6 (explicit and empty vtable)
+        for mode in ("legacy_table", "legacy_empty_table"):
+            raw_leg6 = _build_synthetic_dgc0(binding_slot6_mode=mode)
+            parsed_leg6 = dgc0_dump.parse_container(raw_leg6)
+            bnd_leg6 = parsed_leg6["package_dws0"]["sub_graphs"][0]["operations"][0]["detail"]["executable_bindings"][0]
+            self.assertEqual(bnd_leg6["aux_tensor_id6"], 0)
+
+        # Negative vtable displacement in legacy slot-6 table (shared vtable after table, as emitted by C++ FbBuilder)
+        raw_neg_vt = bytearray(_build_synthetic_dgc0(binding_slot6_mode="legacy_empty_table"))
+        # Locate DWS0 inside DGC0 and relocate slot-6 table's vtable past the table so soff < 0
+        r_dgc = dgc0_dump.FBReader(bytes(raw_neg_vt))
+        dws_start, dws_len, dws_bytes = r_dgc.byte_vector(r_dgc.field_pos(r_dgc.root_offset(), 0))
+        dws_mut = bytearray(dws_bytes)
+        r_dws = dgc0_dump.FBReader(bytes(dws_mut))
+        sg0 = r_dws.uoffset_vector(r_dws.field_pos(r_dws.root_offset(), 3))[0]
+        op0 = r_dws.uoffset_vector(r_dws.field_pos(sg0, 3))[0]
+        det0 = r_dws.uoffset(r_dws.field_pos(op0, 1))
+        bnd0 = r_dws.uoffset_vector(r_dws.field_pos(det0, 1))[0]
+        tref_pos = r_dws.uoffset(r_dws.field_pos(bnd0, 6))
+        vt_pos, vt_sz, _, _ = r_dws.read_vtable(tref_pos)
+        new_vt_pos = len(dws_mut)
+        dws_mut.extend(dws_mut[vt_pos : vt_pos + vt_sz])
+        struct.pack_into("<i", dws_mut, tref_pos, tref_pos - new_vt_pos)
+        # Verify parse_dws0 directly handles negative-displacement legacy slot-6 table
+        pkg_neg, _, _ = dgc0_dump.parse_dws0(bytes(dws_mut))
+        self.assertEqual(
+            pkg_neg["sub_graphs"][0]["operations"][0]["detail"]["executable_bindings"][0]["aux_tensor_id6"],
+            0,
+        )
 
     def test_parse_dmg0_multi_graph(self) -> None:
         g0 = _build_synthetic_dgc0(dma_transfer_bytes=16384)
