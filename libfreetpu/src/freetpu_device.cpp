@@ -426,6 +426,16 @@ freetpu_status_t device_open(freetpu_context* ctx) {
     return init_credit_slots(ctx);
   }
 
+  if (context_is_southbound(ctx)) {
+    ctx->credit_size = 1u;
+    freetpu_status_t st = ctx->transport_ops->open(ctx);
+    if (st != FREETPU_OK) {
+      return st;
+    }
+    ctx->credits[0] = CreditSlot{};
+    return FREETPU_OK;
+  }
+
 #if defined(__linux__)
   ctx->tpu_fd = ::open(ctx->device_path.c_str(), O_RDWR | O_CLOEXEC);
   if (ctx->tpu_fd < 0) {
@@ -519,7 +529,7 @@ freetpu_status_t device_open(freetpu_context* ctx) {
 }
 
 void device_release_fw_wakelock(freetpu_context* ctx) {
-  if (!ctx) return;
+  if (!ctx || context_is_southbound(ctx)) return;
   std::lock_guard<std::mutex> wlk(ctx->wakelock_mu);
   uint32_t timeout_ms = 0u;
   {
@@ -530,7 +540,7 @@ void device_release_fw_wakelock(freetpu_context* ctx) {
 }
 
 void device_sync_fw_wakelock(freetpu_context* ctx) {
-  if (!ctx) return;
+  if (!ctx || context_is_southbound(ctx)) return;
   std::lock_guard<std::mutex> wlk(ctx->wakelock_mu);
   for (int iter = 0; iter < 64; ++iter) {
     bool want_wl = false;
@@ -594,6 +604,14 @@ void device_sync_fw_wakelock(freetpu_context* ctx) {
 
 void device_close(freetpu_context* ctx) {
   if (!ctx) return;
+  if (context_is_southbound(ctx)) {
+    destroy_credit_slots(ctx);
+    // Unregister pooled buffers before closing SouthBound so fds remain open
+    // through thrUnregisterBuffer and thrContextDelete sees zero live buffers.
+    buffer_pool_clear(ctx);
+    ctx->transport_ops->close(ctx);
+    return;
+  }
   device_release_fw_wakelock(ctx);
 #if defined(__linux__)
   if (!ctx->mock_mode) {
@@ -785,6 +803,98 @@ freetpu_status_t device_submit_execute_async(freetpu_context* ctx,
     return FREETPU_ERR_INVALID_ARG;
   }
 
+  if (context_is_southbound(ctx)) {
+    if (override_params != nullptr) {
+      set_last_error(ctx, "SouthBound transport does not support VII override_params; "
+                          "pass dynamic weights as an input buffer");
+      return FREETPU_ERR_UNSUPPORTED;
+    }
+    if (!entry->transport_model) {
+      set_last_error(ctx, "Graph is not loaded on SouthBound transport");
+      return FREETPU_ERR_DEVICE;
+    }
+    uint64_t in_handles[FREETPU_MAX_GRAPH_IO]{};
+    uint64_t out_handles[FREETPU_MAX_GRAPH_IO]{};
+    for (uint32_t i = 0; i < num_inputs; ++i) {
+      if (!inputs || !inputs[i] || inputs[i]->ctx != ctx ||
+          !inputs[i]->slab.southbound_registered) {
+        return FREETPU_ERR_INVALID_ARG;
+      }
+      if (inputs[i]->requested_size < entry->parsed.input_sizes[i]) {
+        set_last_error(ctx, "Input buffer[" + std::to_string(i) + "] smaller than .dgc0 requirement");
+        return FREETPU_ERR_INVALID_ARG;
+      }
+      in_handles[i] = inputs[i]->slab.iova;
+    }
+    for (uint32_t i = 0; i < num_outputs; ++i) {
+      if (!outputs || !outputs[i] || outputs[i]->ctx != ctx ||
+          !outputs[i]->slab.southbound_registered) {
+        return FREETPU_ERR_INVALID_ARG;
+      }
+      if (outputs[i]->requested_size < entry->parsed.output_sizes[i]) {
+        set_last_error(ctx, "Output buffer[" + std::to_string(i) + "] smaller than .dgc0 requirement");
+        return FREETPU_ERR_INVALID_ARG;
+      }
+      out_handles[i] = outputs[i]->slab.iova;
+    }
+
+    CreditSlot* slot = nullptr;
+    freetpu_exec_handle_t handle = 0u;
+    uint32_t seq = 0u;
+    {
+      std::lock_guard<std::mutex> lk(ctx->vii_mu);
+      if (ctx->inflight_count >= ctx->credit_size) {
+        set_last_error(ctx, "SouthBound execution credit occupied (max_inflight=" +
+                                std::to_string(ctx->credit_size) + ")");
+        return FREETPU_ERR_BUSY;
+      }
+      for (uint32_t i = 0; i < ctx->credit_size; ++i) {
+        if (ctx->credits[i].state == CreditSlot::FREE) {
+          slot = &ctx->credits[i];
+          break;
+        }
+      }
+      if (!slot) return FREETPU_ERR_BUSY;
+      seq = alloc_seq_locked(ctx);
+      handle = ctx->next_exec_handle++;
+      slot->state = CreditSlot::IN_FLIGHT;
+      slot->abandoned = false;
+      slot->handle = handle;
+      slot->seq = seq;
+      slot->graph_entry = entry;
+      slot->vii_resp_code = 0u;
+      slot->error_status = FREETPU_OK;
+      slot->error_msg.clear();
+      ctx->inflight_count += 1u;
+    }
+
+    const uint64_t t0 = device_now_ns(ctx);
+    const freetpu_status_t rst = ctx->transport_ops->run_graph(
+        ctx, entry->transport_model,
+        num_inputs > 0u ? in_handles : nullptr, num_inputs,
+        num_outputs > 0u ? out_handles : nullptr, num_outputs);
+    const uint64_t t1 = device_now_ns(ctx);
+
+    std::lock_guard<std::mutex> lk(ctx->vii_mu);
+    if (rst != FREETPU_OK) {
+      slot->state = CreditSlot::FREE;
+      slot->abandoned = false;
+      slot->handle = 0u;
+      slot->seq = 0u;
+      slot->graph_entry = nullptr;
+      slot->error_msg.clear();
+      if (ctx->inflight_count > 0u) ctx->inflight_count -= 1u;
+      return rst;
+    }
+    slot->submit_time_ns = t0;
+    slot->complete_time_ns = t1;
+    slot->hw_execution_us = (t1 >= t0) ? ((t1 - t0) / 1000ULL) : 0u;
+    slot->state = CreditSlot::COMPLETED;
+    slot->error_status = FREETPU_OK;
+    *out_handle = handle;
+    return FREETPU_OK;
+  }
+
   struct litebuf_dive_buffer_slice in_slices[FREETPU_MAX_GRAPH_IO]{};
   struct litebuf_dive_buffer_slice out_slices[FREETPU_MAX_GRAPH_IO]{};
 
@@ -970,7 +1080,15 @@ freetpu_status_t device_wait_handle_until(freetpu_context* ctx,
       return FREETPU_ERR_NOT_FOUND;
     }
 
-    if (!use_transport) {
+    if (context_is_southbound(ctx)) {
+      if (slot->state == CreditSlot::COMPLETED && slot->hw_execution_us > 0u) {
+        if (ctx->ema_hw_us == 0u) {
+          ctx->ema_hw_us = slot->hw_execution_us;
+        } else {
+          ctx->ema_hw_us = (ctx->ema_hw_us * 3u + slot->hw_execution_us) >> 2u;
+        }
+      }
+    } else if (!use_transport) {
       slot->complete_time_ns = device_now_ns(ctx);
       slot->state = CreditSlot::COMPLETED;
       slot->vii_resp_code = 0;
@@ -1149,7 +1267,18 @@ bool device_try_wait_handle(freetpu_context* ctx,
       return true;
     }
 
-    if (!use_transport) {
+    if (context_is_southbound(ctx)) {
+      if (slot->state == CreditSlot::IN_FLIGHT) {
+        return false;
+      }
+      if (slot->state == CreditSlot::COMPLETED && slot->hw_execution_us > 0u) {
+        if (ctx->ema_hw_us == 0u) {
+          ctx->ema_hw_us = slot->hw_execution_us;
+        } else {
+          ctx->ema_hw_us = (ctx->ema_hw_us * 3u + slot->hw_execution_us) >> 2u;
+        }
+      }
+    } else if (!use_transport) {
       slot->complete_time_ns = device_now_ns(ctx);
       slot->state = CreditSlot::COMPLETED;
       slot->vii_resp_code = 0;
@@ -1492,10 +1621,33 @@ freetpu_status_t freetpu_context_create(const freetpu_config_t* config, freetpu_
     wl_enabled = (env_wl != 0u);
   }
 
+  ob::TransportKind req_transport = ob::TransportKind::Direct;
+  if (const char* t_env = std::getenv("FREETPU_TRANSPORT"); t_env && t_env[0]) {
+    if (std::strcmp(t_env, "direct") == 0) {
+      req_transport = ob::TransportKind::Direct;
+    } else if (std::strcmp(t_env, "southbound") == 0) {
+      req_transport = ob::TransportKind::Southbound;
+    } else {
+      return FREETPU_ERR_INVALID_ARG;
+    }
+  }
+  if (eff.mock_mode == 0 && req_transport == ob::TransportKind::Southbound) {
+    if (!ob::southbound_is_compiled_in() || !ob::southbound_transport_ops()) {
+      return FREETPU_ERR_UNSUPPORTED;
+    }
+  }
+
   freetpu_context* ctx = new (std::nothrow) freetpu_context();
   if (!ctx) return FREETPU_ERR_NO_MEMORY;
 
   ctx->cfg = eff;
+  if (eff.mock_mode == 0 && req_transport == ob::TransportKind::Southbound) {
+    ctx->transport = ob::TransportKind::Southbound;
+    ctx->transport_ops = ob::southbound_transport_ops();
+    if (const char* sb_lib = std::getenv("FREETPU_SOUTHBOUND_LIB"); sb_lib && sb_lib[0]) {
+      ctx->southbound_library_path = sb_lib;
+    }
+  }
   ctx->cluster_id_overridden = cluster_overridden;
   ctx->fw_priority = fw_prio;
   ctx->fw_wakelock_enabled = wl_enabled;
@@ -1702,6 +1854,9 @@ freetpu_status_t freetpu_context_set_perf_mode(freetpu_context_t* ctx, uint32_t 
   {
     std::lock_guard<std::mutex> lk(ctx->vii_mu);
     apply_perf_mode_to_cfg(&ctx->cfg, perf_mode, &ctx->fw_priority);
+  }
+  if (ob::context_is_southbound(ctx)) {
+    return ctx->transport_ops->set_perf_mode(ctx, perf_mode);
   }
   ob::device_sync_fw_wakelock(ctx);
   return FREETPU_OK;

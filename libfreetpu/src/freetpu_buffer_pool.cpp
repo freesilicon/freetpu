@@ -12,6 +12,10 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include "edgetpu_buenos_uapi.h"
+#elif defined(FREETPU_WITH_SOUTHBOUND) && FREETPU_WITH_SOUTHBOUND
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace ob {
@@ -78,6 +82,45 @@ uint32_t map_flags_from_ob_flags(uint32_t flags) {
 #endif
 }
 
+#if defined(FREETPU_WITH_SOUTHBOUND) && FREETPU_WITH_SOUTHBOUND
+// Allocates a MAP_SHARED unlinked temp-file backing buffer for host tests using
+// an explicit FREETPU_SOUTHBOUND_LIB stand-in where /dev/dma_heap/system is absent.
+freetpu_status_t alloc_southbound_test_file_slab(freetpu_context* ctx,
+                                                 size_t slab_size,
+                                                 PooledSlab* out) {
+  const char* tmpdir = std::getenv("TMPDIR");
+  std::string tmpl = (tmpdir && tmpdir[0]) ? std::string(tmpdir) : std::string("/tmp");
+  if (!tmpl.empty() && tmpl.back() != '/') tmpl.push_back('/');
+  tmpl += "freetpu_sb_XXXXXX";
+  std::vector<char> path(tmpl.begin(), tmpl.end());
+  path.push_back('\0');
+  const int fd = ::mkstemp(path.data());
+  if (fd < 0) {
+    set_last_error(ctx, "mkstemp failed for SouthBound host buffer errno=" +
+                            std::to_string(errno));
+    return FREETPU_ERR_IO;
+  }
+  ::unlink(path.data());
+  if (::ftruncate(fd, static_cast<off_t>(slab_size)) != 0) {
+    const int e = errno;
+    ::close(fd);
+    set_last_error(ctx, "ftruncate failed for SouthBound host buffer errno=" + std::to_string(e));
+    return FREETPU_ERR_NO_MEMORY;
+  }
+  void* ptr = ::mmap(nullptr, slab_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (ptr == MAP_FAILED) {
+    const int e = errno;
+    ::close(fd);
+    set_last_error(ctx, "mmap failed for SouthBound host buffer errno=" + std::to_string(e));
+    return FREETPU_ERR_NO_MEMORY;
+  }
+  out->dmabuf_fd = fd;
+  out->data = static_cast<uint8_t*>(ptr);
+  out->is_dmabuf = false;
+  return FREETPU_OK;
+}
+#endif
+
 freetpu_status_t alloc_raw_slab(freetpu_context* ctx, size_t slab_size, uint32_t map_flags,
                            PooledSlab* out) {
   *out = PooledSlab{};
@@ -100,6 +143,69 @@ freetpu_status_t alloc_raw_slab(freetpu_context* ctx, size_t slab_size, uint32_t
     out->iova_mapped = true;
     return FREETPU_OK;
   }
+
+#if defined(FREETPU_WITH_SOUTHBOUND) && FREETPU_WITH_SOUTHBOUND
+  if (context_is_southbound(ctx)) {
+    bool backed = false;
+#if defined(__linux__)
+    int heap_fd = ctx->dma_heap_fd;
+    bool close_heap_fd = false;
+    if (heap_fd < 0) {
+      heap_fd = ::open(ctx->dma_heap_path.c_str(), O_RDONLY | O_CLOEXEC);
+      if (heap_fd >= 0) close_heap_fd = true;
+    }
+    if (heap_fd >= 0) {
+      LocalDmaHeapAllocationData req{};
+      req.len = slab_size;
+      req.fd = 0;
+      req.fd_flags = O_RDWR | O_CLOEXEC;
+      req.heap_flags = 0;
+      if (::ioctl(heap_fd, FREETPU_DMA_HEAP_IOCTL_ALLOC, &req) == 0) {
+        out->dmabuf_fd = static_cast<int>(req.fd);
+        void* ptr = ::mmap(nullptr, slab_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                           out->dmabuf_fd, 0);
+        if (ptr != MAP_FAILED) {
+          out->data = static_cast<uint8_t*>(ptr);
+          out->is_dmabuf = true;
+          backed = true;
+        } else {
+          const int e = errno;
+          ::close(out->dmabuf_fd);
+          out->dmabuf_fd = -1;
+          if (close_heap_fd) ::close(heap_fd);
+          set_last_error(ctx, "mmap(dmabuf) failed errno=" + std::to_string(e));
+          return FREETPU_ERR_NO_MEMORY;
+        }
+      }
+      if (close_heap_fd) ::close(heap_fd);
+    }
+#endif
+    if (!backed) {
+      if (ctx->southbound_library_path.empty()) {
+        set_last_error(ctx, "SouthBound buffer allocation requires " + ctx->dma_heap_path);
+        return FREETPU_ERR_DEVICE;
+      }
+      freetpu_status_t fst = alloc_southbound_test_file_slab(ctx, slab_size, out);
+      if (fst != FREETPU_OK) return fst;
+    }
+
+    uint64_t sb_handle = 0u;
+    const freetpu_status_t rst =
+        ctx->transport_ops->register_buffer(ctx, out->dmabuf_fd, 0u, slab_size, &sb_handle);
+    if (rst != FREETPU_OK) {
+      ::munmap(out->data, slab_size);
+      ::close(out->dmabuf_fd);
+      out->data = nullptr;
+      out->dmabuf_fd = -1;
+      out->is_dmabuf = false;
+      return rst;
+    }
+    out->iova = sb_handle;
+    out->southbound_registered = true;
+    out->iova_mapped = true;
+    return FREETPU_OK;
+  }
+#endif
 
 #if defined(__linux__)
   int heap_fd = ctx->dma_heap_fd;
@@ -156,6 +262,7 @@ freetpu_status_t alloc_raw_slab(freetpu_context* ctx, size_t slab_size, uint32_t
     return FREETPU_ERR_IOCTL;
   }
   out->iova = m.device_address;
+  out->is_dmabuf = true;
   out->iova_mapped = true;
   return FREETPU_OK;
 #else
@@ -221,6 +328,25 @@ void buffer_destroy_slab(freetpu_context* ctx, PooledSlab* slab) {
     slab->dmabuf_fd = -1;
     return;
   }
+#if defined(FREETPU_WITH_SOUTHBOUND) && FREETPU_WITH_SOUTHBOUND
+  if (slab->southbound_registered) {
+    if (ctx && context_is_southbound(ctx)) {
+      (void)ctx->transport_ops->unregister_buffer(ctx, slab->iova);
+    }
+    slab->southbound_registered = false;
+    slab->iova_mapped = false;
+    if (slab->data && slab->data != MAP_FAILED) {
+      ::munmap(slab->data, slab->alloc_size);
+      slab->data = nullptr;
+    }
+    if (slab->dmabuf_fd >= 0) {
+      ::close(slab->dmabuf_fd);
+      slab->dmabuf_fd = -1;
+    }
+    slab->is_dmabuf = false;
+    return;
+  }
+#endif
 #if defined(__linux__)
   if (ctx && slab->iova_mapped && ctx->tpu_fd >= 0) {
     struct edgetpu_map_dmabuf_ioctl u {};
@@ -286,7 +412,7 @@ void ext_dmabuf_clear(freetpu_context* ctx) {
 
 freetpu_status_t buffer_sync_begin_read(freetpu_buffer* buf) {
   if (!buf || !buf->ctx) return FREETPU_ERR_INVALID_ARG;
-  if (buf->ctx->mock_mode) return FREETPU_OK;
+  if (buf->ctx->mock_mode || !buf->slab.is_dmabuf) return FREETPU_OK;
 #if defined(__linux__)
   if (sync_dmabuf_fd(buf->slab.dmabuf_fd,
                      FREETPU_DMA_BUF_SYNC_START | FREETPU_DMA_BUF_SYNC_READ) != 0) {
@@ -301,7 +427,7 @@ freetpu_status_t buffer_sync_begin_read(freetpu_buffer* buf) {
 
 freetpu_status_t buffer_sync_end_read(freetpu_buffer* buf) {
   if (!buf || !buf->ctx) return FREETPU_ERR_INVALID_ARG;
-  if (buf->ctx->mock_mode) return FREETPU_OK;
+  if (buf->ctx->mock_mode || !buf->slab.is_dmabuf) return FREETPU_OK;
 #if defined(__linux__)
   if (sync_dmabuf_fd(buf->slab.dmabuf_fd,
                      FREETPU_DMA_BUF_SYNC_END | FREETPU_DMA_BUF_SYNC_READ) != 0) {
@@ -316,7 +442,7 @@ freetpu_status_t buffer_sync_end_read(freetpu_buffer* buf) {
 
 freetpu_status_t buffer_sync_begin_write(freetpu_buffer* buf) {
   if (!buf || !buf->ctx) return FREETPU_ERR_INVALID_ARG;
-  if (buf->ctx->mock_mode) return FREETPU_OK;
+  if (buf->ctx->mock_mode || !buf->slab.is_dmabuf) return FREETPU_OK;
 #if defined(__linux__)
   if (sync_dmabuf_fd(buf->slab.dmabuf_fd,
                      FREETPU_DMA_BUF_SYNC_START | FREETPU_DMA_BUF_SYNC_WRITE) != 0) {
@@ -331,7 +457,7 @@ freetpu_status_t buffer_sync_begin_write(freetpu_buffer* buf) {
 
 freetpu_status_t buffer_sync_end_write(freetpu_buffer* buf) {
   if (!buf || !buf->ctx) return FREETPU_ERR_INVALID_ARG;
-  if (buf->ctx->mock_mode) return FREETPU_OK;
+  if (buf->ctx->mock_mode || !buf->slab.is_dmabuf) return FREETPU_OK;
 #if defined(__linux__)
   if (sync_dmabuf_fd(buf->slab.dmabuf_fd,
                      FREETPU_DMA_BUF_SYNC_END | FREETPU_DMA_BUF_SYNC_WRITE) != 0) {
@@ -432,14 +558,14 @@ freetpu_status_t freetpu_buffer_alloc(freetpu_context_t* ctx,
 
   if ((flags & FREETPU_BUF_ZERO_INIT) && (got_pooled || !ctx->mock_mode)) {
 #if defined(__linux__)
-    if (!ctx->mock_mode) {
+    if (!ctx->mock_mode && buf->slab.is_dmabuf) {
       ob::sync_dmabuf_fd(buf->slab.dmabuf_fd,
                          FREETPU_DMA_BUF_SYNC_START | FREETPU_DMA_BUF_SYNC_WRITE);
     }
 #endif
     std::memset(buf->slab.data, 0, buf->slab.alloc_size);
 #if defined(__linux__)
-    if (!ctx->mock_mode) {
+    if (!ctx->mock_mode && buf->slab.is_dmabuf) {
       ob::sync_dmabuf_fd(buf->slab.dmabuf_fd,
                          FREETPU_DMA_BUF_SYNC_END | FREETPU_DMA_BUF_SYNC_WRITE);
     }
@@ -464,6 +590,12 @@ void freetpu_buffer_free(freetpu_buffer_t* buf) {
 
   if (!ctx) return;
   if (is_external) {
+    if (slab.southbound_registered) {
+      if (ob::context_is_southbound(ctx)) {
+        (void)ctx->transport_ops->unregister_buffer(ctx, slab.iova);
+      }
+      return;
+    }
 #if defined(__linux__)
     if (!ctx->mock_mode && slab.iova_mapped && ctx->tpu_fd >= 0) {
       struct edgetpu_map_dmabuf_ioctl u {};
@@ -540,7 +672,7 @@ uint64_t freetpu_buffer_iova(const freetpu_buffer_t* buf) {
 
 freetpu_status_t freetpu_buffer_sync_to_device(freetpu_buffer_t* buf) {
   if (!buf || !buf->ctx) return FREETPU_ERR_INVALID_ARG;
-  if (buf->ctx->mock_mode) return FREETPU_OK;
+  if (buf->ctx->mock_mode || !buf->slab.is_dmabuf) return FREETPU_OK;
 #if defined(__linux__)
   if (ob::sync_dmabuf_fd(buf->slab.dmabuf_fd,
                          FREETPU_DMA_BUF_SYNC_START | FREETPU_DMA_BUF_SYNC_WRITE) != 0 ||
@@ -557,7 +689,7 @@ freetpu_status_t freetpu_buffer_sync_to_device(freetpu_buffer_t* buf) {
 
 freetpu_status_t freetpu_buffer_sync_to_cpu(freetpu_buffer_t* buf) {
   if (!buf || !buf->ctx) return FREETPU_ERR_INVALID_ARG;
-  if (buf->ctx->mock_mode) return FREETPU_OK;
+  if (buf->ctx->mock_mode || !buf->slab.is_dmabuf) return FREETPU_OK;
 #if defined(__linux__)
   if (ob::sync_dmabuf_fd(buf->slab.dmabuf_fd,
                          FREETPU_DMA_BUF_SYNC_START | FREETPU_DMA_BUF_SYNC_READ) != 0 ||
@@ -581,7 +713,7 @@ freetpu_status_t freetpu_buffer_write(freetpu_buffer_t* buf, const void* src, si
   if (bytes > 0 && !buf->slab.data) return FREETPU_ERR_UNSUPPORTED;
 
 #if defined(__linux__)
-  if (!buf->ctx->mock_mode) {
+  if (!buf->ctx->mock_mode && buf->slab.is_dmabuf) {
     if (ob::sync_dmabuf_fd(buf->slab.dmabuf_fd,
                            FREETPU_DMA_BUF_SYNC_START | FREETPU_DMA_BUF_SYNC_WRITE) != 0) {
       ob::set_last_error(buf->ctx, "DMA_BUF_IOCTL_SYNC(START|WRITE) failed");
@@ -593,7 +725,7 @@ freetpu_status_t freetpu_buffer_write(freetpu_buffer_t* buf, const void* src, si
     std::memcpy(buf->slab.data + offset, src, bytes);
   }
 #if defined(__linux__)
-  if (!buf->ctx->mock_mode) {
+  if (!buf->ctx->mock_mode && buf->slab.is_dmabuf) {
     if (ob::sync_dmabuf_fd(buf->slab.dmabuf_fd,
                            FREETPU_DMA_BUF_SYNC_END | FREETPU_DMA_BUF_SYNC_WRITE) != 0) {
       ob::set_last_error(buf->ctx, "DMA_BUF_IOCTL_SYNC(END|WRITE) failed");
@@ -613,7 +745,7 @@ freetpu_status_t freetpu_buffer_read(freetpu_buffer_t* buf, void* dst, size_t by
   if (bytes > 0 && !buf->slab.data) return FREETPU_ERR_UNSUPPORTED;
 
 #if defined(__linux__)
-  if (!buf->ctx->mock_mode) {
+  if (!buf->ctx->mock_mode && buf->slab.is_dmabuf) {
     if (ob::sync_dmabuf_fd(buf->slab.dmabuf_fd,
                            FREETPU_DMA_BUF_SYNC_START | FREETPU_DMA_BUF_SYNC_READ) != 0) {
       ob::set_last_error(buf->ctx, "DMA_BUF_IOCTL_SYNC(START|READ) failed");
@@ -625,7 +757,7 @@ freetpu_status_t freetpu_buffer_read(freetpu_buffer_t* buf, void* dst, size_t by
     std::memcpy(dst, buf->slab.data + offset, bytes);
   }
 #if defined(__linux__)
-  if (!buf->ctx->mock_mode) {
+  if (!buf->ctx->mock_mode && buf->slab.is_dmabuf) {
     if (ob::sync_dmabuf_fd(buf->slab.dmabuf_fd,
                            FREETPU_DMA_BUF_SYNC_END | FREETPU_DMA_BUF_SYNC_READ) != 0) {
       ob::set_last_error(buf->ctx, "DMA_BUF_IOCTL_SYNC(END|READ) failed");
@@ -705,6 +837,57 @@ freetpu_status_t freetpu_dmabuf_map(freetpu_context_t* ctx,
     return FREETPU_OK;
   }
 
+  if (ob::context_is_southbound(ctx)) {
+    if (offset > static_cast<uint64_t>(SIZE_MAX)) {
+      return FREETPU_ERR_INVALID_ARG;
+    }
+    uint64_t sb_handle = 0u;
+    const freetpu_status_t rst = ctx->transport_ops->register_buffer(
+        ctx, dmabuf_fd, static_cast<size_t>(offset), static_cast<size_t>(size), &sb_handle);
+    if (rst != FREETPU_OK) return rst;
+
+    const uint64_t aligned = (size + 4095ULL) & ~4095ULL;
+    const uint64_t step = (aligned > 0u) ? aligned : 4096ULL;
+    if (step > UINT64_MAX - ctx->next_mock_iova) {
+      (void)ctx->transport_ops->unregister_buffer(ctx, sb_handle);
+      return FREETPU_ERR_OVERFLOW;
+    }
+    const uint64_t token_iova = ctx->next_mock_iova;
+    ctx->next_mock_iova += step;
+
+    freetpu_buffer* ext_buf = new (std::nothrow) freetpu_buffer();
+    if (!ext_buf) {
+      (void)ctx->transport_ops->unregister_buffer(ctx, sb_handle);
+      return FREETPU_ERR_NO_MEMORY;
+    }
+    ext_buf->ctx = ctx;
+    ext_buf->is_external_dmabuf = true;
+    ext_buf->external_offset = offset;
+    ext_buf->requested_size = static_cast<size_t>(size);
+    ext_buf->flags = flags | FREETPU_BUF_NO_POOL;
+    ext_buf->slab.dmabuf_fd = dmabuf_fd;
+    ext_buf->slab.alloc_size = static_cast<size_t>(size);
+    ext_buf->slab.iova = sb_handle;
+    ext_buf->slab.map_flags = map_flags;
+    ext_buf->slab.die_index = 0xffffffffu;
+    ext_buf->slab.southbound_registered = true;
+    ext_buf->slab.iova_mapped = true;
+
+    ob::ExternalDmabufMap rec{};
+    rec.dmabuf_fd = dmabuf_fd;
+    rec.offset = offset;
+    rec.size = size;
+    rec.iova = token_iova;
+    rec.transport_handle = sb_handle;
+    rec.map_flags = map_flags;
+    rec.die_index = 0xffffffffu;
+    rec.southbound_registered = true;
+    rec.buf = ext_buf;
+    ctx->ext_dmabuf_maps[token_iova] = rec;
+    *out_iova = token_iova;
+    return FREETPU_OK;
+  }
+
 #if defined(__linux__)
   if (ctx->tpu_fd < 0) {
     ob::set_last_error(ctx, "freetpu_dmabuf_map: EdgeTPU device fd is not open");
@@ -781,6 +964,19 @@ freetpu_status_t freetpu_dmabuf_unmap(freetpu_context_t* ctx, uint64_t iova) {
   if (ctx->mock_mode) {
     if (rec.buf) freetpu_buffer_free(rec.buf);
     return FREETPU_OK;
+  }
+
+  if (rec.southbound_registered) {
+    freetpu_status_t ust = FREETPU_OK;
+    if (ob::context_is_southbound(ctx)) {
+      ust = ctx->transport_ops->unregister_buffer(ctx, rec.transport_handle);
+    }
+    if (rec.buf) {
+      rec.buf->slab.southbound_registered = false;
+      rec.buf->slab.iova_mapped = false;
+      freetpu_buffer_free(rec.buf);
+    }
+    return ust;
   }
 
 #if defined(__linux__)

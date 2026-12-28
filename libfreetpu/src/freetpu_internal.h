@@ -2,6 +2,7 @@
 #define FREETPU_INTERNAL_H_
 
 #include "freetpu.h"
+#include "freetpu_transport.h"
 #include "litebuf_vii_wire.h"
 
 #include <array>
@@ -208,6 +209,8 @@ struct PooledSlab {
   uint32_t map_flags = 0;
   uint32_t die_index = 0xffffffffu;
   bool iova_mapped = false;
+  bool is_dmabuf = false;
+  bool southbound_registered = false;
 };
 
 struct PoolEntry {
@@ -222,8 +225,10 @@ struct ExternalDmabufMap {
   uint64_t offset = 0;
   uint64_t size = 0;
   uint64_t iova = 0;
+  uint64_t transport_handle = 0;
   uint32_t map_flags = 0;
   uint32_t die_index = 0xffffffffu;
+  bool southbound_registered = false;
   freetpu_buffer* buf = nullptr;
 };
 
@@ -232,6 +237,7 @@ struct CachedGraph {
   freetpu_context* ctx = nullptr;
   ParsedDgc0 parsed{};
   uint32_t model_handle = 0;
+  void* transport_model = nullptr;
   freetpu_buffer* scratch_buf = nullptr;
   freetpu_buffer* image_buf = nullptr;
   freetpu_buffer* vm_ir_buf = nullptr;
@@ -799,6 +805,11 @@ struct freetpu_context {
   std::string device_path;
   std::string dma_heap_path;
 
+  ob::TransportKind transport = ob::TransportKind::Direct;
+  const ob::TransportOps* transport_ops = nullptr;
+  void* transport_state = nullptr;
+  std::string southbound_library_path;
+
   bool mock_mode = false;
   int tpu_fd = -1;
   int dma_heap_fd = -1;
@@ -853,7 +864,7 @@ struct freetpu_context {
   // Monotonic generators
   uint32_t next_seq = 0;
   uint64_t next_exec_handle = 1;
-  uint32_t next_mock_model_handle = 0x1000u;
+  std::atomic<uint32_t> next_mock_model_handle{0x1000u};
   uint64_t next_mock_iova = 0x100000000ULL; // 4 GiB base (36-bit IOVA range)
 
   // Buffer slab/pool
@@ -959,6 +970,10 @@ struct freetpu_context {
 };
 
 namespace ob {
+
+inline bool context_is_southbound(const freetpu_context* ctx) {
+  return ctx && ctx->transport == TransportKind::Southbound && ctx->transport_ops != nullptr;
+}
 
 inline uint8_t resolve_cluster_id(const freetpu_context* ctx,
                                     const ParsedDgc0* parsed) {

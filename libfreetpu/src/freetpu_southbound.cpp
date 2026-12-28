@@ -1,5 +1,9 @@
 #include "freetpu_southbound.h"
 
+#if defined(FREETPU_WITH_SOUTHBOUND) && FREETPU_WITH_SOUTHBOUND
+#include "freetpu_internal.h"
+#endif
+
 #include <dlfcn.h>
 
 #include <algorithm>
@@ -520,6 +524,15 @@ freetpu_status_t SouthboundDevice::run(SouthboundModel* model,
   return FREETPU_OK;
 }
 
+freetpu_status_t SouthboundDevice::set_performance_mode(int performance_mode) {
+  std::lock_guard<std::mutex> lock(service_mutex());
+  if (performance_mode < -1 || performance_mode > 5) {
+    return impl_->fail(FREETPU_ERR_INVALID_ARG, "performance_mode must be -1..5");
+  }
+  impl_->performance_mode = performance_mode;
+  return FREETPU_OK;
+}
+
 const char* SouthboundDevice::service_version() const { return impl_->version.c_str(); }
 
 bool SouthboundDevice::performance_mode_applied() const {
@@ -531,5 +544,141 @@ std::string SouthboundDevice::last_error() const {
   std::lock_guard<std::mutex> lock(service_mutex());
   return impl_->error;
 }
+
+#if defined(FREETPU_WITH_SOUTHBOUND) && FREETPU_WITH_SOUTHBOUND
+
+namespace {
+
+SouthboundDevice* sb_dev(freetpu_context* ctx) {
+  return ctx ? static_cast<SouthboundDevice*>(ctx->transport_state) : nullptr;
+}
+
+const SouthboundDevice* sb_dev_const(const freetpu_context* ctx) {
+  return ctx ? static_cast<const SouthboundDevice*>(ctx->transport_state) : nullptr;
+}
+
+freetpu_status_t sb_transport_open(freetpu_context* ctx) {
+  if (!ctx) return FREETPU_ERR_INVALID_ARG;
+  SouthboundOptions opts{};
+  opts.library_path =
+      ctx->southbound_library_path.empty() ? nullptr : ctx->southbound_library_path.c_str();
+  opts.performance_mode = static_cast<int>(ctx->cfg.perf_mode);
+  std::unique_ptr<SouthboundDevice> dev;
+  std::string err;
+  const freetpu_status_t st = SouthboundDevice::open(opts, &dev, &err);
+  if (st != FREETPU_OK) {
+    set_last_error(ctx, err.empty() ? "SouthboundDevice::open failed" : err);
+    return st;
+  }
+  ctx->transport_state = dev.release();
+  return FREETPU_OK;
+}
+
+void sb_transport_close(freetpu_context* ctx) {
+  if (!ctx) return;
+  delete sb_dev(ctx);
+  ctx->transport_state = nullptr;
+}
+
+freetpu_status_t sb_transport_set_perf_mode(freetpu_context* ctx, uint32_t perf_mode) {
+  SouthboundDevice* dev = sb_dev(ctx);
+  if (!dev) return FREETPU_ERR_DEVICE;
+  const freetpu_status_t st = dev->set_performance_mode(static_cast<int>(perf_mode));
+  if (st != FREETPU_OK) set_last_error(ctx, dev->last_error());
+  return st;
+}
+
+freetpu_status_t sb_transport_register_buffer(freetpu_context* ctx, int fd, size_t offset,
+                                              size_t size, uint64_t* out_handle) {
+  SouthboundDevice* dev = sb_dev(ctx);
+  if (!dev) return FREETPU_ERR_DEVICE;
+  const freetpu_status_t st = dev->register_dmabuf(fd, offset, size, out_handle);
+  if (st != FREETPU_OK) set_last_error(ctx, dev->last_error());
+  return st;
+}
+
+freetpu_status_t sb_transport_unregister_buffer(freetpu_context* ctx, uint64_t handle) {
+  SouthboundDevice* dev = sb_dev(ctx);
+  if (!dev) return FREETPU_ERR_DEVICE;
+  const freetpu_status_t st = dev->unregister_buffer(handle);
+  if (st != FREETPU_OK) set_last_error(ctx, dev->last_error());
+  return st;
+}
+
+freetpu_status_t sb_transport_load_graph(freetpu_context* ctx,
+                                         const uint8_t* dgc0_bytes, size_t dgc0_size,
+                                         const ParsedDgc0& /*parsed*/,
+                                         void** out_model) {
+  if (!out_model) return FREETPU_ERR_INVALID_ARG;
+  *out_model = nullptr;
+  SouthboundDevice* dev = sb_dev(ctx);
+  if (!dev) return FREETPU_ERR_DEVICE;
+
+  SouthboundGraphSpec spec{};
+  spec.function = "main";
+  spec.dgc0_bytes = dgc0_bytes;
+  spec.dgc0_size = dgc0_size;
+
+  SouthboundProgram prog{};
+  std::string err;
+  freetpu_status_t st = build_southbound_program(spec, &prog, &err);
+  if (st != FREETPU_OK) {
+    set_last_error(ctx, err.empty() ? "build_southbound_program failed" : err);
+    return st;
+  }
+
+  SouthboundModel* model = nullptr;
+  st = dev->load(std::move(prog), &model);
+  if (st != FREETPU_OK) {
+    set_last_error(ctx, dev->last_error());
+    return st;
+  }
+  *out_model = model;
+  return FREETPU_OK;
+}
+
+void sb_transport_unload_graph(freetpu_context* ctx, void* model) {
+  SouthboundDevice* dev = sb_dev(ctx);
+  if (!dev || !model) return;
+  (void)dev->unload(static_cast<SouthboundModel*>(model));
+}
+
+freetpu_status_t sb_transport_run_graph(freetpu_context* ctx, void* model,
+                                        const uint64_t* inputs, size_t input_count,
+                                        const uint64_t* outputs, size_t output_count) {
+  SouthboundDevice* dev = sb_dev(ctx);
+  if (!dev || !model) return FREETPU_ERR_DEVICE;
+  const freetpu_status_t st = dev->run(static_cast<SouthboundModel*>(model),
+                                       inputs, input_count, outputs, output_count);
+  if (st != FREETPU_OK) set_last_error(ctx, dev->last_error());
+  return st;
+}
+
+const TransportOps kSouthboundTransportOps = {
+    &sb_transport_open,
+    &sb_transport_close,
+    &sb_transport_set_perf_mode,
+    &sb_transport_register_buffer,
+    &sb_transport_unregister_buffer,
+    &sb_transport_load_graph,
+    &sb_transport_unload_graph,
+    &sb_transport_run_graph,
+};
+
+}  // namespace
+
+const TransportOps* southbound_transport_ops() { return &kSouthboundTransportOps; }
+
+const char* context_southbound_service_version(const freetpu_context* ctx) {
+  const SouthboundDevice* dev = sb_dev_const(ctx);
+  return dev ? dev->service_version() : nullptr;
+}
+
+bool context_southbound_perf_mode_applied(const freetpu_context* ctx) {
+  const SouthboundDevice* dev = sb_dev_const(ctx);
+  return dev ? dev->performance_mode_applied() : false;
+}
+
+#endif  // FREETPU_WITH_SOUTHBOUND
 
 }  // namespace ob

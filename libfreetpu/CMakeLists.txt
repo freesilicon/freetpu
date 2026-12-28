@@ -52,7 +52,10 @@ set(FREETPU_SOURCES
 )
 
 if (FREETPU_ENABLE_SOUTHBOUND)
-  list(APPEND FREETPU_SOURCES src/freetpu_southbound.cpp)
+  list(APPEND FREETPU_SOURCES
+    src/freetpu_southbound.cpp
+    src/freetpu_southbound_container.cpp
+  )
 endif()
 
 set(_freetpu_use_freetile OFF)
@@ -80,6 +83,12 @@ add_library(freetpu::freetpu ALIAS freetpu)
 set_target_properties(freetpu PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(freetpu PUBLIC cxx_std_17)
 target_compile_options(freetpu PRIVATE ${FREETPU_COMPILE_FLAGS})
+
+if (FREETPU_ENABLE_SOUTHBOUND)
+  target_compile_definitions(freetpu PRIVATE FREETPU_WITH_SOUTHBOUND=1)
+else()
+  target_compile_definitions(freetpu PRIVATE FREETPU_WITH_SOUTHBOUND=0)
+endif()
 
 if (_freetpu_use_freetile)
   target_compile_definitions(freetpu PRIVATE FREETPU_WITH_FREETILE=1)
@@ -204,7 +213,13 @@ if (FREETPU_BUILD_TESTS)
     target_compile_options(freetpu_malibu_test PRIVATE ${FREETPU_COMPILE_FLAGS})
     add_test(NAME freetpu_malibu_test COMMAND freetpu_malibu_test)
 
-    if (_freetpu_use_freetile)
+    if (FREETPU_ENABLE_SOUTHBOUND)
+  target_compile_definitions(freetpu PRIVATE FREETPU_WITH_SOUTHBOUND=1)
+else()
+  target_compile_definitions(freetpu PRIVATE FREETPU_WITH_SOUTHBOUND=0)
+endif()
+
+if (_freetpu_use_freetile)
       add_executable(freetpu_malibu_multicore_test tests/freetpu_malibu_multicore_test.cpp)
       target_link_libraries(freetpu_malibu_multicore_test PRIVATE freetpu)
       target_include_directories(freetpu_malibu_multicore_test PRIVATE
@@ -237,7 +252,9 @@ if (FREETPU_BUILD_TESTS)
     target_compile_options(freetpu_pool_guards_test PRIVATE ${FREETPU_COMPILE_FLAGS})
     add_test(NAME freetpu_pool_guards_test COMMAND freetpu_pool_guards_test)
 
-    # Compiles the transport itself, so it is tested with FREETPU_ENABLE_SOUTHBOUND=OFF too.
+    # Compiles the transport and container builder so both are tested with
+    # FREETPU_ENABLE_SOUTHBOUND=OFF too, and tests full freetpu_context_create
+    # SouthBound wiring when FREETPU_ENABLE_SOUTHBOUND=ON.
     find_package(Threads REQUIRED)
     add_library(freetpu_fake_southbound MODULE tests/fake_southbound.cpp)
     target_compile_features(freetpu_fake_southbound PRIVATE cxx_std_17)
@@ -246,9 +263,25 @@ if (FREETPU_BUILD_TESTS)
     target_compile_features(freetpu_fake_southbound_no_annotate PRIVATE cxx_std_17)
     target_compile_options(freetpu_fake_southbound_no_annotate PRIVATE ${FREETPU_COMPILE_FLAGS})
     target_compile_definitions(freetpu_fake_southbound_no_annotate PRIVATE FAKE_WITHOUT_ANNOTATE)
-    add_executable(freetpu_southbound_test tests/freetpu_southbound_test.cpp src/freetpu_southbound.cpp)
-    target_link_libraries(freetpu_southbound_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
-    target_include_directories(freetpu_southbound_test PRIVATE include src)
+    if (FREETPU_ENABLE_SOUTHBOUND)
+      add_executable(freetpu_southbound_test tests/freetpu_southbound_test.cpp)
+      target_compile_definitions(freetpu_southbound_test PRIVATE
+        FREETPU_WITH_SOUTHBOUND=1
+        FREETPU_TEST_WITH_SOUTHBOUND_CTX=1
+      )
+    else()
+      add_executable(freetpu_southbound_test
+        tests/freetpu_southbound_test.cpp
+        src/freetpu_southbound.cpp
+        src/freetpu_southbound_container.cpp
+      )
+      target_compile_definitions(freetpu_southbound_test PRIVATE
+        FREETPU_WITH_SOUTHBOUND=0
+        FREETPU_TEST_WITH_SOUTHBOUND_CTX=0
+      )
+    endif()
+    target_link_libraries(freetpu_southbound_test PRIVATE freetpu Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(freetpu_southbound_test PRIVATE ${_freetpu_test_includes} include)
     target_compile_features(freetpu_southbound_test PRIVATE cxx_std_17)
     target_compile_options(freetpu_southbound_test PRIVATE ${FREETPU_COMPILE_FLAGS})
     add_test(NAME freetpu_southbound_test
