@@ -161,6 +161,46 @@ jobs:
             -o "${RUNNER_TEMP}/app-pc"
           "${RUNNER_TEMP}/app-pc"
 
+      - name: SouthBound transport off (no dlopen) and on (build, test, install, link)
+        run: |
+          nm -u build-lib/libfreetpu.a > "${RUNNER_TEMP}/symbols-off.txt"
+          if grep -wE 'dlopen|dlsym' "${RUNNER_TEMP}/symbols-off.txt"; then
+            echo "ERROR: libfreetpu.a uses dlopen/dlsym although FREETPU_ENABLE_SOUTHBOUND is OFF"
+            exit 1
+          fi
+
+          PREFIX="${RUNNER_TEMP}/freetpu-install-southbound"
+          CONSUMER="${RUNNER_TEMP}/consumer-southbound"
+          cmake -S libfreetpu -B build-southbound -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DFREETPU_WERROR=ON -DFREETPU_ENABLE_SOUTHBOUND=ON
+          cmake --build build-southbound -j"$(nproc)"
+          ctest --test-dir build-southbound --output-on-failure
+          cmake --install build-southbound --prefix "$PREFIX"
+          nm -u "$PREFIX/lib/libfreetpu.a" > "${RUNNER_TEMP}/symbols-on.txt"
+          grep -w dlopen "${RUNNER_TEMP}/symbols-on.txt"
+
+          # The header is internal, so the consumer declares the one function it calls.
+          # That is enough to pull the transport and its dlopen into the link.
+          mkdir -p "$CONSUMER"
+          cat > "$CONSUMER/app.cpp" <<'EOF'
+          namespace ob { bool southbound_library_path_ok(const char*); }
+          int main() { return ob::southbound_library_path_ok("/system/lib64:/vendor/lib64") ? 0 : 1; }
+          EOF
+          cat > "$CONSUMER/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.18)
+          project(consumer_southbound LANGUAGES C CXX)
+          find_package(freetpu CONFIG REQUIRED)
+          add_executable(app app.cpp)
+          target_link_libraries(app PRIVATE freetpu::freetpu)
+          EOF
+          cmake -S "$CONSUMER" -B "$CONSUMER/build" -G Ninja -DCMAKE_PREFIX_PATH="$PREFIX"
+          cmake --build "$CONSUMER/build" -j"$(nproc)"
+          "$CONSUMER/build/app"
+
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+          c++ -std=c++17 "$CONSUMER/app.cpp" $(pkg-config --cflags --libs --static freetpu) -o "$CONSUMER/app-pc"
+          "$CONSUMER/app-pc"
+
   clean-room-audit:
     name: Clean-Room & OSS Boundary Audit
     runs-on: ubuntu-latest

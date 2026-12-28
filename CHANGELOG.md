@@ -8,6 +8,7 @@ All notable changes to `freesilicon/freetpu` are documented here.
 - **Tensor G6 row batches** (`FREETPU_GEMM_CORES=2..6`): INT8 GEMMs with 8 or more rows run up to `72 x 512 x 2048` in one launch on up to six cores. These GEMMs ran on the CPU before. Calls with too little work still do.
 - **Tensor G6 Q8_0 on W8A16**: quantized GEMMs with any `K` and `N` are padded and sliced to W8A16 tiles, and `M > 1` runs row by row. `FREETPU_GEMM_CORES` row batches keep priority.
 - `cpu_fb` in the `FREETPU_PROFILE=1` output counts tiles that ran on the CPU.
+- **SouthBound transport** (`-DFREETPU_ENABLE_SOUTHBOUND=ON`, off by default): runs a model container through the phone's own `libedgetpu_litert.so`, for processes that cannot open `/dev/edgetpu-soc`. Internal interface, not used by the direct path yet. See [`docs/libfreetpu/southbound.md`](docs/libfreetpu/southbound.md).
 
 ### Fixed
 - Tensor G6 core splits hung with several output blocks on a tile, and with one core on the last tile.

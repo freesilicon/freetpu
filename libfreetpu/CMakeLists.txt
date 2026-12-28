@@ -29,6 +29,7 @@ option(FREETPU_INSTALL_SELFTEST "Install freetpu_selftest and tpu_soc_probe util
 option(FREETPU_WERROR "Treat compiler warnings as errors" OFF)
 option(FREETPU_ENABLE_FREETILE "Wire clean-room FreeTile BUENOS_A0 VLIW/DGC0 emitter into libfreetpu" ON)
 option(FREETPU_FREETILE_DEFAULT_ON "Default FREETPU_FREETILE to enabled unless overridden by env" OFF)
+option(FREETPU_ENABLE_SOUTHBOUND "Build the opt-in dlopen transport through the phone's libedgetpu_litert.so" OFF)
 
 set(FREETPU_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
 set(FREETPU_COMPILE_FLAGS -Wall -Wextra -Wpedantic -fno-exceptions -fno-rtti)
@@ -49,6 +50,10 @@ set(FREETPU_SOURCES
   src/freetpu_gemm_emitter.cpp
   src/freetpu_gemm.cpp
 )
+
+if (FREETPU_ENABLE_SOUTHBOUND)
+  list(APPEND FREETPU_SOURCES src/freetpu_southbound.cpp)
+endif()
 
 set(_freetpu_use_freetile OFF)
 if (FREETPU_ENABLE_FREETILE)
@@ -115,6 +120,16 @@ elseif (APPLE)
   set(FREETPU_PKGCONFIG_LIBS_PRIVATE "-lc++ -lm")
 else()
   set(FREETPU_PKGCONFIG_LIBS_PRIVATE "")
+endif()
+
+if (FREETPU_ENABLE_SOUTHBOUND AND CMAKE_DL_LIBS)
+  target_link_libraries(freetpu PUBLIC ${CMAKE_DL_LIBS})
+  foreach(_lib IN LISTS CMAKE_DL_LIBS)
+    if (NOT _lib MATCHES "^[-/]")  # a bare name, not a flag or a path
+      string(PREPEND _lib "-l")
+    endif()
+    string(APPEND FREETPU_PKGCONFIG_LIBS_PRIVATE " ${_lib}")
+  endforeach()
 endif()
 
 if (FREETPU_BUILD_TESTS)
@@ -221,6 +236,24 @@ if (FREETPU_BUILD_TESTS)
     target_compile_features(freetpu_pool_guards_test PRIVATE cxx_std_17)
     target_compile_options(freetpu_pool_guards_test PRIVATE ${FREETPU_COMPILE_FLAGS})
     add_test(NAME freetpu_pool_guards_test COMMAND freetpu_pool_guards_test)
+
+    # Compiles the transport itself, so it is tested with FREETPU_ENABLE_SOUTHBOUND=OFF too.
+    find_package(Threads REQUIRED)
+    add_library(freetpu_fake_southbound MODULE tests/fake_southbound.cpp)
+    target_compile_features(freetpu_fake_southbound PRIVATE cxx_std_17)
+    target_compile_options(freetpu_fake_southbound PRIVATE ${FREETPU_COMPILE_FLAGS})
+    add_library(freetpu_fake_southbound_no_annotate MODULE tests/fake_southbound.cpp)
+    target_compile_features(freetpu_fake_southbound_no_annotate PRIVATE cxx_std_17)
+    target_compile_options(freetpu_fake_southbound_no_annotate PRIVATE ${FREETPU_COMPILE_FLAGS})
+    target_compile_definitions(freetpu_fake_southbound_no_annotate PRIVATE FAKE_WITHOUT_ANNOTATE)
+    add_executable(freetpu_southbound_test tests/freetpu_southbound_test.cpp src/freetpu_southbound.cpp)
+    target_link_libraries(freetpu_southbound_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(freetpu_southbound_test PRIVATE include src)
+    target_compile_features(freetpu_southbound_test PRIVATE cxx_std_17)
+    target_compile_options(freetpu_southbound_test PRIVATE ${FREETPU_COMPILE_FLAGS})
+    add_test(NAME freetpu_southbound_test
+      COMMAND freetpu_southbound_test $<TARGET_FILE:freetpu_fake_southbound>
+        $<TARGET_FILE:freetpu_fake_southbound_no_annotate>)
 
     add_executable(freetpu_runtime_conformance_test tests/freetpu_runtime_conformance_test.cpp)
     target_link_libraries(freetpu_runtime_conformance_test PRIVATE freetpu)
