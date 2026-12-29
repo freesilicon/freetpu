@@ -15,7 +15,7 @@ ROOT     := $(abspath $(THIS_DIR)/..)
 INCS := -I$(THIS_DIR)/include -I$(THIS_DIR)/include/freetpu -I$(THIS_DIR)/src -I$(THIS_DIR)/src/abi -I$(ROOT)/freetile/include
 COMMON_CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti -DFREETPU_WITH_FREETILE=1 -DFREETPU_FREETILE_DEFAULT_ON_VAL=0 $(INCS)
 ANDROID_CXXFLAGS := $(COMMON_CXXFLAGS) -fPIE
-ANDROID_LDFLAGS  := -pie -static-libstdc++ -Wl,--as-needed -lm
+ANDROID_LDFLAGS  := -pie -static-libstdc++ -Wl,--as-needed -Wl,-z,max-page-size=16384 -lm
 HOST_CXXFLAGS    := $(COMMON_CXXFLAGS)
 HOST_LDFLAGS     := -lm -lpthread
 
@@ -165,11 +165,22 @@ verify-header: $(THIS_DIR)/include/freetpu.h verify-header-host
 	$(ANDROID_CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(THIS_DIR)/src/abi $(THIS_DIR)/src/abi/gxp_malibu_uapi.h
 
 verify-android: $(ANDROID_TEST) $(ANDROID_TPU_PROBE) $(ANDROID_GXP_PROBE) $(ANDROID_LIB)
+	@set -e; \
 	for bin in $(ANDROID_TEST) $(ANDROID_TPU_PROBE) $(ANDROID_GXP_PROBE); do \
 		file "$$bin"; \
-		$(READELF) -d "$$bin"; \
-		! $(READELF) -d "$$bin" | grep -iE 'lib(log|tachyon|edgetpu|darwinn|gxp|tflite|tensorflow)|/vendor/'; \
-		! $(NM) -u "$$bin" | grep -E '\bdlopen\b|\bdlsym\b|\bdlclose\b|\bdlerror\b'; \
+		dyn="$$($(READELF) -d "$$bin")" || exit 1; \
+		printf '%s\n' "$$dyn"; \
+		if printf '%s\n' "$$dyn" | grep -iqE 'lib(log|tachyon|edgetpu|darwinn|gxp|tflite|tensorflow)|/vendor/'; then \
+			echo "FAIL: forbidden DT_NEEDED/path in $$bin" >&2; exit 1; \
+		else rc=$$?; [ "$$rc" -eq 1 ] || exit "$$rc"; fi; \
+		ph="$$($(READELF) -lW "$$bin")" || exit 1; \
+		if ! printf '%s\n' "$$ph" | awk 'function hex(s, i, c, v, n){ if (s !~ /^0x[0-9a-fA-F]+$$/) return -1; n=0; for (i=3;i<=length(s);i++){ c=tolower(substr(s,i,1)); v=index("0123456789abcdef",c)-1; if(v<0) return -1; n=n*16+v } return n } $$1=="LOAD"{ seen++; a=hex($$NF); if (a<16384) bad=1 } END{ exit (!seen || bad) }'; then \
+			echo "FAIL: missing or <16384 PT_LOAD align in $$bin" >&2; exit 1; \
+		fi; \
+		syms="$$($(NM) -u "$$bin")" || exit 1; \
+		if printf '%s\n' "$$syms" | grep -qE '(^|[^[:alnum:]_])dl(open|sym|close|error)([^[:alnum:]_]|$$)'; then \
+			echo "FAIL: forbidden dl* symbol in $$bin" >&2; exit 1; \
+		else rc=$$?; [ "$$rc" -eq 1 ] || exit "$$rc"; fi; \
 	done
 
 verify: verify-header test verify-android
