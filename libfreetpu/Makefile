@@ -43,6 +43,7 @@ FREETILE_SRCS := \
 HDRS := \
 	$(THIS_DIR)/include/freetpu.h \
 	$(THIS_DIR)/src/freetpu_internal.h \
+	$(THIS_DIR)/src/freetpu_transport.h \
 	$(THIS_DIR)/src/freetpu_quant_unpack.hpp \
 	$(ROOT)/freetile/include/freetile/tile_ir.hpp \
 	$(ROOT)/freetile/include/freetile/buenos_emitter.hpp \

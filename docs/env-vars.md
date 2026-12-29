@@ -18,6 +18,8 @@ All environment variables read by `libfreetpu/src/` at context creation or runti
 | `FREETPU_WEIGHT_CACHE_ENTRIES` | *(RLIMIT-clamped)* | Override max cached weight tile descriptors (auto-clamped against `RLIMIT_NOFILE`). |
 | `FREETPU_THREADS` | *(auto)* | Number of internal host worker threads for NEON dequantization and weight packing. |
 | `FREETPU_TARGET` | *(auto-detected)* | Override runtime target classification (`buenos_a0`, `malibu`). |
+| `FREETPU_TRANSPORT` | `direct` | Execution transport (`direct` for `/dev/edgetpu-soc`, or `southbound` when built with `-DFREETPU_ENABLE_SOUTHBOUND=ON`; see [`docs/libfreetpu/southbound.md`](libfreetpu/southbound.md)). |
+| `FREETPU_SOUTHBOUND_LIB` | *(phone system lib)* | Optional explicit shared library path passed to `SouthboundOptions::library_path` when `FREETPU_TRANSPORT=southbound`. |
 
 ## Experimental / Low-Level Tuning Variables
 

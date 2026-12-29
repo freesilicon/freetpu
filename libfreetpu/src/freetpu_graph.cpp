@@ -15,7 +15,13 @@ namespace {
 
 void destroy_cached_graph_resources(freetpu_context* ctx, CachedGraph* entry) {
   if (!entry) return;
-  if (ctx && entry->model_handle != 0u) {
+  if (ctx && entry->transport_model && context_is_southbound(ctx)) {
+    if (context_southbound_open(ctx)) {
+      ctx->transport_ops->unload_graph(ctx, entry->transport_model);
+    }
+    entry->transport_model = nullptr;
+    entry->model_handle = 0u;
+  } else if (ctx && entry->model_handle != 0u) {
     uint8_t outer_unreg[64]{};
     size_t len = litebuf_build_vii_unregister_model(
         outer_unreg, sizeof(outer_unreg), entry->model_handle);
@@ -175,6 +181,7 @@ freetpu_status_t acquire_shared_zero_params_buf(freetpu_context* ctx,
 
 freetpu_status_t upload_and_register_graph(freetpu_context* ctx,
                                       const uint8_t* blob,
+                                      size_t blob_size,
                                       const ParsedDgc0& parsed,
                                       bool share_zero_params,
                                       CachedGraph** out_entry) {
@@ -183,6 +190,20 @@ freetpu_status_t upload_and_register_graph(freetpu_context* ctx,
   if (!e) return FREETPU_ERR_NO_MEMORY;
   e->ctx = ctx;
   e->parsed = parsed;
+
+  if (context_is_southbound(ctx)) {
+    void* sb_model = nullptr;
+    const freetpu_status_t st =
+        ctx->transport_ops->load_graph(ctx, blob, blob_size, parsed, &sb_model);
+    if (st != FREETPU_OK) {
+      delete e;
+      return st;
+    }
+    e->transport_model = sb_model;
+    e->model_handle = ctx->next_mock_model_handle.fetch_add(1u, std::memory_order_relaxed);
+    *out_entry = e;
+    return FREETPU_OK;
+  }
 
   freetpu_status_t st = FREETPU_OK;
   do {
@@ -473,7 +494,7 @@ freetpu_status_t graph_register_dgc0_internal(freetpu_context* ctx,
   }
 
   CachedGraph* new_entry = nullptr;
-  st = upload_and_register_graph(ctx, bytes, parsed, share_zero_params, &new_entry);
+  st = upload_and_register_graph(ctx, bytes, dgc0_size, parsed, share_zero_params, &new_entry);
   if (st != FREETPU_OK &&
       (st == FREETPU_ERR_FW_ERROR || st == FREETPU_ERR_NO_MEMORY || st == FREETPU_ERR_IOCTL)) {
     size_t evicted = 0u;
@@ -485,7 +506,7 @@ freetpu_status_t graph_register_dgc0_internal(freetpu_context* ctx,
       }
     }
     if (evicted > 0u) {
-      st = upload_and_register_graph(ctx, bytes, parsed, share_zero_params, &new_entry);
+      st = upload_and_register_graph(ctx, bytes, dgc0_size, parsed, share_zero_params, &new_entry);
     }
   }
   if (st != FREETPU_OK) return st;
