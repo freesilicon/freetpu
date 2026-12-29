@@ -28,6 +28,7 @@ for _p in (str(_DGC0_DIR), str(_TOOLS_DIR)):
         sys.path.insert(0, _p)
 
 import bitstream_diff  # noqa: E402
+import dgc0_builder  # noqa: E402
 import dgc0_dump  # noqa: E402
 import dgc0_patcher  # noqa: E402
 import multitile_synth as ms  # noqa: E402
@@ -103,6 +104,7 @@ def _build_synthetic_multi_executable(param_bytes: int) -> bytes:
     fb.add_uoffset(1, ex_arch)
     fb.add_u32_force(14, 4096)
     fb.add_uoffset(20, params_vec)
+    fb.add_u32_force(21, 0xA5A55A5A)
     fb.add_u64_force(22, 0x0123456789ABCDEF)
     ex0 = fb.end_table()
     ex_vec = fb.create_uoffset_vector([ex0])
@@ -134,6 +136,7 @@ def _build_synthetic_dws0(
     ext_sizes: Sequence[int],
     cluster_ids: Sequence[int] = (2,),
     binding_slot6_mode: str = "absent",
+    multi_executable_bytes: Optional[bytes] = None,
 ) -> bytes:
     fb = _ExtendedFBBuilder()
 
@@ -176,7 +179,11 @@ def _build_synthetic_dws0(
     sg_out = fb.create_uoffset_vector([_tref(1)])
 
     # Operation 0 with MultiExecutable detail (detail_type == 2)
-    me_bytes = _build_synthetic_multi_executable(ext_sizes[2])
+    me_bytes = (
+        multi_executable_bytes
+        if multi_executable_bytes is not None
+        else _build_synthetic_multi_executable(ext_sizes[2])
+    )
     me_vec = fb.create_byte_vector(me_bytes)
     b_res = fb.create_uoffset_vector([_tref(2), _tref(3)])
     b_par = fb.create_uoffset_vector([_tref(4)])
@@ -319,6 +326,7 @@ def _build_synthetic_dgc0(
     bias_n: Optional[Sequence[int]] = None,
     cluster_ids: Sequence[int] = (2,),
     binding_slot6_mode: str = "absent",
+    multi_executable_bytes: Optional[bytes] = None,
 ) -> bytes:
     """Assemble a spec-valid synthetic DGC0 container with exact 4096 B DGD0 and 64 B DWS0/ext alignment."""
     if weights_nk is None or bias_n is None:
@@ -338,6 +346,7 @@ def _build_synthetic_dgc0(
         [len(e) for e in exts],
         cluster_ids=cluster_ids,
         binding_slot6_mode=binding_slot6_mode,
+        multi_executable_bytes=multi_executable_bytes,
     )
 
     # Manual FlatBuffer header layout so DGD0 starts at exact 0x1000 (4096 B) and DWS0 is 64 B aligned.
@@ -580,6 +589,9 @@ class TestDgc0DumpAndDmg0Contract(unittest.TestCase):
             self.assertEqual(parsed["package_dws0"]["header"]["target_architecture"], "buenos_a0")
             self.assertEqual(parsed["package_dws0"]["model_identifier"], "synthetic_fc_16x16")
             self.assertEqual(parsed["package_dws0"]["cluster_ids"], [2])
+            me_exec0 = parsed["package_dws0"]["sub_graphs"][0]["operations"][0]["detail"]["multi_executable"]["executables"][0]
+            self.assertEqual(me_exec0["scalars"]["field_21"], 0xA5A55A5A)
+            self.assertEqual(me_exec0["scalars"]["executable_hash"], "0x0123456789abcdef")
             pb_fields = parsed["package_dws0"]["compiler_options_pb"]["fields"]
             self.assertEqual(pb_fields[0], {"field": 1, "wire_type": "varint", "value": 42})
             self.assertEqual(pb_fields[1], {"field": 2, "wire_type": "string", "value": "buenos"})
@@ -820,6 +832,7 @@ class TestBitstreamDiffContract(unittest.TestCase):
             self.assertTrue(reports[0]["parameters_diff"]["identical"])
             ch0_diff = reports[0]["vliw_chunk_diffs"][0]
             self.assertEqual(ch0_diff["baseline_dma_head"]["producer_transfer_bytes"], 16384)
+            self.assertNotEqual(out_p.read_bytes(), base_raw)
             self.assertEqual(ch0_diff["target_dma_head"]["producer_transfer_bytes"], 65536)
             self.assertFalse(ch0_diff["vliw_xor"]["identical"])
             self.assertGreater(ch0_diff["vliw_xor"]["changed_bits_in_common"], 0)
@@ -846,6 +859,276 @@ class TestSweepGenOfflineValidation(unittest.TestCase):
             bad_magic[4:8] = b"NOPE"
             with self.assertRaises(AssertionError):
                 sweep_gen.validate_tflite_strict(bytes(bad_magic))
+
+
+class TestDgc0BuilderContract(unittest.TestCase):
+    """Offline tests for tools/dgc0_builder.py DWS0/MultiExecutable patching."""
+
+    @staticmethod
+    def _build_multi_executable(
+        exec_specs: Optional[Sequence[Dict[str, object]]],
+    ) -> bytes:
+        fb = _ExtendedFBBuilder()
+
+        def _make_layer_vec(layer_name: str, nbytes: int) -> int:
+            name_off = fb.create_string(layer_name)
+            fb.start_table(4)
+            fb.add_u32_force(1, nbytes)
+            fb.add_uoffset(2, name_off)
+            fb.add_u64_force(3, nbytes)
+            item = fb.end_table()
+            return fb.create_uoffset_vector([item])
+
+        ex_vec: Optional[int] = None
+        if exec_specs is not None:
+            ex_offs: List[int] = []
+            for idx, spec in enumerate(exec_specs):
+                in_vec = _make_layer_vec(f"in_{idx}", int(spec.get("input_bytes", 16)))
+                out_vec = _make_layer_vec(f"out_{idx}", int(spec.get("output_bytes", 16)))
+                param_vec = _make_layer_vec(f"param_{idx}", int(spec.get("param_bytes", 320)))
+                ex_name = fb.create_string(str(spec.get("name", f"fc_exec_{idx}")))
+                ex_arch = fb.create_string("buenos_a0")
+
+                num_slots = int(spec.get("num_slots", 25))
+                slot22_first = bool(spec.get("slot22_first", False))
+                exec_hash = spec.get("exec_hash", 0x0123456789ABCDEF)
+
+                fb.start_table(num_slots)
+                if slot22_first and exec_hash is not None:
+                    fb.add_u64_force(22, int(exec_hash))
+                fb.add_u32_force(21, int(spec.get("field_21", 0xA5A55A5A)))
+                fb.add_uoffset(20, param_vec)
+                fb.add_u32_force(14, int(spec.get("field_14", 4096)))
+                fb.add_uoffset(4, out_vec)
+                fb.add_uoffset(3, in_vec)
+                fb.add_uoffset(1, ex_arch)
+                fb.add_uoffset(0, ex_name)
+                if not slot22_first and exec_hash is not None:
+                    fb.add_u64_force(22, int(exec_hash))
+                ex_offs.append(fb.end_table())
+            ex_vec = fb.create_uoffset_vector(ex_offs)
+
+        fb.start_table(2)
+        if ex_vec is not None:
+            fb.add_uoffset(1, ex_vec)
+        root = fb.end_table()
+        return fb.finish(root, b"MEX0")
+
+    @staticmethod
+    def _locate_me_exec_vtable(
+        img: dgc0_patcher.Dgc0Image, exec_idx: int = 0
+    ) -> Tuple[int, int, int, List[int]]:
+        dws_view = bytes(img.header[img.dws_off : img.dws_off + img.dws_len])
+        r = dgc0_dump.FBReader(dws_view)
+        sgp = r.uoffset_vector(r.field_pos(r.root_offset(), 3))[0]
+        op = r.uoffset_vector(r.field_pos(sgp, 3))[0]
+        det = r.uoffset(r.field_pos(op, 1))
+        me_off, _, me_bytes = r.byte_vector(r.field_pos(det, 0))
+        mr = dgc0_dump.FBReader(me_bytes)
+        ep = mr.uoffset_vector(mr.field_pos(mr.root_offset(), 1))[exec_idx]
+        vt_pos, vt_size, obj_size, slots = mr.read_vtable(ep)
+        return img.dws_off + me_off + vt_pos, vt_size, obj_size, slots
+
+    def test_dgc0_builder_executable_hash_slot_22_roundtrip(self) -> None:
+        raw = _build_synthetic_dgc0()
+        img = dgc0_patcher.Dgc0Image(raw)
+        want_hash = 0x1122334455667788
+        self.assertGreater(want_hash, 0xFFFFFFFF)
+        dgc0_builder._patch_dws0_in_header(
+            header=img.header,
+            dws_off=img.dws_off,
+            dws_len=img.dws_len,
+            M=16,
+            K=16,
+            N=16,
+            ext0_size=len(img.ext_slots[0].payload),
+            ext2_size=len(img.ext_slots[2].payload),
+            exec_hash=want_hash,
+            token_19_digits="1234567890123456789",
+        )
+        parsed = dgc0_dump.parse_container(img.repack())
+        me_exec0 = parsed["package_dws0"]["sub_graphs"][0]["operations"][0]["detail"]["multi_executable"][
+            "executables"
+        ][0]
+        self.assertEqual(me_exec0["scalars"]["executable_hash"], f"0x{want_hash:016x}")
+        self.assertEqual(me_exec0["scalars"]["field_21"], 0xA5A55A5A)
+        self.assertEqual(me_exec0["scalars"]["field_14"], dgc0_builder.compute_exec_field14(16, 16, 16))
+
+    def test_dgc0_builder_patches_all_multi_executables(self) -> None:
+        me_bytes = self._build_multi_executable(
+            [
+                {
+                    "name": "fc_exec_0",
+                    "input_bytes": 16,
+                    "output_bytes": 16,
+                    "param_bytes": 320,
+                    "field_14": 4096,
+                    "field_21": 0xA5A55A5A,
+                    "exec_hash": 0x0123456789ABCDEF,
+                },
+                {
+                    "name": "fc_exec_1",
+                    "input_bytes": 32,
+                    "output_bytes": 48,
+                    "param_bytes": 640,
+                    "field_14": 8192,
+                    "field_21": 0x3C3CC3C3,
+                    "exec_hash": 0xFEDCBA9876543210,
+                },
+            ]
+        )
+        raw = _build_synthetic_dgc0(multi_executable_bytes=me_bytes)
+        img = dgc0_patcher.Dgc0Image(raw)
+        want_hash = 0xCAFEBABE_11223344
+        want_m, want_k, want_n = 8, 32, 64
+        want_ext2 = 1024
+        dgc0_builder._patch_dws0_in_header(
+            header=img.header,
+            dws_off=img.dws_off,
+            dws_len=img.dws_len,
+            M=want_m,
+            K=want_k,
+            N=want_n,
+            ext0_size=len(img.ext_slots[0].payload),
+            ext2_size=want_ext2,
+            exec_hash=want_hash,
+            token_19_digits="1234567890123456789",
+        )
+        parsed = dgc0_dump.parse_container(img.repack())
+        execs = parsed["package_dws0"]["sub_graphs"][0]["operations"][0]["detail"]["multi_executable"][
+            "executables"
+        ]
+        self.assertEqual(len(execs), 2)
+        want_f14 = dgc0_builder.compute_exec_field14(want_m, want_k, want_n)
+        for ex, sentinel_21 in zip(execs, (0xA5A55A5A, 0x3C3CC3C3)):
+            self.assertEqual(ex["scalars"]["executable_hash"], f"0x{want_hash:016x}")
+            self.assertEqual(ex["scalars"]["field_14"], want_f14)
+            self.assertEqual(ex["scalars"]["field_21"], sentinel_21)
+            self.assertEqual(ex["inputs"][0]["size_bytes_u32"], want_m * want_k)
+            self.assertEqual(ex["inputs"][0]["size_bytes_u64"], want_m * want_k)
+            self.assertEqual(ex["outputs"][0]["size_bytes_u32"], want_m * want_n)
+            self.assertEqual(ex["outputs"][0]["size_bytes_u64"], want_m * want_n)
+            self.assertEqual(ex["parameters"][0]["size_bytes_u32"], want_ext2)
+            self.assertEqual(ex["parameters"][0]["size_bytes_u64"], want_ext2)
+
+    def test_dgc0_builder_rejects_malformed_slot_22_without_mutating_header(self) -> None:
+        base_me = self._build_multi_executable(
+            [
+                {
+                    "name": "fc_exec_0",
+                    "field_21": 0xA5A55A5A,
+                    "exec_hash": 0x0123456789ABCDEF,
+                    "slot22_first": True,
+                }
+            ]
+        )
+        base_raw = _build_synthetic_dgc0(multi_executable_bytes=base_me)
+
+        def _make_corrupted(mutator) -> dgc0_patcher.Dgc0Image:
+            img = dgc0_patcher.Dgc0Image(base_raw)
+            abs_vt, _, obj_size, slots = self._locate_me_exec_vtable(img, 0)
+            mutator(img.header, abs_vt, obj_size, slots)
+            return img
+
+        cases = [
+            (
+                "truncated_obj_size",
+                lambda hdr, vt, obj_sz, slots: struct.pack_into("<H", hdr, vt + 2, slots[22] + 4),
+                "exceeds object_size",
+            ),
+            (
+                "rel_less_than_4",
+                lambda hdr, vt, obj_sz, slots: struct.pack_into("<H", hdr, vt + 4 + 2 * 22, 2),
+                "soffset",
+            ),
+            (
+                "overlap_slot21_same_offset",
+                lambda hdr, vt, obj_sz, slots: struct.pack_into("<H", hdr, vt + 4 + 2 * 22, slots[21]),
+                "overlaps",
+            ),
+            (
+                "overlap_slot21_interior",
+                lambda hdr, vt, obj_sz, slots: struct.pack_into("<H", hdr, vt + 4 + 2 * 22, slots[21] + 2),
+                "overlaps",
+            ),
+        ]
+        for label, mutator, expected_msg in cases:
+            with self.subTest(case=label):
+                img = _make_corrupted(mutator)
+                before = bytes(img.header)
+                with self.assertRaises(ValueError) as ctx:
+                    dgc0_builder._patch_dws0_in_header(
+                        header=img.header,
+                        dws_off=img.dws_off,
+                        dws_len=img.dws_len,
+                        M=16,
+                        K=16,
+                        N=16,
+                        ext0_size=len(img.ext_slots[0].payload),
+                        ext2_size=len(img.ext_slots[2].payload),
+                        exec_hash=0x1122334455667788,
+                        token_19_digits="1234567890123456789",
+                    )
+                self.assertIn(expected_msg, str(ctx.exception))
+                self.assertEqual(bytes(img.header), before)
+
+    def test_dgc0_builder_rejects_missing_slot_22_without_mutating_header(self) -> None:
+        cases = [
+            (
+                "short_vtable_22_slots",
+                self._build_multi_executable(
+                    [{"field_21": 0xA5A55A5A, "exec_hash": None, "num_slots": 22}]
+                ),
+                "missing slot 22",
+            ),
+            (
+                "zero_slot_22_entry",
+                self._build_multi_executable(
+                    [{"field_21": 0xA5A55A5A, "exec_hash": None, "num_slots": 25}]
+                ),
+                "missing slot 22",
+            ),
+            (
+                "second_exec_missing_slot_22_atomic",
+                self._build_multi_executable(
+                    [
+                        {"field_21": 0xA5A55A5A, "exec_hash": 0x0123456789ABCDEF},
+                        {"field_21": 0x3C3CC3C3, "exec_hash": None, "num_slots": 22},
+                    ]
+                ),
+                "missing slot 22",
+            ),
+            (
+                "missing_executables_vector",
+                self._build_multi_executable(None),
+                "missing executables vector",
+            ),
+            (
+                "empty_executables_vector",
+                self._build_multi_executable([]),
+                "contains no executables",
+            ),
+        ]
+        for label, me_bytes, expected_msg in cases:
+            with self.subTest(case=label):
+                raw = _build_synthetic_dgc0(multi_executable_bytes=me_bytes)
+                img = dgc0_patcher.Dgc0Image(raw)
+                before = bytes(img.header)
+                with self.assertRaises(ValueError) as ctx:
+                    dgc0_builder._patch_dws0_in_header(
+                        header=img.header,
+                        dws_off=img.dws_off,
+                        dws_len=img.dws_len,
+                        M=16,
+                        K=16,
+                        N=16,
+                        ext0_size=len(img.ext_slots[0].payload),
+                        ext2_size=len(img.ext_slots[2].payload),
+                        exec_hash=0x1122334455667788,
+                        token_19_digits="1234567890123456789",
+                    )
+                self.assertIn(expected_msg, str(ctx.exception))
+                self.assertEqual(bytes(img.header), before)
 
 
 if __name__ == "__main__":
