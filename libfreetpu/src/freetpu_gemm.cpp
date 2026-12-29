@@ -1211,15 +1211,19 @@ freetpu_status_t acquire_w8a16_pt_1x_entry(freetpu_context* ctx,
                                       float pt_scale,
                                       uint32_t slot_id,
                                       CachedGraph** out_entry,
-                                      bool* out_cache_hit) {
+                                      bool* out_cache_hit,
+                                      const int8_t* static_weights_nk = nullptr,
+                                      uint64_t static_cache_key = 0u) {
   *out_entry = nullptr;
   *out_cache_hit = false;
   if (!ctx->builtin_emitter_active || ctx->builtin_dive_interp.empty()) {
     return FREETPU_ERR_UNSUPPORTED;
   }
   const uint64_t cache_key =
-      hash_w8a16_shape_key(hw_k, hw_n, pt_scale, slot_id, ctx->freetile_enabled);
-  if (graph_cache_lookup_entry_u64(ctx, cache_key, out_entry)) {
+      (static_weights_nk != nullptr)
+          ? static_cache_key
+          : hash_w8a16_shape_key(hw_k, hw_n, pt_scale, slot_id, ctx->freetile_enabled);
+  if (cache_key != 0u && graph_cache_lookup_entry_u64(ctx, cache_key, out_entry)) {
     *out_cache_hit = true;
     return FREETPU_OK;
   }
@@ -1230,7 +1234,7 @@ freetpu_status_t acquire_w8a16_pt_1x_entry(freetpu_context* ctx,
   if (ctx->freetile_enabled && ctx->detected_target != FREETPU_TARGET_MALIBU) {
     std::string ft_err;
     st = freetile_try_emit_w8a16_dgc0(
-        hw_k, hw_n, pt_scale, nullptr,
+        hw_k, hw_n, pt_scale, static_weights_nk,
         ctx->builtin_dive_interp.data(), ctx->builtin_dive_interp.size(),
         &dgc0, &ft_err);
     if (st == FREETPU_OK && !dgc0.empty()) {
@@ -1243,7 +1247,7 @@ freetpu_status_t acquire_w8a16_pt_1x_entry(freetpu_context* ctx,
   }
   if (!emitted_by_freetile) {
     st = build_dgc0_w8a16_pt_1x(
-        hw_k, hw_n, pt_scale, nullptr,
+        hw_k, hw_n, pt_scale, static_weights_nk,
         ctx->builtin_dive_interp.data(), ctx->builtin_dive_interp.size(),
         &dgc0, &err, ctx->detected_target, ctx->gemm_cores);
     if (st == FREETPU_OK && malibu_split_cores(ctx->gemm_cores, 1u, hw_k, hw_n, true) > 1u) {
@@ -1255,7 +1259,8 @@ freetpu_status_t acquire_w8a16_pt_1x_entry(freetpu_context* ctx,
     return st;
   }
   st = graph_register_dgc0_internal(
-      ctx, dgc0.data(), dgc0.size(), cache_key, true, out_entry, out_cache_hit);
+      ctx, dgc0.data(), dgc0.size(), cache_key,
+      static_weights_nk == nullptr, out_entry, out_cache_hit);
   if (st == FREETPU_OK && *out_entry && !(*out_cache_hit) && emitted_by_freetile) {
     (*out_entry)->emitted_by_freetile = true;
   }
@@ -3430,6 +3435,7 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
   const freetpu_gemm_emitter_fn emitter = ctx->gemm_emitter;
   void* const emitter_ud = ctx->gemm_emitter_user_data;
   const bool builtin_active = ctx->builtin_emitter_active;
+  const bool sb_static = builtin_active && ob::context_is_southbound(ctx);
   const bool prof_on = ctx->profile_enabled;
   const bool strict_hash = ctx->strict_weight_hash;
   const bool lt_enabled = ctx->large_tiles_enabled;
@@ -3632,7 +3638,7 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
 
           ob::CachedWeightTile* w_tile = nullptr;
           uint32_t scale_d = 1u;
-          if (builtin_active) {
+          if (builtin_active && !sb_static) {
             const bool is_lt64_tile = ob::is_lt_64x_shape(hw_m, hw_k, hw_n);
             const uint32_t pack_fmt = ob::weight_pack_format(ctx, hw_m, hw_k, hw_n, false);
             const uint64_t th0 = prof_on ? ob::monotonic_now_ns() : 0u;
@@ -3712,8 +3718,11 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
               std::memcpy(b_tile.data() + static_cast<size_t>(ni) * hw_k,
                           b_nk + static_cast<size_t>(n0 + ni) * k_dim + k0, tk);
             }
-            // Preserve exact unit output scale (s_out = 1.0f) for custom pluggable emitters.
-            scale_d = 1u;
+            // Static-weight SouthBound builtin path computes exact tile scale_d;
+            // custom pluggable emitters preserve exact unit output scale (s_out = 1.0f).
+            scale_d = sb_static
+                ? ob::compute_tile_scale_D(b_tile.data(), tn, tk, hw_k, zp_a)
+                : 1u;
           }
 
           ob::PinnedWeightTile pinned_w(w_tile);
@@ -3740,11 +3749,15 @@ freetpu_status_t freetpu_gemm_matmul_int8(freetpu_context_t* ctx,
           desc.zp_out = 0;
           desc.activation = FREETPU_ACT_NONE;
           desc.bias_n = nullptr;
-          if (builtin_active) {
+          if (builtin_active && !sb_static) {
             desc.weights_nk = nullptr;
             desc.cache_key = ob::hash_shape_key(
                 hw_m, hw_k, hw_n, zp_a, zp_b, scale_d, slot % param_swap_slots,
                 ctx->freetile_enabled);
+          } else if (sb_static) {
+            desc.weights_nk = b_tile.data();
+            desc.cache_key = ob::hash_tile_key(
+                hw_m, hw_k, hw_n, zp_a, zp_b, scale_d, b_tile.data(), b_tile.size());
           } else {
             desc.weights_nk = b_tile.data();
             const size_t packed_sz = freetpu_gemm_packed_weight_bytes(hw_k, hw_n);
@@ -3944,11 +3957,12 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
   const freetpu_gemm_emitter_fn emitter = ctx->gemm_emitter;
   void* const emitter_ud = ctx->gemm_emitter_user_data;
   const bool builtin_active = ctx->builtin_emitter_active;
+  const bool sb_static = builtin_active && ob::context_is_southbound(ctx);
   const bool prof_on = ctx->profile_enabled;
   const bool strict_hash = ctx->strict_weight_hash;
   const bool lt_enabled = ctx->large_tiles_enabled;
   const bool blt_enabled = ctx->batched_large_tiles_enabled;
-  const bool horiz_fusion = ctx->horiz_fusion_enabled;
+  const bool horiz_fusion = ctx->horiz_fusion_enabled && !sb_static;
   const uint32_t param_swap_slots = ctx->param_swap_slots;
   const uint32_t w8a16_mode = ctx->w8a16_mode;
   const bool hw_transport = ob::has_hw_transport(ctx);
@@ -4819,7 +4833,7 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
             break;
           }
         }
-        if (builtin_active) {
+        if (builtin_active && !sb_static) {
           const bool is_lt64_tile = (!tile_use_w8a16) && ob::is_lt_64x_shape(hw_m, hw_k, hw_n);
           const uint32_t pack_fmt = ob::weight_pack_format(ctx, hw_m, hw_k, hw_n, tile_use_w8a16);
           const uint64_t th0 = prof_on ? ob::monotonic_now_ns() : 0u;
@@ -4865,10 +4879,12 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
                                       &ctx->worker_pool, nullptr)) {
             row_s_b.insert(row_s_b.end(), offset_vec.begin(), offset_vec.end());
           }
-          scale_d = ob::compute_tile_scale_D(b_q_tile.data(), sub.tn, tk, hw_k);
+          scale_d = tile_use_w8a16
+              ? 1u
+              : ob::compute_tile_scale_D(b_q_tile.data(), sub.tn, tk, hw_k);
         }
 
-        if (!tile_use_w8a16 && builtin_active && cached_a_rms_shift > 0u) {
+        if (!tile_use_w8a16 && builtin_active && !sb_static && cached_a_rms_shift > 0u) {
           scale_d = ob::quant_scale_D_grid(
               static_cast<double>(std::max<uint32_t>(1u, scale_d >> cached_a_rms_shift)));
         }
@@ -4888,8 +4904,15 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
         bool was_hit = false;
         freetpu_status_t gst = FREETPU_OK;
         if (tile_use_w8a16) {
-          gst = ob::acquire_w8a16_pt_1x_entry(
-              ctx, hw_k, hw_n, 1.0f, slot % param_swap_slots, &entry, &was_hit);
+          if (sb_static) {
+            const uint64_t w_key = ob::hash_tile_key(
+                0x57384136u, hw_k, hw_n, 0, 0, 1u, b_q_tile.data(), b_q_tile.size());
+            gst = ob::acquire_w8a16_pt_1x_entry(
+                ctx, hw_k, hw_n, 1.0f, 0u, &entry, &was_hit, b_q_tile.data(), w_key);
+          } else {
+            gst = ob::acquire_w8a16_pt_1x_entry(
+                ctx, hw_k, hw_n, 1.0f, slot % param_swap_slots, &entry, &was_hit);
+          }
         } else {
           freetpu_gemm_desc_t desc {};
           desc.m_dim = hw_m;
@@ -4903,11 +4926,15 @@ freetpu_status_t freetpu_gemm_matmul_f32_quant_batch(freetpu_context_t* ctx,
           desc.zp_out = 0;
           desc.activation = FREETPU_ACT_NONE;
           desc.bias_n = nullptr;
-          if (builtin_active) {
+          if (builtin_active && !sb_static) {
             desc.weights_nk = nullptr;
             desc.cache_key = ob::hash_shape_key(
                 hw_m, hw_k, hw_n, 0, 0, scale_d, slot % param_swap_slots,
                 ctx->freetile_enabled);
+          } else if (sb_static) {
+            desc.weights_nk = b_q_tile.data();
+            desc.cache_key = ob::hash_tile_key(
+                hw_m, hw_k, hw_n, 0, 0, scale_d, b_q_tile.data(), b_q_tile.size());
           } else {
             desc.weights_nk = b_q_tile.data();
             const size_t packed_sz = freetpu_gemm_packed_weight_bytes(hw_k, hw_n);
@@ -5710,6 +5737,7 @@ freetpu_status_t freetpu_gemm_swiglu_f32_quant(freetpu_context_t* ctx,
     param_swap_slots = ctx->param_swap_slots;
     ring_depth = std::max<uint32_t>(1u, std::min<uint32_t>(ctx->credit_size, FREETPU_MAX_CREDITS));
     can_chain_shape = ctx->swiglu_chain_enabled && builtin_active &&
+                      !ob::context_is_southbound(ctx) &&
                       ((K == 576u && N == 576u) || (K == 1536u && N == 1536u));
   }
 
@@ -6902,18 +6930,29 @@ freetpu_status_t freetpu_gemm_matmul_f32_w8a16_tile(freetpu_context_t* ctx,
     return FREETPU_OK;
   }
 
-  // Acquire cached Probe-A weight-agnostic 7-chunk PT W8A16(FP16) (scale=1.0f) graph
+  // Acquire cached 7-chunk PT W8A16(FP16) (scale=1.0f) graph:
+  // Probe-A weight-agnostic on direct transport, or static-weight on SouthBound.
+  const bool sb_static = ob::context_is_southbound(ctx);
   ob::CachedGraph* entry = nullptr;
   bool was_hit = false;
-  freetpu_status_t st = ob::acquire_w8a16_pt_1x_entry(ctx, k_dim, n_dim, 1.0f, 0u, &entry, &was_hit);
+  freetpu_status_t st = FREETPU_OK;
+  if (sb_static) {
+    const uint64_t w_key = ob::hash_tile_key(
+        0x57384136u, k_dim, n_dim, 0, 0, 1u, w_nk, static_cast<size_t>(k_dim) * n_dim);
+    st = ob::acquire_w8a16_pt_1x_entry(ctx, k_dim, n_dim, 1.0f, 0u, &entry, &was_hit, w_nk, w_key);
+  } else {
+    st = ob::acquire_w8a16_pt_1x_entry(ctx, k_dim, n_dim, 1.0f, 0u, &entry, &was_hit);
+  }
   if (st != FREETPU_OK) return st;
   const bool entry_freetile = (entry && entry->emitted_by_freetile);
 
   ob::CachedWeightTile* w_tile = nullptr;
-  st = acquire_w8a16_pt_weight_tile_locked(ctx, w_nk, k_dim, n_dim, &w_tile);
-  if (st != FREETPU_OK) {
-    ob::release_tile_entry(ctx, entry);
-    return st;
+  if (!sb_static) {
+    st = acquire_w8a16_pt_weight_tile_locked(ctx, w_nk, k_dim, n_dim, &w_tile);
+    if (st != FREETPU_OK) {
+      ob::release_tile_entry(ctx, entry);
+      return st;
+    }
   }
 
   ob::PinnedWeightTile pinned_w(w_tile);
@@ -6933,7 +6972,7 @@ freetpu_status_t freetpu_gemm_matmul_f32_w8a16_tile(freetpu_context_t* ctx,
   freetpu_exec_handle_t exec_h = 0u;
   if (st == FREETPU_OK) {
     st = ob::device_submit_execute_async(
-        ctx, entry, &in_buf, 1u, &out_buf, 1u, &exec_h, w_tile->ext2_buf);
+        ctx, entry, &in_buf, 1u, &out_buf, 1u, &exec_h, w_tile ? w_tile->ext2_buf : nullptr);
   }
   if (st != FREETPU_OK) {
     ob::release_tile_entry(ctx, entry);

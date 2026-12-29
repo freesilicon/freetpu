@@ -1071,6 +1071,89 @@ void test_context_wiring() {
     CHECK(fake_live() == 0 && fake_violations() == 0);
   }
 
+  // High-level freetpu_gemm_matmul_{int8,f32_q8_0,f32_w8a16_tile} through SouthBound
+  // static-weight path (no Probe-A override_params rejection, warm cache hits).
+  {
+    std::string interp_path = "/tmp/freetpu_sb_test_interp_" + std::to_string(::getpid()) + ".bin";
+    {
+      std::vector<uint8_t> dummy_interp(65536u, 0x13u);
+      std::FILE* fp = std::fopen(interp_path.c_str(), "wb");
+      CHECK(fp != nullptr);
+      if (fp) {
+        CHECK(std::fwrite(dummy_interp.data(), 1u, dummy_interp.size(), fp) == dummy_interp.size());
+        std::fclose(fp);
+      }
+    }
+    fake_reset("0.21.0", "");
+    ScopedEnv env_t("FREETPU_TRANSPORT", "southbound");
+    ScopedEnv env_l("FREETPU_SOUTHBOUND_LIB", g_library);
+    ScopedEnv env_tgt("FREETPU_TARGET", "malibu");
+    ScopedEnv env_p("FREETPU_PERF_MODE", nullptr);
+    ScopedEnv env_w("FREETPU_W8A16", nullptr);
+
+    freetpu_config_t cfg = freetpu_config_default();
+    cfg.mock_mode = 0;
+    cfg.perf_mode = 5u;
+    freetpu_context_t* ctx = nullptr;
+    CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK && ctx != nullptr);
+    if (ctx) {
+      CHECK(freetpu_gemm_register_builtin_emitter(ctx, interp_path.c_str()) == FREETPU_OK);
+
+      constexpr uint32_t kK = 512u;
+      constexpr uint32_t kN = 512u;
+      std::vector<int8_t> a_i8(kK, 2);
+      std::vector<int8_t> b_i8(static_cast<size_t>(kN) * kK, 1);
+      std::vector<int32_t> c_i32(kN, 0);
+      freetpu_invoke_stats_t s1{}, s2{};
+      CHECK(freetpu_gemm_matmul_int8(ctx, a_i8.data(), b_i8.data(), nullptr, c_i32.data(),
+                                     1u, kK, kN, 0, 0, &s1) == FREETPU_OK);
+      const int loads_after_i8 = fake_calls("thrLoadSqContainer");
+      CHECK(s1.tiles_dispatched >= 1u && (s1.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) == 0u &&
+            (s1.flags & FREETPU_STAT_FLAG_MOCK) == 0u && loads_after_i8 >= 1);
+      CHECK(freetpu_gemm_matmul_int8(ctx, a_i8.data(), b_i8.data(), nullptr, c_i32.data(),
+                                     1u, kK, kN, 0, 0, &s2) == FREETPU_OK);
+      CHECK((s2.flags & FREETPU_STAT_FLAG_CACHE_HIT) != 0u &&
+            fake_calls("thrLoadSqContainer") == loads_after_i8);
+
+      // freetpu_gemm_matmul_f32_q8_0 (native W8A16 on malibu target, cold + warm cache hit)
+      std::vector<float> a_f32(kK, 0.25f);
+      std::vector<uint8_t> b_q8(static_cast<size_t>(kN) * (kK / 32u) * 34u, 0u);
+      for (size_t blk = 0u; blk < static_cast<size_t>(kN) * (kK / 32u); ++blk) {
+        // fp16 1.0 = 0x3C00
+        b_q8[blk * 34u + 0u] = 0x00u;
+        b_q8[blk * 34u + 1u] = 0x3Cu;
+        std::memset(&b_q8[blk * 34u + 2u], 1, 32u);
+      }
+      std::vector<float> c_f32(kN, 0.0f);
+      freetpu_invoke_stats_t q1{}, q2{};
+      CHECK(freetpu_gemm_matmul_f32_q8_0(ctx, a_f32.data(), b_q8.data(), c_f32.data(),
+                                         1u, kK, kN, &q1) == FREETPU_OK);
+      const int loads_after_q8 = fake_calls("thrLoadSqContainer");
+      CHECK(q1.tiles_dispatched >= 1u && (q1.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) == 0u &&
+            loads_after_q8 > loads_after_i8);
+      CHECK(freetpu_gemm_matmul_f32_q8_0(ctx, a_f32.data(), b_q8.data(), c_f32.data(),
+                                         1u, kK, kN, &q2) == FREETPU_OK);
+      CHECK((q2.flags & FREETPU_STAT_FLAG_CACHE_HIT) != 0u &&
+            fake_calls("thrLoadSqContainer") == loads_after_q8);
+
+      // freetpu_gemm_matmul_f32_w8a16_tile (cold + warm cache hit)
+      std::vector<float> sb_n(kN, 1.0f / 256.0f);
+      freetpu_invoke_stats_t w1{}, w2{};
+      CHECK(freetpu_gemm_matmul_f32_w8a16_tile(ctx, a_f32.data(), b_i8.data(), sb_n.data(),
+                                               kK, kN, c_f32.data(), &w1) == FREETPU_OK);
+      const int loads_after_w8 = fake_calls("thrLoadSqContainer");
+      CHECK(w1.tiles_dispatched == 1u && (w1.flags & FREETPU_STAT_FLAG_CPU_FALLBACK) == 0u);
+      CHECK(freetpu_gemm_matmul_f32_w8a16_tile(ctx, a_f32.data(), b_i8.data(), sb_n.data(),
+                                               kK, kN, c_f32.data(), &w2) == FREETPU_OK);
+      CHECK((w2.flags & FREETPU_STAT_FLAG_CACHE_HIT) != 0u &&
+            fake_calls("thrLoadSqContainer") == loads_after_w8);
+
+      freetpu_context_destroy(ctx);
+    }
+    ::unlink(interp_path.c_str());
+    CHECK(fake_live() == 0 && fake_violations() == 0);
+  }
+
   // Perf mode 0..5 mapping (including explicit 0, env override, and graceful skip on <0.18 / no_annotate).
   {
     ScopedEnv env_t("FREETPU_TRANSPORT", "southbound");

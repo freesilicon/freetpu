@@ -48,7 +48,7 @@ FREETPU_TRANSPORT=southbound ./your_app
 - `FREETPU_SOUTHBOUND_LIB`: optional explicit shared library path passed to `SouthboundOptions::library_path` (for stand-in testing or custom paths; unset loads the phone's `libedgetpu_litert.so` with the `LD_LIBRARY_PATH` guard).
 - `perf_mode` (`freetpu_config_t::perf_mode`, `FREETPU_PERF_MODE`, and `freetpu_context_set_perf_mode`) maps `0..5` directly to `SouthboundOptions::performance_mode` (`edgetpu_performance_mode`). Older libraries (`< 0.18` or missing `thrGraphAnnotateGraph`) skip it gracefully without failing graph load.
 - `mock_mode = 1` continues to run the offline mock device regardless of `FREETPU_TRANSPORT`.
-- Graphs registered via `freetpu_graph_register_dgc0` are automatically packaged into clean-room `DMG0` containers (`function = "main"`), cached in the context's LRU graph cache, and executed synchronously (`freetpu_context_credit_size(ctx) == 1`). Direct VII `override_params` is rejected with `FREETPU_ERR_UNSUPPORTED` (pass dynamic weights as an input buffer instead).
+- Graphs registered via `freetpu_graph_register_dgc0` are automatically packaged into clean-room `DMG0` containers (`function = "main"`), cached in the context's LRU graph cache, and executed synchronously (`freetpu_context_credit_size(ctx) == 1`). Direct VII `override_params` is rejected with `FREETPU_ERR_UNSUPPORTED` (pass dynamic weights as an input buffer instead); high-level `freetpu_gemm_matmul_*` and `freetpu_gemm_swiglu_f32_quant` helpers automatically route through static-weight cached graphs on SouthBound so callers work without changes.
 
 ## Behavior
 
