@@ -312,10 +312,10 @@ def _patch_dws0_in_header(
         if f14_pos is not None:
             struct.pack_into("<I", header, dws_off + me_off + f14_pos, field14)
 
-        # executable_hash (slot 21, u64)
-        f21_pos = mr.field_pos(ep, 21)
-        if f21_pos is not None:
-            struct.pack_into("<Q", header, dws_off + me_off + f21_pos, exec_hash & 0xFFFFFFFF_FFFFFFFF)
+        # executable_hash (slot 22, u64; slot 21 is u32 field_21)
+        f22_pos = mr.field_pos(ep, 22)
+        if f22_pos is not None:
+            struct.pack_into("<Q", header, dws_off + me_off + f22_pos, exec_hash & 0xFFFFFFFF_FFFFFFFF)
 
 
 def build_dgc0_container(

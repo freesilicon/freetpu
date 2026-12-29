@@ -28,6 +28,7 @@ for _p in (str(_DGC0_DIR), str(_TOOLS_DIR)):
         sys.path.insert(0, _p)
 
 import bitstream_diff  # noqa: E402
+import dgc0_builder  # noqa: E402
 import dgc0_dump  # noqa: E402
 import dgc0_patcher  # noqa: E402
 import multitile_synth as ms  # noqa: E402
@@ -103,6 +104,7 @@ def _build_synthetic_multi_executable(param_bytes: int) -> bytes:
     fb.add_uoffset(1, ex_arch)
     fb.add_u32_force(14, 4096)
     fb.add_uoffset(20, params_vec)
+    fb.add_u32_force(21, 0xA5A55A5A)
     fb.add_u64_force(22, 0x0123456789ABCDEF)
     ex0 = fb.end_table()
     ex_vec = fb.create_uoffset_vector([ex0])
@@ -580,6 +582,9 @@ class TestDgc0DumpAndDmg0Contract(unittest.TestCase):
             self.assertEqual(parsed["package_dws0"]["header"]["target_architecture"], "buenos_a0")
             self.assertEqual(parsed["package_dws0"]["model_identifier"], "synthetic_fc_16x16")
             self.assertEqual(parsed["package_dws0"]["cluster_ids"], [2])
+            me_exec0 = parsed["package_dws0"]["sub_graphs"][0]["operations"][0]["detail"]["multi_executable"]["executables"][0]
+            self.assertEqual(me_exec0["scalars"]["field_21"], 0xA5A55A5A)
+            self.assertEqual(me_exec0["scalars"]["executable_hash"], "0x0123456789abcdef")
             pb_fields = parsed["package_dws0"]["compiler_options_pb"]["fields"]
             self.assertEqual(pb_fields[0], {"field": 1, "wire_type": "varint", "value": 42})
             self.assertEqual(pb_fields[1], {"field": 2, "wire_type": "string", "value": "buenos"})
@@ -820,6 +825,7 @@ class TestBitstreamDiffContract(unittest.TestCase):
             self.assertTrue(reports[0]["parameters_diff"]["identical"])
             ch0_diff = reports[0]["vliw_chunk_diffs"][0]
             self.assertEqual(ch0_diff["baseline_dma_head"]["producer_transfer_bytes"], 16384)
+            self.assertNotEqual(out_p.read_bytes(), base_raw)
             self.assertEqual(ch0_diff["target_dma_head"]["producer_transfer_bytes"], 65536)
             self.assertFalse(ch0_diff["vliw_xor"]["identical"])
             self.assertGreater(ch0_diff["vliw_xor"]["changed_bits_in_common"], 0)
@@ -846,6 +852,35 @@ class TestSweepGenOfflineValidation(unittest.TestCase):
             bad_magic[4:8] = b"NOPE"
             with self.assertRaises(AssertionError):
                 sweep_gen.validate_tflite_strict(bytes(bad_magic))
+
+
+class TestDgc0BuilderContract(unittest.TestCase):
+    """Offline tests for tools/dgc0_builder.py DWS0/MultiExecutable patching."""
+
+    def test_dgc0_builder_executable_hash_slot_22_roundtrip(self) -> None:
+        raw = _build_synthetic_dgc0()
+        img = dgc0_patcher.Dgc0Image(raw)
+        want_hash = 0x1122334455667788
+        self.assertGreater(want_hash, 0xFFFFFFFF)
+        dgc0_builder._patch_dws0_in_header(
+            header=img.header,
+            dws_off=img.dws_off,
+            dws_len=img.dws_len,
+            M=16,
+            K=16,
+            N=16,
+            ext0_size=len(img.ext_slots[0].payload),
+            ext2_size=len(img.ext_slots[2].payload),
+            exec_hash=want_hash,
+            token_19_digits="1234567890123456789",
+        )
+        parsed = dgc0_dump.parse_container(img.repack())
+        me_exec0 = parsed["package_dws0"]["sub_graphs"][0]["operations"][0]["detail"]["multi_executable"][
+            "executables"
+        ][0]
+        self.assertEqual(me_exec0["scalars"]["executable_hash"], f"0x{want_hash:016x}")
+        self.assertEqual(me_exec0["scalars"]["field_21"], 0xA5A55A5A)
+        self.assertEqual(me_exec0["scalars"]["field_14"], dgc0_builder.compute_exec_field14(16, 16, 16))
 
 
 if __name__ == "__main__":
