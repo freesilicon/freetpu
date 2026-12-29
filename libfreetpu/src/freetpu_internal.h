@@ -211,6 +211,7 @@ struct PooledSlab {
   bool iova_mapped = false;
   bool is_dmabuf = false;
   bool southbound_registered = false;
+  bool southbound_tainted = false;
 };
 
 struct PoolEntry {
@@ -246,6 +247,7 @@ struct CachedGraph {
   bool owns_image_buf = true;
   bool owns_params_buf = true;
   bool emitted_by_freetile = false;
+  bool southbound_tainted = false;
   uint32_t ref_count = 0;
   std::list<CachedGraph*>::iterator lru_it;
   bool in_cache = false;
@@ -350,6 +352,8 @@ void buffer_retain(freetpu_buffer* buf);
 void buffer_destroy_slab(freetpu_context* ctx, PooledSlab* slab);
 void buffer_pool_clear(freetpu_context* ctx);
 void ext_dmabuf_clear(freetpu_context* ctx);
+void southbound_retry_deferred_slabs(freetpu_context* ctx);
+void southbound_release_retained_after_close(freetpu_context* ctx);
 freetpu_status_t buffer_sync_begin_read(freetpu_buffer* buf);
 freetpu_status_t buffer_sync_end_read(freetpu_buffer* buf);
 freetpu_status_t buffer_sync_begin_write(freetpu_buffer* buf);
@@ -882,6 +886,12 @@ struct freetpu_context {
   std::multimap<size_t, ob::PoolEntry*> pool_buckets;
   // External DMA-BUFs mapped into ctx->tpu_fd's grouped IOMMU domain via freetpu_dmabuf_map
   std::unordered_map<uint64_t, ob::ExternalDmabufMap> ext_dmabuf_maps;
+  // SouthBound deferred-release slabs & uncertain-execution quarantine (released
+  // only once unregistration succeeds or after SouthboundDevice teardown).
+  std::mutex southbound_retain_mu;
+  std::vector<ob::PooledSlab> southbound_deferred_slabs;
+  std::vector<freetpu_buffer*> southbound_tainted_buffers;
+  std::vector<ob::CachedGraph*> southbound_tainted_graphs;
 
   // Persistent graph LRU cache
   std::mutex cache_mu;
@@ -973,6 +983,10 @@ namespace ob {
 
 inline bool context_is_southbound(const freetpu_context* ctx) {
   return ctx && ctx->transport == TransportKind::Southbound && ctx->transport_ops != nullptr;
+}
+
+inline bool context_southbound_open(const freetpu_context* ctx) {
+  return context_is_southbound(ctx) && ctx->transport_state != nullptr;
 }
 
 inline uint8_t resolve_cluster_id(const freetpu_context* ctx,

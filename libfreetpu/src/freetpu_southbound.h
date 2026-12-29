@@ -161,6 +161,9 @@ class SouthboundDevice {
   // About the last successful load(): false if the library is too old for
   // performance modes, or refused the value.
   bool performance_mode_applied() const;
+  // True when the last run() failed in invoke or wait, leaving it uncertain
+  // whether the TPU has stopped accessing the attached buffers.
+  bool last_run_uncertain() const;
   std::string last_error() const;
 
  private:

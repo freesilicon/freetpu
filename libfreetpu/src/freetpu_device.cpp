@@ -813,12 +813,23 @@ freetpu_status_t device_submit_execute_async(freetpu_context* ctx,
       set_last_error(ctx, "Graph is not loaded on SouthBound transport");
       return FREETPU_ERR_DEVICE;
     }
+    if (entry->southbound_tainted) {
+      set_last_error(ctx, "Graph was involved in an uncertain SouthBound execution failure "
+                          "and cannot be reused");
+      return FREETPU_ERR_DEVICE;
+    }
     uint64_t in_handles[FREETPU_MAX_GRAPH_IO]{};
     uint64_t out_handles[FREETPU_MAX_GRAPH_IO]{};
     for (uint32_t i = 0; i < num_inputs; ++i) {
       if (!inputs || !inputs[i] || inputs[i]->ctx != ctx ||
           !inputs[i]->slab.southbound_registered) {
         return FREETPU_ERR_INVALID_ARG;
+      }
+      if (inputs[i]->slab.southbound_tainted) {
+        set_last_error(ctx, "Input buffer[" + std::to_string(i) +
+                                "] was involved in an uncertain SouthBound execution failure "
+                                "and cannot be reused");
+        return FREETPU_ERR_DEVICE;
       }
       if (inputs[i]->requested_size < entry->parsed.input_sizes[i]) {
         set_last_error(ctx, "Input buffer[" + std::to_string(i) + "] smaller than .dgc0 requirement");
@@ -830,6 +841,12 @@ freetpu_status_t device_submit_execute_async(freetpu_context* ctx,
       if (!outputs || !outputs[i] || outputs[i]->ctx != ctx ||
           !outputs[i]->slab.southbound_registered) {
         return FREETPU_ERR_INVALID_ARG;
+      }
+      if (outputs[i]->slab.southbound_tainted) {
+        set_last_error(ctx, "Output buffer[" + std::to_string(i) +
+                                "] was involved in an uncertain SouthBound execution failure "
+                                "and cannot be reused");
+        return FREETPU_ERR_DEVICE;
       }
       if (outputs[i]->requested_size < entry->parsed.output_sizes[i]) {
         set_last_error(ctx, "Output buffer[" + std::to_string(i) + "] smaller than .dgc0 requirement");
@@ -869,14 +886,44 @@ freetpu_status_t device_submit_execute_async(freetpu_context* ctx,
     }
 
     const uint64_t t0 = device_now_ns(ctx);
+    bool run_uncertain = false;
     const freetpu_status_t rst = ctx->transport_ops->run_graph(
         ctx, entry->transport_model,
         num_inputs > 0u ? in_handles : nullptr, num_inputs,
-        num_outputs > 0u ? out_handles : nullptr, num_outputs);
+        num_outputs > 0u ? out_handles : nullptr, num_outputs,
+        &run_uncertain);
     const uint64_t t1 = device_now_ns(ctx);
 
-    std::lock_guard<std::mutex> lk(ctx->vii_mu);
     if (rst != FREETPU_OK) {
+      if (run_uncertain) {
+        // invoke() or wait() failed: it is unknown whether the TPU has stopped
+        // accessing the attached buffers or model. Quarantine the graph (remove
+        // from LRU cache and hold a pin) and taint/retain every input and output
+        // buffer until SouthboundDevice teardown in freetpu_context_destroy().
+        {
+          std::lock_guard<std::mutex> clk(ctx->cache_mu);
+          if (entry->in_cache) {
+            ctx->cache_lru.erase(entry->lru_it);
+            ctx->cache_map.erase(entry->key);
+            entry->in_cache = false;
+          }
+          entry->southbound_tainted = true;
+          entry->ref_count += 1u;
+        }
+        {
+          std::lock_guard<std::mutex> rlk(ctx->southbound_retain_mu);
+          ctx->southbound_tainted_graphs.push_back(entry);
+          auto quarantine_buf = [&](freetpu_buffer* b) {
+            if (!b || b->slab.southbound_tainted) return;
+            b->slab.southbound_tainted = true;
+            buffer_retain(b);
+            ctx->southbound_tainted_buffers.push_back(b);
+          };
+          for (uint32_t i = 0; i < num_inputs; ++i) quarantine_buf(inputs[i]);
+          for (uint32_t i = 0; i < num_outputs; ++i) quarantine_buf(outputs[i]);
+        }
+      }
+      std::lock_guard<std::mutex> lk(ctx->vii_mu);
       slot->state = CreditSlot::FREE;
       slot->abandoned = false;
       slot->handle = 0u;
@@ -886,6 +933,7 @@ freetpu_status_t device_submit_execute_async(freetpu_context* ctx,
       if (ctx->inflight_count > 0u) ctx->inflight_count -= 1u;
       return rst;
     }
+    std::lock_guard<std::mutex> lk(ctx->vii_mu);
     slot->submit_time_ns = t0;
     slot->complete_time_ns = t1;
     slot->hw_execution_us = (t1 >= t0) ? ((t1 - t0) / 1000ULL) : 0u;
@@ -1811,7 +1859,9 @@ void freetpu_context_destroy(freetpu_context_t* ctx) {
   ob::graph_cache_clear(ctx);
   ob::shared_image_clear(ctx);
   ob::ext_dmabuf_clear(ctx);
+  ob::southbound_retry_deferred_slabs(ctx);
   ob::device_close(ctx);
+  ob::southbound_release_retained_after_close(ctx);
   ob::buffer_pool_clear(ctx);
   delete ctx;
 }

@@ -160,6 +160,7 @@ struct SouthboundDevice::Impl {
   int         minor = -1;
   int         performance_mode = -1;
   bool        performance_mode_applied = false;
+  bool        last_run_uncertain = false;
   std::string error;
   std::list<Container>                          containers;
   std::vector<std::unique_ptr<SouthboundModel>> models;
@@ -477,6 +478,7 @@ freetpu_status_t SouthboundDevice::run(SouthboundModel* model,
                                        const uint64_t* inputs, size_t input_count,
                                        const uint64_t* outputs, size_t output_count) {
   std::lock_guard<std::mutex> lock(service_mutex());
+  impl_->last_run_uncertain = false;
   if (!impl_->can_run(model)) return impl_->fail(FREETPU_ERR_INVALID_ARG, "unknown model");
   if (input_count != model->input_count || input_count + output_count != model->ports.size() ||
       (input_count > 0u && !inputs) || !outputs) {
@@ -515,10 +517,12 @@ freetpu_status_t SouthboundDevice::run(SouthboundModel* model,
   }
   if (impl_->api.invoke(model->invocation) != 0) {
     model->prepared = false;
+    impl_->last_run_uncertain = true;
     return impl_->service_fail("thrInvocationContextInvokeOnce");
   }
   if (impl_->api.wait(model->invocation) != 0) {
     model->prepared = false;
+    impl_->last_run_uncertain = true;
     return impl_->service_fail("thrInvocationContextWait");
   }
   return FREETPU_OK;
@@ -538,6 +542,11 @@ const char* SouthboundDevice::service_version() const { return impl_->version.c_
 bool SouthboundDevice::performance_mode_applied() const {
   std::lock_guard<std::mutex> lock(service_mutex());
   return impl_->performance_mode_applied;
+}
+
+bool SouthboundDevice::last_run_uncertain() const {
+  std::lock_guard<std::mutex> lock(service_mutex());
+  return impl_->last_run_uncertain;
 }
 
 std::string SouthboundDevice::last_error() const {
@@ -645,12 +654,17 @@ void sb_transport_unload_graph(freetpu_context* ctx, void* model) {
 
 freetpu_status_t sb_transport_run_graph(freetpu_context* ctx, void* model,
                                         const uint64_t* inputs, size_t input_count,
-                                        const uint64_t* outputs, size_t output_count) {
+                                        const uint64_t* outputs, size_t output_count,
+                                        bool* out_uncertain) {
+  if (out_uncertain) *out_uncertain = false;
   SouthboundDevice* dev = sb_dev(ctx);
   if (!dev || !model) return FREETPU_ERR_DEVICE;
   const freetpu_status_t st = dev->run(static_cast<SouthboundModel*>(model),
                                        inputs, input_count, outputs, output_count);
-  if (st != FREETPU_OK) set_last_error(ctx, dev->last_error());
+  if (st != FREETPU_OK) {
+    if (out_uncertain) *out_uncertain = dev->last_run_uncertain();
+    set_last_error(ctx, dev->last_error());
+  }
   return st;
 }
 

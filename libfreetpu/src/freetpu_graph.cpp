@@ -16,7 +16,9 @@ namespace {
 void destroy_cached_graph_resources(freetpu_context* ctx, CachedGraph* entry) {
   if (!entry) return;
   if (ctx && entry->transport_model && context_is_southbound(ctx)) {
-    ctx->transport_ops->unload_graph(ctx, entry->transport_model);
+    if (context_southbound_open(ctx)) {
+      ctx->transport_ops->unload_graph(ctx, entry->transport_model);
+    }
     entry->transport_model = nullptr;
     entry->model_handle = 0u;
   } else if (ctx && entry->model_handle != 0u) {

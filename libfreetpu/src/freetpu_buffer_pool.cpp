@@ -315,7 +315,80 @@ void pool_lru_unlink_locked(freetpu_context* ctx, PoolEntry* e) {
   e->next = nullptr;
 }
 
+#if defined(FREETPU_WITH_SOUTHBOUND) && FREETPU_WITH_SOUTHBOUND
+void release_southbound_slab_backing(PooledSlab* slab) {
+  if (!slab) return;
+  slab->southbound_registered = false;
+  slab->iova_mapped = false;
+  if (slab->data && slab->data != MAP_FAILED) {
+    ::munmap(slab->data, slab->alloc_size);
+    slab->data = nullptr;
+  }
+  if (slab->dmabuf_fd >= 0) {
+    ::close(slab->dmabuf_fd);
+    slab->dmabuf_fd = -1;
+  }
+  slab->is_dmabuf = false;
+}
+#endif
+
 }  // namespace
+
+void southbound_retry_deferred_slabs(freetpu_context* ctx) {
+#if defined(FREETPU_WITH_SOUTHBOUND) && FREETPU_WITH_SOUTHBOUND
+  if (!ctx || !context_southbound_open(ctx)) return;
+  std::vector<PooledSlab> pending;
+  {
+    std::lock_guard<std::mutex> lk(ctx->southbound_retain_mu);
+    pending.swap(ctx->southbound_deferred_slabs);
+  }
+  std::vector<PooledSlab> still_pending;
+  for (PooledSlab& s : pending) {
+    if (s.southbound_registered &&
+        ctx->transport_ops->unregister_buffer(ctx, s.iova) != FREETPU_OK) {
+      still_pending.push_back(s);
+      continue;
+    }
+    release_southbound_slab_backing(&s);
+  }
+  if (!still_pending.empty()) {
+    std::lock_guard<std::mutex> lk(ctx->southbound_retain_mu);
+    ctx->southbound_deferred_slabs.insert(ctx->southbound_deferred_slabs.end(),
+                                          still_pending.begin(), still_pending.end());
+  }
+#else
+  (void)ctx;
+#endif
+}
+
+void southbound_release_retained_after_close(freetpu_context* ctx) {
+  if (!ctx) return;
+  std::vector<CachedGraph*> graphs;
+  std::vector<freetpu_buffer*> bufs;
+  std::vector<PooledSlab> slabs;
+  {
+    std::lock_guard<std::mutex> lk(ctx->southbound_retain_mu);
+    graphs.swap(ctx->southbound_tainted_graphs);
+    bufs.swap(ctx->southbound_tainted_buffers);
+    slabs.swap(ctx->southbound_deferred_slabs);
+  }
+  {
+    std::lock_guard<std::mutex> clk(ctx->cache_mu);
+    for (CachedGraph* g : graphs) {
+      graph_entry_unref_locked(ctx, g);
+    }
+  }
+  for (freetpu_buffer* b : bufs) {
+    freetpu_buffer_free(b);
+  }
+#if defined(FREETPU_WITH_SOUTHBOUND) && FREETPU_WITH_SOUTHBOUND
+  for (PooledSlab& s : slabs) {
+    release_southbound_slab_backing(&s);
+  }
+#endif
+  // Clean up any external dma-buf records whose unregister was refused before close.
+  ext_dmabuf_clear(ctx);
+}
 
 void buffer_destroy_slab(freetpu_context* ctx, PooledSlab* slab) {
   if (!slab) return;
@@ -330,20 +403,19 @@ void buffer_destroy_slab(freetpu_context* ctx, PooledSlab* slab) {
   }
 #if defined(FREETPU_WITH_SOUTHBOUND) && FREETPU_WITH_SOUTHBOUND
   if (slab->southbound_registered) {
-    if (ctx && context_is_southbound(ctx)) {
-      (void)ctx->transport_ops->unregister_buffer(ctx, slab->iova);
+    if (ctx && context_southbound_open(ctx)) {
+      southbound_retry_deferred_slabs(ctx);
+      if (ctx->transport_ops->unregister_buffer(ctx, slab->iova) != FREETPU_OK) {
+        // Keep descriptor and mapping alive for retry until unregistration
+        // succeeds or SouthboundDevice is destroyed.
+        std::lock_guard<std::mutex> lk(ctx->southbound_retain_mu);
+        ctx->southbound_deferred_slabs.push_back(*slab);
+        *slab = PooledSlab{};
+        slab->dmabuf_fd = -1;
+        return;
+      }
     }
-    slab->southbound_registered = false;
-    slab->iova_mapped = false;
-    if (slab->data && slab->data != MAP_FAILED) {
-      ::munmap(slab->data, slab->alloc_size);
-      slab->data = nullptr;
-    }
-    if (slab->dmabuf_fd >= 0) {
-      ::close(slab->dmabuf_fd);
-      slab->dmabuf_fd = -1;
-    }
-    slab->is_dmabuf = false;
+    release_southbound_slab_backing(slab);
     return;
   }
 #endif
@@ -396,6 +468,39 @@ void buffer_pool_clear(freetpu_context* ctx) {
 
 void ext_dmabuf_clear(freetpu_context* ctx) {
   if (!ctx) return;
+  if (context_southbound_open(ctx)) {
+    std::vector<std::pair<uint64_t, ExternalDmabufMap>> entries;
+    {
+      std::lock_guard<std::mutex> lk(ctx->pool_mu);
+      entries.reserve(ctx->ext_dmabuf_maps.size());
+      for (const auto& kv : ctx->ext_dmabuf_maps) {
+        entries.push_back(kv);
+      }
+    }
+    for (const auto& kv : entries) {
+      if (kv.second.southbound_registered &&
+          ctx->transport_ops->unregister_buffer(ctx, kv.second.transport_handle) != FREETPU_OK) {
+        // Retain refused external mapping until retry succeeds or device_close().
+        continue;
+      }
+      freetpu_buffer* buf_to_free = nullptr;
+      {
+        std::lock_guard<std::mutex> lk(ctx->pool_mu);
+        auto it = ctx->ext_dmabuf_maps.find(kv.first);
+        if (it != ctx->ext_dmabuf_maps.end()) {
+          buf_to_free = it->second.buf;
+          ctx->ext_dmabuf_maps.erase(it);
+        }
+      }
+      if (buf_to_free) {
+        buf_to_free->slab.southbound_registered = false;
+        buf_to_free->slab.iova_mapped = false;
+        freetpu_buffer_free(buf_to_free);
+      }
+    }
+    return;
+  }
+
   std::vector<freetpu_buffer*> to_free;
   {
     std::lock_guard<std::mutex> lk(ctx->pool_mu);
@@ -406,6 +511,10 @@ void ext_dmabuf_clear(freetpu_context* ctx) {
     ctx->ext_dmabuf_maps.clear();
   }
   for (freetpu_buffer* b : to_free) {
+    if (b->slab.southbound_registered) {
+      b->slab.southbound_registered = false;
+      b->slab.iova_mapped = false;
+    }
     freetpu_buffer_free(b);
   }
 }
@@ -591,7 +700,7 @@ void freetpu_buffer_free(freetpu_buffer_t* buf) {
   if (!ctx) return;
   if (is_external) {
     if (slab.southbound_registered) {
-      if (ob::context_is_southbound(ctx)) {
+      if (ob::context_southbound_open(ctx)) {
         (void)ctx->transport_ops->unregister_buffer(ctx, slab.iova);
       }
       return;
@@ -612,7 +721,7 @@ void freetpu_buffer_free(freetpu_buffer_t* buf) {
 #endif
     return;
   }
-  if (flags & FREETPU_BUF_NO_POOL) {
+  if ((flags & FREETPU_BUF_NO_POOL) || slab.southbound_tainted) {
     ob::buffer_destroy_slab(ctx, &slab);
     return;
   }
@@ -706,6 +815,11 @@ freetpu_status_t freetpu_buffer_sync_to_cpu(freetpu_buffer_t* buf) {
 
 freetpu_status_t freetpu_buffer_write(freetpu_buffer_t* buf, const void* src, size_t bytes, size_t offset) {
   if (!buf || !buf->ctx) return FREETPU_ERR_INVALID_ARG;
+  if (buf->slab.southbound_tainted) {
+    ob::set_last_error(buf->ctx, "Buffer was involved in an uncertain SouthBound execution "
+                                 "failure and cannot be overwritten");
+    return FREETPU_ERR_DEVICE;
+  }
   if (offset > buf->slab.alloc_size || bytes > buf->slab.alloc_size - offset) {
     return FREETPU_ERR_OVERFLOW;
   }
@@ -951,6 +1065,7 @@ freetpu_status_t freetpu_dmabuf_unmap(freetpu_context_t* ctx, uint64_t iova) {
   }
 
   ob::ExternalDmabufMap rec{};
+  bool is_sb = false;
   {
     std::lock_guard<std::mutex> lk(ctx->pool_mu);
     auto it = ctx->ext_dmabuf_maps.find(iova);
@@ -958,7 +1073,10 @@ freetpu_status_t freetpu_dmabuf_unmap(freetpu_context_t* ctx, uint64_t iova) {
       return FREETPU_ERR_NOT_FOUND;
     }
     rec = it->second;
-    ctx->ext_dmabuf_maps.erase(it);
+    is_sb = rec.southbound_registered;
+    if (!is_sb) {
+      ctx->ext_dmabuf_maps.erase(it);
+    }
   }
 
   if (ctx->mock_mode) {
@@ -966,17 +1084,30 @@ freetpu_status_t freetpu_dmabuf_unmap(freetpu_context_t* ctx, uint64_t iova) {
     return FREETPU_OK;
   }
 
-  if (rec.southbound_registered) {
-    freetpu_status_t ust = FREETPU_OK;
-    if (ob::context_is_southbound(ctx)) {
-      ust = ctx->transport_ops->unregister_buffer(ctx, rec.transport_handle);
+  if (is_sb) {
+    if (ob::context_southbound_open(ctx)) {
+      const freetpu_status_t ust =
+          ctx->transport_ops->unregister_buffer(ctx, rec.transport_handle);
+      if (ust != FREETPU_OK) {
+        // Keep the token and registration intact so the caller can retry unmap.
+        return ust;
+      }
     }
-    if (rec.buf) {
-      rec.buf->slab.southbound_registered = false;
-      rec.buf->slab.iova_mapped = false;
-      freetpu_buffer_free(rec.buf);
+    freetpu_buffer* buf_to_free = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(ctx->pool_mu);
+      auto it = ctx->ext_dmabuf_maps.find(iova);
+      if (it != ctx->ext_dmabuf_maps.end()) {
+        buf_to_free = it->second.buf;
+        ctx->ext_dmabuf_maps.erase(it);
+      }
     }
-    return ust;
+    if (buf_to_free) {
+      buf_to_free->slab.southbound_registered = false;
+      buf_to_free->slab.iova_mapped = false;
+      freetpu_buffer_free(buf_to_free);
+    }
+    return FREETPU_OK;
   }
 
 #if defined(__linux__)

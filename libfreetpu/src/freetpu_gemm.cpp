@@ -913,7 +913,7 @@ freetpu_status_t ensure_pipeline_buf(freetpu_context* ctx,
                                 freetpu_buffer_t** slot_buf,
                                 size_t needed_bytes) {
   const size_t req = std::max<size_t>(needed_bytes, 4096u);
-  if (*slot_buf && (*slot_buf)->slab.alloc_size >= req) {
+  if (*slot_buf && !(*slot_buf)->slab.southbound_tainted && (*slot_buf)->slab.alloc_size >= req) {
     if ((*slot_buf)->requested_size < req) {
       (*slot_buf)->requested_size = req;
     }
@@ -946,7 +946,7 @@ freetpu_status_t ensure_pipeline_buf_tiered(freetpu_context* ctx,
                                        size_t needed_bytes,
                                        freetpu_buffer_t** out_buf) {
   if (needed_bytes <= 4096u) {
-    if (*small_buf && (*small_buf)->slab.alloc_size >= 4096u) {
+    if (*small_buf && !(*small_buf)->slab.southbound_tainted && (*small_buf)->slab.alloc_size >= 4096u) {
       *out_buf = *small_buf;
       return FREETPU_OK;
     }

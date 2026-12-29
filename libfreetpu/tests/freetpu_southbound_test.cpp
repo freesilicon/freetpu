@@ -5,6 +5,7 @@
 #include "freetpu_southbound.h"
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -1152,6 +1153,144 @@ void test_context_wiring() {
     }
     ::unlink(interp_path.c_str());
     CHECK(fake_live() == 0 && fake_violations() == 0);
+  }
+
+  // P1 lifetime regression tests:
+  // (a) Uncertain execution failure (invoke / wait) quarantines graph & buffers
+  //     until teardown, blocks reuse/overwrite, and forces fresh pipeline buffers.
+  // (b) Pre-execution failure (prepare) does NOT taint graph or buffers.
+  // (c) Refused thrUnregisterBuffer retains NO_POOL backing fd and ext token for retry.
+  {
+    std::string interp_path = "/tmp/freetpu_sb_test_p1_" + std::to_string(::getpid()) + ".bin";
+    {
+      std::vector<uint8_t> dummy_interp(65536u, 0x13u);
+      std::FILE* fp = std::fopen(interp_path.c_str(), "wb");
+      CHECK(fp != nullptr);
+      if (fp) {
+        CHECK(std::fwrite(dummy_interp.data(), 1u, dummy_interp.size(), fp) == dummy_interp.size());
+        std::fclose(fp);
+      }
+    }
+    ScopedEnv env_t("FREETPU_TRANSPORT", "southbound");
+    ScopedEnv env_l("FREETPU_SOUTHBOUND_LIB", g_library);
+    ScopedEnv env_tgt("FREETPU_TARGET", "malibu");
+    ScopedEnv env_p("FREETPU_PERF_MODE", nullptr);
+
+    // (a) + (b): pre-execution prepare failure vs uncertain invoke/wait failure
+    for (const char* fail_fn : {"thrInvocationContextInvokeOnce", "thrInvocationContextWait"}) {
+      fake_reset("0.21.0", "");
+      freetpu_config_t cfg = freetpu_config_default();
+      cfg.mock_mode = 0;
+      freetpu_context_t* ctx = nullptr;
+      CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK && ctx != nullptr);
+      if (!ctx) continue;
+
+      freetpu_graph_t* g = nullptr;
+      freetpu_buffer_t *in_b = nullptr, *out_b = nullptr;
+      CHECK(freetpu_graph_register_dgc0(ctx, static_dgc0.data(), static_dgc0.size(), 0u, &g) ==
+            FREETPU_OK);
+      CHECK(freetpu_buffer_alloc(ctx, 16u, FREETPU_BUF_BIDIRECTIONAL, &in_b) == FREETPU_OK);
+      CHECK(freetpu_buffer_alloc(ctx, 16u, FREETPU_BUF_BIDIRECTIONAL, &out_b) == FREETPU_OK);
+      const std::vector<uint8_t> payload(16u, 0x11u);
+      CHECK(freetpu_buffer_write(in_b, payload.data(), payload.size(), 0u) == FREETPU_OK);
+
+      // First verify pre-execution prepare failure does NOT taint graph or buffers.
+      fake_reset("0.21.0", "thrInvocationContextPrepareForInvoke");
+      freetpu_invoke_stats_t st_prep{};
+      CHECK(freetpu_graph_invoke(g, &in_b, 1u, &out_b, 1u, &st_prep) == FREETPU_ERR_DEVICE);
+      CHECK(!in_b->slab.southbound_tainted && !out_b->slab.southbound_tainted &&
+            !g->entry->southbound_tainted);
+      fake_reset("0.21.0", "");
+      CHECK(freetpu_buffer_write(in_b, payload.data(), payload.size(), 0u) == FREETPU_OK);
+      CHECK(freetpu_graph_invoke(g, &in_b, 1u, &out_b, 1u, &st_prep) == FREETPU_OK);
+
+      // Now inject uncertain execution failure (invoke or wait).
+      const int in_fd = in_b->slab.dmabuf_fd;
+      const int out_fd = out_b->slab.dmabuf_fd;
+      fake_reset("0.21.0", fail_fn);
+      CHECK(freetpu_graph_invoke(g, &in_b, 1u, &out_b, 1u, &st_prep) == FREETPU_ERR_DEVICE);
+      CHECK(in_b->slab.southbound_tainted && out_b->slab.southbound_tainted &&
+            g->entry->southbound_tainted);
+
+      // Clear failure: tainted buffers & graph must still be rejected!
+      fake_reset("0.21.0", "");
+      CHECK(freetpu_buffer_write(in_b, payload.data(), payload.size(), 0u) == FREETPU_ERR_DEVICE);
+      CHECK(freetpu_graph_invoke(g, &in_b, 1u, &out_b, 1u, &st_prep) == FREETPU_ERR_DEVICE);
+
+      freetpu_buffer_t *fresh_in = nullptr, *fresh_out = nullptr;
+      CHECK(freetpu_buffer_alloc(ctx, 16u, FREETPU_BUF_BIDIRECTIONAL, &fresh_in) == FREETPU_OK);
+      CHECK(freetpu_buffer_alloc(ctx, 16u, FREETPU_BUF_BIDIRECTIONAL, &fresh_out) == FREETPU_OK);
+      CHECK(freetpu_graph_invoke(g, &fresh_in, 1u, &fresh_out, 1u, &st_prep) == FREETPU_ERR_DEVICE);
+
+      // Even after caller frees tainted buffers & graph, backing fds remain open until close.
+      freetpu_buffer_free(in_b);
+      freetpu_buffer_free(out_b);
+      freetpu_graph_release(g);
+      CHECK(::fcntl(in_fd, F_GETFD) != -1 && ::fcntl(out_fd, F_GETFD) != -1);
+
+      // High-level W8A16 matmul retry after uncertain wait failure must use fresh pipeline buffers.
+      CHECK(freetpu_gemm_register_builtin_emitter(ctx, interp_path.c_str()) == FREETPU_OK);
+      constexpr uint32_t kK = 512u, kN = 512u;
+      std::vector<float> a_f32(kK, 0.25f), sb_n(kN, 1.0f / 256.0f), c_f32(kN, 0.0f);
+      std::vector<int8_t> b_i8(static_cast<size_t>(kN) * kK, 1);
+      fake_reset("0.21.0", fail_fn);
+      freetpu_invoke_stats_t ws{};
+      CHECK(freetpu_gemm_matmul_f32_w8a16_tile(ctx, a_f32.data(), b_i8.data(), sb_n.data(),
+                                               kK, kN, c_f32.data(), &ws) == FREETPU_ERR_DEVICE);
+      freetpu_buffer* tainted_pipe_in = ctx->gemm_in_bufs_4k[0];
+      freetpu_buffer* tainted_pipe_out = ctx->gemm_out_bufs_4k[0];
+      CHECK(tainted_pipe_in != nullptr && tainted_pipe_in->slab.southbound_tainted);
+      CHECK(tainted_pipe_out != nullptr && tainted_pipe_out->slab.southbound_tainted);
+
+      fake_reset("0.21.0", "");
+      CHECK(freetpu_gemm_matmul_f32_w8a16_tile(ctx, a_f32.data(), b_i8.data(), sb_n.data(),
+                                               kK, kN, c_f32.data(), &ws) == FREETPU_OK);
+      CHECK(ctx->gemm_in_bufs_4k[0] != tainted_pipe_in &&
+            ctx->gemm_out_bufs_4k[0] != tainted_pipe_out);
+
+      freetpu_buffer_free(fresh_in);
+      freetpu_buffer_free(fresh_out);
+      freetpu_context_destroy(ctx);
+      CHECK(fake_live() == 0 && fake_violations() == 0);
+    }
+
+    // (c) Refused thrUnregisterBuffer keeps NO_POOL backing fd & external map token intact for retry.
+    {
+      fake_reset("0.21.0", "");
+      freetpu_config_t cfg = freetpu_config_default();
+      cfg.mock_mode = 0;
+      freetpu_context_t* ctx = nullptr;
+      CHECK(freetpu_context_create(&cfg, &ctx) == FREETPU_OK && ctx != nullptr);
+      if (ctx) {
+        freetpu_buffer_t* np_buf = nullptr;
+        CHECK(freetpu_buffer_alloc(ctx, 4096u, FREETPU_BUF_BIDIRECTIONAL | FREETPU_BUF_NO_POOL,
+                                   &np_buf) == FREETPU_OK);
+        const int np_fd = np_buf->slab.dmabuf_fd;
+        File ext_f;
+        uint64_t ext_tok = 0u;
+        CHECK(freetpu_dmabuf_map(ctx, ext_f.fd(), 0u, 4096u, FREETPU_BUF_BIDIRECTIONAL, &ext_tok) ==
+              FREETPU_OK);
+
+        // Inject unregister failure: freeing NO_POOL buffer must keep fd open & deferred,
+        // and freetpu_dmabuf_unmap must fail while keeping ext_tok retryable.
+        fake_reset("0.21.0", "thrUnregisterBuffer");
+        freetpu_buffer_free(np_buf);
+        CHECK(::fcntl(np_fd, F_GETFD) != -1);
+        CHECK(freetpu_dmabuf_unmap(ctx, ext_tok) == FREETPU_ERR_DEVICE);
+
+        // Clear failure: retry deferred slabs and retry external unmap — both must succeed!
+        fake_reset("0.21.0", "");
+        ob::southbound_retry_deferred_slabs(ctx);
+        CHECK(::fcntl(np_fd, F_GETFD) == -1);
+        CHECK(freetpu_dmabuf_unmap(ctx, ext_tok) == FREETPU_OK);
+        CHECK(freetpu_dmabuf_unmap(ctx, ext_tok) == FREETPU_ERR_NOT_FOUND);
+
+        freetpu_context_destroy(ctx);
+      }
+      CHECK(fake_live() == 0 && fake_violations() == 0);
+    }
+
+    ::unlink(interp_path.c_str());
   }
 
   // Perf mode 0..5 mapping (including explicit 0, env override, and graceful skip on <0.18 / no_annotate).

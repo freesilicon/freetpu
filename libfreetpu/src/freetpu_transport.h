@@ -40,7 +40,8 @@ struct TransportOps {
   void             (*unload_graph)(freetpu_context* ctx, void* model) = nullptr;
   freetpu_status_t (*run_graph)(freetpu_context* ctx, void* model,
                                 const uint64_t* inputs, size_t input_count,
-                                const uint64_t* outputs, size_t output_count) = nullptr;
+                                const uint64_t* outputs, size_t output_count,
+                                bool* out_uncertain) = nullptr;
 };
 
 #if defined(FREETPU_WITH_SOUTHBOUND) && FREETPU_WITH_SOUTHBOUND
