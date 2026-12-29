@@ -192,6 +192,60 @@ def build_dive_ext0(
     return bytes(buf)
 
 
+def _validated_scalar_pos(
+    mr: dgc0_dump.FBReader,
+    table_pos: int,
+    slot_id: int,
+    size: int,
+    me_off: int,
+    me_len: int,
+    dws_off: int,
+    header_len: int,
+) -> Optional[int]:
+    """Validate that a scalar slot fits cleanly within its table, MultiExecutable, and header."""
+    _, _, obj_size, slots = mr.read_vtable(table_pos)
+    if slot_id < 0 or slot_id >= len(slots) or slots[slot_id] == 0:
+        return None
+    rel = slots[slot_id]
+    if rel < 4:
+        raise ValueError(
+            f"FlatBuffer slot {slot_id} offset {rel} overlaps 4-byte vtable soffset"
+        )
+    if rel + size > obj_size:
+        raise ValueError(
+            f"FlatBuffer slot {slot_id} span [{rel}, {rel + size}) exceeds object_size {obj_size}"
+        )
+    if table_pos + rel + size > me_len:
+        raise ValueError(
+            f"FlatBuffer slot {slot_id} span [{table_pos + rel}, {table_pos + rel + size}) "
+            f"exceeds MultiExecutable length {me_len}"
+        )
+    abs_pos = dws_off + me_off + table_pos + rel
+    if abs_pos < 0 or abs_pos + size > header_len:
+        raise ValueError(
+            f"FlatBuffer slot {slot_id} header span [{abs_pos}, {abs_pos + size}) "
+            f"out of bounds for header length {header_len}"
+        )
+    for other_id, other_rel in enumerate(slots):
+        if other_id == slot_id or other_rel == 0:
+            continue
+        if rel <= other_rel < rel + size:
+            raise ValueError(
+                f"FlatBuffer slot {slot_id} span [{rel}, {rel + size}) overlaps slot {other_id} at {other_rel}"
+            )
+        if other_id in (3, 4, 14, 20, 21) and other_rel < rel + size and rel < other_rel + 4:
+            raise ValueError(
+                f"FlatBuffer slot {slot_id} span [{rel}, {rel + size}) overlaps 4-byte slot {other_id} "
+                f"span [{other_rel}, {other_rel + 4})"
+            )
+        if other_id == 22 and other_rel < rel + size and rel < other_rel + 8:
+            raise ValueError(
+                f"FlatBuffer slot {slot_id} span [{rel}, {rel + size}) overlaps 8-byte slot {other_id} "
+                f"span [{other_rel}, {other_rel + 8})"
+            )
+    return table_pos + rel
+
+
 def _patch_dws0_in_header(
     header: bytearray,
     dws_off: int,
@@ -205,15 +259,16 @@ def _patch_dws0_in_header(
     token_19_digits: str,
 ) -> None:
     """
-    Patch DWS0 FlatBuffer inside `header` in-place using structural FBReader navigation:
+    Patch DWS0 FlatBuffer inside `header` atomically using structural FBReader navigation:
       - `input_0.dims = [M, K]`, `output_0.dims = [M, N]`
       - `ext[0]` & `ext[2]` tensor sizes
       - `dive_scratch_<size>` tensor name & size (`192512` or `196608`)
-      - `MultiExecutable.executables[0]`: input/output/param byte sizes, `field_14`, `executable_hash`
+      - `MultiExecutable.executables[*]`: input/output/param byte sizes, `field_14`, `executable_hash`
       - `Package.model_identifier` and `compiler_options_pb` token string (exact same byte length)
     """
     assert len(token_19_digits) == 19 and token_19_digits.isdigit()
-    dws_view = bytes(header[dws_off : dws_off + dws_len])
+    work = bytearray(header)
+    dws_view = bytes(work[dws_off : dws_off + dws_len])
     r = dgc0_dump.FBReader(dws_view)
     dr = r.root_offset()
 
@@ -227,7 +282,7 @@ def _patch_dws0_in_header(
         old_token_str = old_token_bytes.decode("ascii", errors="ignore")
         new_token_str = f"Token_{token_19_digits}"
         if len(new_token_str) == s_len:
-            header[dws_off + s_off + 4 : dws_off + s_off + 4 + s_len] = new_token_str.encode("ascii")
+            work[dws_off + s_off + 4 : dws_off + s_off + 4 + s_len] = new_token_str.encode("ascii")
             # Also replace inside compiler_options_pb (slot 15) if present with identical length
             f15 = r.field_pos(dr, 15)
             if f15 is not None:
@@ -235,7 +290,7 @@ def _patch_dws0_in_header(
                 pos = pb_bytes.find(old_token_bytes)
                 if pos >= 0:
                     abs_pos = dws_off + pb_off + pos
-                    header[abs_pos : abs_pos + s_len] = new_token_str.encode("ascii")
+                    work[abs_pos : abs_pos + s_len] = new_token_str.encode("ascii")
 
     # 2. Patch SubGraph[0] tensors & MultiExecutable
     scratch_sz = compute_dive_scratch_size(M, K, N)
@@ -256,27 +311,27 @@ def _patch_dws0_in_header(
         dvec = r.uoffset(df)
         ndims = r.u32(dvec)
         if tname == "input_0" and ndims == 2:
-            struct.pack_into("<II", header, dws_off + dvec + 4, M, K)
+            struct.pack_into("<II", work, dws_off + dvec + 4, M, K)
         elif tname == "output_0" and ndims == 2:
-            struct.pack_into("<II", header, dws_off + dvec + 4, M, N)
+            struct.pack_into("<II", work, dws_off + dvec + 4, M, N)
         elif "scratch" in tname and ndims == 1:
-            struct.pack_into("<I", header, dws_off + dvec + 4, scratch_sz)
+            struct.pack_into("<I", work, dws_off + dvec + 4, scratch_sz)
             new_sname = f"dive_scratch_{scratch_sz}".encode("ascii")
             s_off = r.uoffset(nf)
             s_len = r.u32(s_off)
             if len(new_sname) == s_len:
-                header[dws_off + s_off + 4 : dws_off + s_off + 4 + s_len] = new_sname
+                work[dws_off + s_off + 4 : dws_off + s_off + 4 + s_len] = new_sname
         else:
             is_ext_f = r.field_pos(tp, 12)
             if is_ext_f is not None and r.u8(is_ext_f) != 0:
                 eidx_f = r.field_pos(tp, 13)
                 eidx = r.u64(eidx_f) if eidx_f is not None else 0
                 if eidx == 0 and ndims == 1:
-                    struct.pack_into("<I", header, dws_off + dvec + 4, ext0_size)
+                    struct.pack_into("<I", work, dws_off + dvec + 4, ext0_size)
                 elif eidx == 2 and ndims == 1:
-                    struct.pack_into("<I", header, dws_off + dvec + 4, ext2_size)
+                    struct.pack_into("<I", work, dws_off + dvec + 4, ext2_size)
 
-    # 2b. Operations -> OpExecutableCall -> MultiExecutable.executables[0]
+    # 2b. Operations -> OpExecutableCall -> MultiExecutable.executables[*]
     of = r.field_pos(sgp, 3)
     assert of is not None
     for op in r.uoffset_vector(of):
@@ -289,33 +344,46 @@ def _patch_dws0_in_header(
         me_off, me_len, me_bytes = r.byte_vector(mef)
         mr = dgc0_dump.FBReader(me_bytes)
         mroot = mr.root_offset()
-        ep = mr.uoffset_vector(mr.field_pos(mroot, 1))[0]
+        execs_f = mr.field_pos(mroot, 1)
+        if execs_f is None:
+            raise ValueError("MultiExecutable missing executables vector")
+        exec_tables = mr.uoffset_vector(execs_f)
+        if not exec_tables:
+            raise ValueError("MultiExecutable contains no executables")
 
-        def _patch_io_vec(slot: int, new_bytes: int) -> None:
-            vf = mr.field_pos(ep, slot)
+        def _patch_io_vec(exec_pos: int, slot: int, new_bytes: int) -> None:
+            vf = mr.field_pos(exec_pos, slot)
             if vf is None:
                 return
             for tp in mr.uoffset_vector(vf):
                 s32_f = mr.field_pos(tp, 1)
                 s64_f = mr.field_pos(tp, 3)
                 if s32_f is not None:
-                    struct.pack_into("<I", header, dws_off + me_off + s32_f, new_bytes)
+                    struct.pack_into("<I", work, dws_off + me_off + s32_f, new_bytes)
                 if s64_f is not None:
-                    struct.pack_into("<Q", header, dws_off + me_off + s64_f, new_bytes)
+                    struct.pack_into("<Q", work, dws_off + me_off + s64_f, new_bytes)
 
-        _patch_io_vec(3, M * K)      # inputs[0]
-        _patch_io_vec(4, M * N)      # outputs[0]
-        _patch_io_vec(20, ext2_size)  # parameters[0]
+        for ep in exec_tables:
+            _patch_io_vec(ep, 3, M * K)      # inputs[0]
+            _patch_io_vec(ep, 4, M * N)      # outputs[0]
+            _patch_io_vec(ep, 20, ext2_size)  # parameters[0]
 
-        # field_14 (slot 14, u32)
-        f14_pos = mr.field_pos(ep, 14)
-        if f14_pos is not None:
-            struct.pack_into("<I", header, dws_off + me_off + f14_pos, field14)
+            # field_14 (slot 14, u32)
+            f14_pos = _validated_scalar_pos(
+                mr, ep, 14, 4, me_off, me_len, dws_off, len(work)
+            )
+            if f14_pos is not None:
+                struct.pack_into("<I", work, dws_off + me_off + f14_pos, field14)
 
-        # executable_hash (slot 22, u64; slot 21 is u32 field_21)
-        f22_pos = mr.field_pos(ep, 22)
-        if f22_pos is not None:
-            struct.pack_into("<Q", header, dws_off + me_off + f22_pos, exec_hash & 0xFFFFFFFF_FFFFFFFF)
+            # executable_hash (slot 22, u64; slot 21 is u32 field_21)
+            f22_pos = _validated_scalar_pos(
+                mr, ep, 22, 8, me_off, me_len, dws_off, len(work)
+            )
+            if f22_pos is None:
+                raise ValueError("MultiExecutable executable table missing slot 22 (executable_hash)")
+            struct.pack_into("<Q", work, dws_off + me_off + f22_pos, exec_hash & 0xFFFFFFFF_FFFFFFFF)
+
+    header[:] = work
 
 
 def build_dgc0_container(
