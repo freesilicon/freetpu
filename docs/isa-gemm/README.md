@@ -4,6 +4,8 @@ This directory documents both **Phase 3** (single-tile `1x16xN` parameterized GE
 
 Tensor G6 packet layouts, weight packing and the experimental multi-core builder are in [`tensor_g6_gemm_packets.md`](tensor_g6_gemm_packets.md).
 
+The header of the multi-expert MoE loop, and what its device program still needs, are in [`moe_loop.md`](moe_loop.md).
+
 ---
 
 ## Phase 4: Full Multi-Tile Closed-Form Synthesis & Dual-Runner Live Proof

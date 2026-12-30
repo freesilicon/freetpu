@@ -66,6 +66,14 @@ target_compile_options(test_edgetpu_gemm PRIVATE
     -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
 add_test(NAME freetile_edgetpu_gemm_tests COMMAND test_edgetpu_gemm)
 
+add_executable(test_moe_loop
+    tests/test_moe_loop.cpp
+)
+target_link_libraries(test_moe_loop PRIVATE freetile)
+target_compile_options(test_moe_loop PRIVATE
+    -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
+add_test(NAME freetile_moe_loop_tests COMMAND test_moe_loop)
+
 option(FREETILE_BUILD_BUENOS_PARITY_TEST "Build bit-exact parity test against sibling libfreetpu" ON)
 option(FREETILE_BUILD_DIGITAL_TWIN "Build freetile-twin digital twin library, CLI, and tests" ON)
 
